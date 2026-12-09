@@ -45,6 +45,7 @@ _telebot.types = _telebot_types
 sys.modules.setdefault("telebot", _telebot)
 sys.modules.setdefault("telebot.types", _telebot_types)
 
+from spacefunpay import __version__  # noqa: E402
 from spacefunpay.config import Config  # noqa: E402
 from spacefunpay.engine import FunPayEngine  # noqa: E402
 from spacefunpay.storage import StateStore  # noqa: E402
@@ -305,7 +306,7 @@ class TestUpdatePanel(UpdaterCase):
             commits=[CommitInfo(NEW_SHA, "", "Кнопка обновления")])
         self.panel._render_update(111, check)
         text = self.panel.bot.sent[-1][1]
-        self.assertIn("1.1.0", text)
+        self.assertIn(__version__, text)
         self.assertIn("aaaaaaa", text)
         self.assertIn("Кнопка обновления", text)
         self.assertIn("upd:confirm", self.last_buttons())

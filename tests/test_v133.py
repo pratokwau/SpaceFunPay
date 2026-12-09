@@ -134,9 +134,9 @@ class TestScanProgressKeepsGames(Base):
         panel._handle_callback(self.call("lot:game:108:0"))
         _chat, _mid, _text, markup = panel.bot.edited[-1]
         datas = [d for _t, d in _buttons(markup)]
-        self.assertIn("lot:grefresh:108:0", datas)
+        self.assertIn("lot:secrefresh:208:0", datas)
         self.assertIn("panel:back", datas)  # назад по стеку на страницу игр
-        panel._handle_callback(self.call("lot:grefresh:108:0"))
+        panel._handle_callback(self.call("lot:secrefresh:208:0"))
         self.assertIn("Game08", panel.bot.edited[-1][2])
 
 

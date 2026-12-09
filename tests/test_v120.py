@@ -517,11 +517,11 @@ class TestPanelV120(Base):
         panel._handle_document(doc)
         self.assertEqual(GoodsStock(self.base / "goods" / "steam.txt").count(), 2)
 
+        # Плагины файлом из панели больше не ставятся (1.9.2).
         panel.bot.files["f2"] = b"def on_start(ctx):\n    pass\n"
-        panel._pending[111] = {"action": "plugin_install", "data": {}}
         doc.document = SimpleNamespace(file_id="f2", file_name="demo.py")
         panel._handle_document(doc)
-        self.assertTrue((self.base / "plugins" / "demo.py").exists())
+        self.assertFalse((self.base / "plugins" / "demo.py").exists())
 
         panel._callback_settings("set:export", 111, 1, 111)
         self.assertTrue(panel.bot.documents)

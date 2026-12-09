@@ -403,14 +403,9 @@ class TestPanelLots(Base):
                             and "🔴1" in text for text, _ in game_buttons))
         self.assertTrue(any(data == "lot:scan" for _t, data in buttons))
 
-        # 1.4.0: игра -> разделы -> лоты.
+        # Игра с одним разделом — сразу лоты раздела, без выбора раздела.
         panel.bot.sent.clear()
         panel._callback_lots("lot:game:129:0", 111, 1, 111)
-        buttons = self.buttons(panel)
-        self.assertTrue(any(data == "lot:sec:948:0" and "Алмазы" in text
-                            for text, data in buttons))
-        panel.bot.sent.clear()
-        panel._callback_lots("lot:sec:948:0", 111, 1, 111)
         buttons = self.buttons(panel)
         lot_buttons = [text for text, data in buttons
                        if data.startswith("lot:info:")]

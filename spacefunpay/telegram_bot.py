@@ -658,10 +658,10 @@ class TelegramPanel(PanelExtraMixin):
             [(tr(lang, "blacklist"), "menu:blacklist"),
              (tr(lang, "demping"), "menu:demping")],
             [(tr(lang, "notify"), "menu:notify"), (tr(lang, "funpay"), "menu:funpay")],
-            [(tr(lang, "users"), "menu:users"), (tr(lang, "plugins"), "menu:plugins")],
-            [(tr(lang, "settings"), "menu:settings"),
-             (tr(lang, "system"), "menu:system")],
-            [(tr(lang, "update"), "menu:update")],
+            [(tr(lang, "users"), "menu:users"),
+             (tr(lang, "settings"), "menu:settings")],
+            [(tr(lang, "system"), "menu:system"),
+             (tr(lang, "update"), "menu:update")],
         ]
 
     def show_status(self, chat_id: int,
@@ -1016,7 +1016,8 @@ class TelegramPanel(PanelExtraMixin):
         elif command == "check_updates":
             self._callback_update("upd:check", chat_id, None, user_id)
         elif command == "upload_plugin":
-            self._callback_plugins("plg:add", chat_id, None, user_id)
+            # Загрузка плагинов файлом из панели убрана: функции встроены.
+            self.show_main_menu(chat_id)
         elif command == "golden_key":
             self._show_funpay(chat_id)
         elif command in ("upload_chat_img", "upload_offer_img"):
@@ -1182,12 +1183,8 @@ class TelegramPanel(PanelExtraMixin):
         if self.plugins is not None:
             compat = self.plugins.compat
             if data.startswith("edit_plugin:"):
-                uuid = data.split(":")[1] if len(data.split(":")) > 1 else ""
-                info = self.plugins.info_by_uuid(uuid)
-                if info is not None:
-                    self._show_plugin(chat_id, info.stem, message_id)
-                else:
-                    self._show_plugins(chat_id, message_id)
+                # Страниц настроек плагинов в панели больше нет.
+                self.show_main_menu(chat_id, message_id)
                 return
             if data.startswith("send_fp_message:"):
                 # Метод мог подменить плагин (Chat Sync блокирует ответ
@@ -1344,7 +1341,9 @@ class TelegramPanel(PanelExtraMixin):
         elif data.startswith("upd:"):
             self._callback_update(data, chat_id, message_id, user_id)
         elif data == "menu:plugins":
-            self._show_plugins(chat_id, message_id)
+            # Раздела «Плагины» больше нет: Chat Sync и остальные бывшие
+            # плагины — встроенные функции. Старая кнопка ведёт в меню.
+            self.show_main_menu(chat_id, message_id)
         elif data == "menu:chatsync":
             self._show_chat_sync(chat_id, message_id)
         elif data.startswith("csync:"):
@@ -1372,7 +1371,8 @@ class TelegramPanel(PanelExtraMixin):
         elif data.startswith("sys:"):
             self._callback_system(data, chat_id, message_id, user_id)
         elif data.startswith("plg:"):
-            self._callback_plugins(data, chat_id, message_id, user_id)
+            # Старые callback раздела плагинов не падают и ведут в меню.
+            self.show_main_menu(chat_id, message_id)
         elif data == "menu:lots":
             self._show_lots(chat_id, message_id)
         elif data.startswith("lot:"):

@@ -361,6 +361,9 @@ class NativeModules:
         self.base_dir = Path(base_dir)
         self.config = config
         self._notify = notify or (lambda *a, **k: None)
+        # Уведомления демпинга — в General синк-группы (app подставляет
+        # chat_sync.send_to_general); None/False — фолбэк в личку админу.
+        self.group_notify: Callable[[str], bool] | None = None
         self.engine: Any = None          # FunPayEngine (app)
         self.state_path = self.base_dir / "storage" / "native_modules.json"
         self.rules_path = self.base_dir / "storage" / "price_optimizer.json"
@@ -547,6 +550,46 @@ class NativeModules:
         except Exception:  # noqa: BLE001
             logger.debug("Уведомление встроенного модуля не ушло",
                          exc_info=True)
+
+    def _notify_demping(self, events: list[tuple[str, str]],
+                        auto: bool) -> None:
+        """Уведомления демпинга — в General синк-группы, иначе в личку.
+
+        events: [(полный текст, короткая строка)]. До пяти изменений —
+        по одному сообщению на лот с причиной; больше — одно сводное
+        сообщение с короткими строками (антиспам: цикл на 400 правил
+        не заваливает General), хвост сворачивается в «и ещё N».
+        """
+        if not events:
+            return
+        if len(events) <= 5:
+            messages = [full for full, _short in events]
+        else:
+            header = (
+                f"📉 <b>Демпинг: изменено цен — {len(events)}</b>"
+                if auto else
+                f"📉 <b>Демпинг: изменил бы цен — {len(events)}</b> "
+                "(режим уведомлений, цены на FunPay не тронуты)")
+            lines = [header]
+            shown = 0
+            for _full, short in events:
+                if len("\n".join(lines)) + len(short) + 1 > 3800:
+                    break
+                lines.append(short)
+                shown += 1
+            if shown < len(events):
+                lines.append(f"…и ещё {len(events) - shown} лотов")
+            messages = ["\n".join(lines)]
+        for text in messages:
+            sent = False
+            if self.group_notify is not None:
+                try:
+                    sent = bool(self.group_notify(text))
+                except Exception:  # noqa: BLE001
+                    logger.warning("Демпинг: уведомление в General "
+                                   "не ушло", exc_info=True)
+            if not sent:
+                self._notify_admin(text, kind="system")
 
     # --- события движка ------------------------------------------------------------
     def on_new_order(self, order: Any) -> None:
@@ -1185,8 +1228,7 @@ class NativeModules:
                     sub_id, old_coef, new_coef, len(lot_ids))
                 notified = (self.state.get("sbp_notified") or {}).get(
                     str(sub_id))
-                if (str(cfg.get("mode") or "notify") != "auto"
-                        and cfg.get("notify_admin", True)
+                if (cfg.get("notify_admin", True)
                         and (notified is None or abs(
                             float(notified) - new_coef) > 1e-6)):
                     with self._lock:
@@ -1194,14 +1236,19 @@ class NativeModules:
                             str(sub_id)] = new_coef
                         self.save_state()
                     stats["notified"] += 1
-                    self._notify_admin(
+                    auto = str(cfg.get("mode") or "notify") == "auto"
+                    text = (
                         f"📉 <b>Ставка СБП изменилась</b>: категория "
                         f"{sub_id}: +{(old_coef - 1) * 100:.2f}% → "
                         f"<b>+{(new_coef - 1) * 100:.2f}%</b>\n"
                         f"Мин. цены по СБП пересчитаны автоматически "
                         f"для {len(lot_ids)} правил от введённой цены. "
-                        f"Цены лотов в режиме уведомлений не изменены.",
-                        kind="system")
+                        + ("Целевые цены скорректирует следующий цикл "
+                           "демпинга." if auto else
+                           "Цены лотов в режиме уведомлений не изменены."))
+                    # Одна строка на категорию — в General группы,
+                    # без группы фолбэк в личку админу.
+                    self._notify_demping([(text, text)], auto)
             self._sleep(0.5)  # пауза между категориями, бережём 429
         else:
             with self._lock:
@@ -1235,6 +1282,7 @@ class NativeModules:
         if time.time() < float(self.state.get("price_backoff_until") or 0):
             return stats
         auto = str(cfg.get("mode") or "notify") == "auto"
+        demping_events: list[tuple[str, str]] = []
         limit = max(1, int(cfg.get("competitors_limit") or 10))
         my_id = getattr(self.account, "id", None)
         by_subcategory: dict[int, list[tuple[str, dict[str, Any]]]] = {}
@@ -1363,35 +1411,84 @@ class NativeModules:
                         continue
                 if cfg.get("notify_admin") and (changed or not already):
                     stats["notified"] += 1
-                    title = str(cached.get("title") or rule.get("title")
-                                or lot_id)
-                    seller_name = ""
-                    if best_lot is not None and \
-                            getattr(best_lot, "seller", None) is not None:
-                        seller_name = str(getattr(
-                            best_lot.seller, "username", "") or "")
-                    self._notify_admin(
-                        f"📉 <b>Демпинг</b>: лот "
-                        f"<a href=\"https://funpay.com/lots/offer?id={lot_id}\">"
-                        f"#{lot_id}</a> {_esc_title(title)}\n"
-                        f"Цена покупателя: "
-                        f"{'—' if current is None else f'{current:.2f}'} → "
-                        f"<b>{target:.2f} ₽</b>"
-                        + (f" (конкурент {best:.2f} ₽"
-                           + (f", {html.escape(seller_name)}"
-                              if seller_name else "") + ")"
-                           if best is not None else " (конкурентов нет)")
-                        + ("" if auto else
-                           "\nРежим уведомлений: цена не изменена."),
-                        kind="system")
+                    demping_events.append(self._demping_event(
+                        lot_id, rule, effective, cached, current, target,
+                        best, best_lot, coef, auto))
             self._sleep(0.5)  # пауза между разделами, бережём 429
         else:
             with self._lock:
                 if self.state.get("price_backoff_step"):
                     self.state["price_backoff_step"] = 0
                     self.save_state()
+        # Что изменил (или изменил бы) и почему — в General группы,
+        # с группировкой, если изменений за цикл много.
+        self._notify_demping(demping_events, auto)
         logger.info("Демпинг: цикл завершён %s", stats)
         return stats
+
+    @staticmethod
+    def _demping_event(lot_id: str, rule: dict[str, Any],
+                       effective: dict[str, Any], cached: dict[str, Any],
+                       current: float | None, target: float,
+                       best: float | None, best_lot: Any,
+                       coef: float | None,
+                       auto: bool) -> tuple[str, str]:
+        """(полный текст, короткая строка) уведомления о смене цены."""
+        title = str(cached.get("title") or rule.get("title") or lot_id)
+        seller_name = ""
+        if best_lot is not None and \
+                getattr(best_lot, "seller", None) is not None:
+            seller_name = str(getattr(best_lot.seller, "username", "")
+                              or "")
+        step = float(rule.get("price_step") or 0.01)
+        floor = float(effective.get("min_price") or 0)
+        cap = float(rule.get("max_price") or 0)
+        if best is not None:
+            reason = (f"конкурент "
+                      f"{html.escape(seller_name) + ' — ' if seller_name else ''}"
+                      f"{best:.2f} ₽, шаг {step:g} ₽")
+            if floor and best - step < floor:
+                reason += f"; ниже мин. цены по СБП {floor:.2f} ₽ не опускаемся"
+            elif cap and cap < 99999 and target >= cap:
+                reason += f"; упёрлись в макс. цену {cap:.2f} ₽"
+        else:
+            reason = "конкурентов по ключам нет, поднимаемся к макс. цене"
+        limits = []
+        if floor:
+            limits.append(f"мин по СБП {floor:.2f} ₽")
+        if cap and cap < 99999:
+            limits.append(f"макс {cap:.2f} ₽")
+        if coef:
+            limits.append(f"ставка СБП +{(coef - 1) * 100:.2f}%")
+        place = " → ".join(x for x in (
+            str(cached.get("category_name") or ""),
+            str(cached.get("subcategory_name") or "")) if x)
+        current_s = "—" if current is None else f"{current:.2f}"
+        base_line = ""
+        if coef:
+            current_base = ("—" if current is None
+                            else f"{current / coef:.2f}")
+            base_line = (f" · базовая: {current_base} → "
+                         f"{buyer_to_base_price(target, coef):.2f} ₽")
+        full = (
+            f"📉 <b>Демпинг: {'цена изменена' if auto else 'изменил бы цену'}"
+            f"</b>\n"
+            f"<a href=\"https://funpay.com/lots/offer?id={lot_id}\">"
+            f"{_esc_title(title)}</a> · #{lot_id}"
+            + (f"\n🎮 {html.escape(place)}" if place else "")
+            + f"\n💰 СБП: {current_s} → <b>{target:.2f} ₽</b>{base_line}"
+            + f"\n🤔 Почему: {reason}"
+            + (f"\n⚙️ {', '.join(limits)}" if limits else "")
+            + ("" if auto else
+               "\n👀 Режим уведомлений: цена на FunPay не тронута."))
+        short = (
+            f"• <a href=\"https://funpay.com/lots/offer?id={lot_id}\">"
+            f"#{lot_id}</a> {_esc_title(title)}: СБП {current_s} → "
+            f"{target:.2f} ₽ ("
+            + (f"конкурент {html.escape(seller_name)} {best:.2f} ₽"
+               if best is not None else "конкурентов нет")
+            + ")")
+        return full, short
 
     def _public_lots(self, subcategory_id: int) -> list[Any]:
         account = self.account

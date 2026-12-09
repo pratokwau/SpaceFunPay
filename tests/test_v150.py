@@ -337,25 +337,17 @@ class TestCardinalCompat(CompatBase):
         self.assertIn("menu", names)
 
     def test_settings_page_and_back(self):
+        # Раздела «Плагины» в панели нет (1.9.2): старые кнопки ведут
+        # в главное меню и не падают, compat-код внутри не выставляется.
         self.install_mini()
         self.panel.show_main_menu(111)
         self.panel._handle_callback(self.call("menu:plugins"))
+        self.assertIn("панель управления", self.panel.bot.edited[-1][2])
         self.panel._handle_callback(self.call("plg:info:mini_cardinal"))
-        edited_text = self.panel.bot.edited[-1][2]
-        self.assertIn("SpaceFunPay (совместимость)", edited_text)
-        markup = self.panel.bot.edited[-1][3]
-        datas = [b.callback_data for row in markup.keyboard for b in row]
-        settings_data = [d for d in datas
-                         if d and d.startswith("plugin_settings:")]
-        self.assertEqual(len(settings_data), 1)
-        self.panel._handle_callback(self.call(settings_data[0]))
-        self.assertIn("Настройки мини-плагина",
-                      self.panel.bot.edited[-1][2])
-        # Назад из настроек плагина — в наш экран плагина.
+        self.assertIn("панель управления", self.panel.bot.edited[-1][2])
         self.panel._handle_callback(self.call(
             "edit_plugin:11111111-2222-3333-4444-555555555555:0"))
-        self.assertIn("Mini Cardinal Plugin",
-                      self.panel.bot.edited[-1][2])
+        self.assertIn("панель управления", self.panel.bot.edited[-1][2])
 
     def test_plugin_command_message(self):
         self.install_mini()

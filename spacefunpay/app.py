@@ -90,6 +90,9 @@ class SpaceFunPayApp:
         # SRAS, демпинг. События им отдаёт движок, настройки — панель.
         self.native = NativeModules(self.base_dir, self.config, notifier)
         self.native.engine = self.engine
+        # Уведомления демпинга (какой лот изменил и почему, ставки СБП)
+        # — в General синк-группы; без группы фолбэк в личку админу.
+        self.native.group_notify = self.chat_sync.send_to_general
         self.engine.handler.native = self.native
         plugin_context.engine = self.engine
         self.updater = BotUpdater(self.base_dir)

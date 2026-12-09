@@ -74,7 +74,7 @@ class DempingBase(Base):
 
 class TestDempingLogic(DempingBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.1")
+        self.assertEqual(__version__, "1.9.2")
 
     def test_keys_or_comma_and_number_boundary(self):
         self.assertTrue(trigger_matches("300 gold | 300 золота",
@@ -325,10 +325,8 @@ class TestNavigation(PanelBase):
         self.panel.show_main_menu(111, fresh=True)
         self.panel._handle_callback(self.call("menu:demping"))
         self.assertIn("Демпинг", self.last_text())
-        # Иерархия: игра → раздел → лот.
+        # Иерархия: игра → раздел → лот; один раздел — сразу лоты.
         self.panel._handle_callback(self.call("nat:demp_game:none:0"))
-        self.panel._handle_callback(
-            self.call("nat:demp_section:none:1425:0"))
         self.assertTrue(any("#111" in t for t, _d in self.last_buttons()))
         self.panel._handle_callback(self.call("nat:demp_rule:111"))
         text = self.last_text()
@@ -336,10 +334,9 @@ class TestNavigation(PanelBase):
         self.assertNotIn("Друзья", text)
         self.assertNotIn("Автоключи", text)
         self.assertNotIn("Мин. 1₽", text)
-        # Назад по стеку: раздел → игра → демпинг, откуда пришли.
+        # Назад по стеку: раздел → демпинг (выбор раздела пропущен).
         self.panel._handle_callback(self.call("panel:back"))
         self.assertIn("Раздел 1425", self.last_text())
-        self.panel._handle_callback(self.call("panel:back"))
         self.panel._handle_callback(self.call("panel:back"))
         self.assertIn("Демпинг", self.last_text())
         # Ручной интервал.

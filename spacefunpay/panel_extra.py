@@ -943,7 +943,10 @@ class PanelExtraMixin:
                        [self._back_row()], message_id)
             return
         status = sync.status()
-        lines = ["💬 <b>Синхронизация чатов</b>", ""]
+        lines = ["💬 <b>Синхронизация чатов</b>", "",
+                 "Встроенная функция SpaceFunPay: темы на покупателей, "
+                 "ответы из темы и команды в теме работают без плагинов.",
+                 ""]
         if not status["enabled"]:
             lines.append("Состояние: ⬜ выключена")
         elif status["group_id"] is None:
@@ -1150,20 +1153,25 @@ class PanelExtraMixin:
         mode = ("🔴 автоцены: цены меняются сами"
                 if cfg.get("mode") == "auto"
                 else "только уведомления, цены не трогаются")
+        sync = getattr(self, "chat_sync", None)
+        notify_dest = ("General синк-группы"
+                       if sync is not None and sync.enabled
+                       and sync.group_id is not None
+                       else "личка админа (группа не привязана)")
         self._show(
             chat_id,
-            "📉 <b>Демпинг цен</b>\n"
-            f"⚙️ Валюта: ₽ · ⏱ Интервал: {interval_label}\n"
-            f"🔔 Уведомления: {'вкл' if cfg.get('notify_admin') else 'выкл'} · "
-            f"📦 Лоты: {active}/{len(rules)} активных\n"
-            f"Состояние: {'✅ включён' if cfg.get('enabled') else '⬜ выключен'} · "
-            f"Режим: {mode}\n\n"
-            "Выбери игру → раздел → лот. Мин. цена задаётся просто "
-            "ценой, пол по СБП бот ставит сам по ставке категории и "
-            "перепроверяет её раз в час.\n"
+            "📉 <b>Демпинг цен</b>\n\n"
+            f"{'✅ Состояние: включён' if cfg.get('enabled') else '⬜ Состояние: выключен'}\n"
+            f"🎛 Режим: {mode}\n"
+            f"⏱ Интервал проверки: {interval_label}\n"
+            f"🔔 Уведомления: {'вкл' if cfg.get('notify_admin') else 'выкл'}"
+            f" → {notify_dest}\n"
+            f"📦 Правил: {len(rules)} · активных: {active}\n\n"
+            "Выбери игру → раздел → лот.\n\n"
+            "Мин. цена задаётся просто ценой — пол по СБП бот ставит "
+            "сам по ставке категории и перепроверяет её раз в час.\n\n"
             + (f"Правил уже {len(rules)} — вручную вбивать ничего не "
-               "надо, правки только точечно по лоту. Новые лоты "
-               "добавляются массово, ключи и мин. цена заполняются сами."
+               "надо, правки только точечно по лоту."
                if rules else
                "Лоты добавляются массово в один тап: ключи и мин. цена "
                "заполняются автоматически из лота и шаблона."),
@@ -1219,6 +1227,14 @@ class PanelExtraMixin:
         if game is None:
             self._show_demping(chat_id, message_id)
             return
+        if len(game["sections"]) == 1:
+            # Один раздел — сразу в его лоты, без экрана выбора.
+            # Экран игры не рисуется, поэтому «Назад» по стеку вернёт
+            # в список игр, а не в пропущенный выбор раздела.
+            sub_key = next(iter(game["sections"]))
+            self._show_demp_section(chat_id, cat_key, sub_key,
+                                    message_id, page=0)
+            return
         items = sorted(game["sections"].items(),
                        key=lambda kv: kv[1]["name"].casefold())
         page_items, page, total = paginate(items, page, per_page=10)
@@ -1233,10 +1249,12 @@ class PanelExtraMixin:
         rows.append([("⬅️ Назад", "nat:price")])
         self._show(
             chat_id,
-            f"🎮 <b>{_esc(game['name'])}</b>\n"
-            f"Правил: {game['total']} · 🟢{game['active']} "
-            f"🔴{game['total'] - game['active']} · "
-            f"разделов: {len(game['sections'])}\n\nВыбери раздел.",
+            f"🎮 <b>{_esc(game['name'])}</b>\n\n"
+            f"📦 Правил: {game['total']}\n"
+            f"🟢 Активных: {game['active']}\n"
+            f"🔴 Выключенных: {game['total'] - game['active']}\n"
+            f"📂 Разделов: {len(game['sections'])}\n\n"
+            "Выбери раздел.",
             rows, message_id)
 
     def _show_demp_section(self, chat_id: int, cat_key: str,
@@ -1270,15 +1288,17 @@ class PanelExtraMixin:
             coef = (self.native.state.get("sbp_coef") or {}).get(
                 str(sub_key)) or {}
             if coef.get("coef"):
-                coef_line = (f"\nСтавка СБП категории: "
-                             f"+{(float(coef['coef']) - 1) * 100:.2f}% "
-                             f"(перепроверка раз в час)")
+                coef_line = (f"\n📊 Ставка СБП категории: "
+                             f"+{(float(coef['coef']) - 1) * 100:.2f}%"
+                             f"\n🔁 Перепроверка ставки: раз в час")
         self._show(
             chat_id,
-            f"📂 <b>{_esc(game.get('name') or '')} → "
-            f"{_esc(section['name'])}</b>\n"
-            f"Правил: {section['total']} · 🟢{section['active']} "
-            f"🔴{section['total'] - section['active']}{coef_line}"
+            f"🎮 <b>{_esc(game.get('name') or '')}</b>\n"
+            f"📂 <b>{_esc(section['name'])}</b>\n\n"
+            f"📦 Правил: {section['total']}\n"
+            f"🟢 Активных: {section['active']}\n"
+            f"🔴 Выключенных: {section['total'] - section['active']}"
+            f"{coef_line}"
             "\n\nВыбери лот для настройки.",
             rows, message_id)
 
@@ -1291,19 +1311,13 @@ class PanelExtraMixin:
             self._show_demping(chat_id, message_id)
             return
         title = self._demp_lot_title(str(lot_id), rule)
+        cached = {}
+        try:
+            cached = self.engine.lots_cache.get_lot(lot_id) or {}
+        except Exception:  # noqa: BLE001
+            cached = {}
         last = (native.state.get("price_last") or {}).get(str(lot_id)) or {}
-        last_line = ""
-        if last.get("price") is not None:
-            last_line = (f"\nПоследняя цель: {float(last['price']):.2f} ₽"
-                         + (f", конкурент {float(last['competitor']):.2f} ₽"
-                            if last.get("competitor") is not None else ""))
-        sub_id = rule.get("subcategory_id")
-        if not sub_id:
-            try:
-                cached = self.engine.lots_cache.get_lot(lot_id) or {}
-                sub_id = cached.get("subcategory_id")
-            except Exception:  # noqa: BLE001
-                sub_id = None
+        sub_id = rule.get("subcategory_id") or cached.get("subcategory_id")
         coef = None
         if sub_id:
             coef = (native.state.get("sbp_coef") or {}).get(
@@ -1311,12 +1325,45 @@ class PanelExtraMixin:
             coef = float(coef["coef"]) if coef.get("coef") else None
         base_price = float(rule.get("min_base_price") or 0)
         floor = native.effective_min_price(rule, coef)
-        coef_line = (
-            f"\n💵 Цена: {base_price:.2f} ₽ · ставка СБП категории: "
-            + (f"+{(coef - 1) * 100:.2f}%" if coef else "ещё не проверена")
-            + f" · мин. цена по СБП: {floor:.2f} ₽"
-            "\nСтавка перепроверяется раз в час, мин. по СБП "
-            "пересчитывается сама.")
+        # Аккуратными блоками: лот, место, деньги, подсказка. Каждая
+        # величина своей подписанной строкой, между блоками пустая.
+        info_lines = [f"🏷 {_esc(title[:120])}"]
+        if cached.get("category_name"):
+            info_lines.append(
+                f"🎮 Игра: {_esc(cached['category_name'])}")
+        if cached.get("subcategory_name"):
+            info_lines.append(
+                f"📂 Раздел: {_esc(cached['subcategory_name'])}")
+        if cached.get("server"):
+            info_lines.append(f"🖥 Сервер: {_esc(cached['server'])}")
+        if cached.get("side"):
+            info_lines.append(f"🧭 Сторона: {_esc(cached['side'])}")
+        if cached.get("amount") is not None:
+            amount = cached["amount"]
+            amount_label = (f"{amount:g}" if isinstance(amount, (int, float))
+                            else str(amount))
+            info_lines.append(f"📦 Количество: {_esc(amount_label)}")
+        money_lines = [
+            f"💵 Цена: {base_price:.2f} ₽",
+            "📊 Ставка СБП категории: "
+            + (f"+{(coef - 1) * 100:.2f}%" if coef
+               else "ещё не проверена"),
+            f"🛡 Мин. цена по СБП: {floor:.2f} ₽",
+            f"💰 Макс. цена по СБП: {rule.get('max_price', 99999)} ₽",
+        ]
+        if last.get("price") is not None:
+            money_lines.append(
+                f"🎯 Последняя цель: {float(last['price']):.2f} ₽")
+            if last.get("competitor") is not None:
+                money_lines.append(
+                    f"👀 Конкурент был: {float(last['competitor']):.2f} ₽")
+        screen_text = (
+            f"📉 <b>Настройки лота #{_esc(lot_id)}</b>\n\n"
+            + "\n".join(info_lines)
+            + "\n\n" + "\n".join(money_lines)
+            + "\n\nУказывай просто цену — пол по СБП бот ставит сам "
+              "по ставке категории и перепроверяет её раз в час."
+            + "\n\nВыбери параметр ниже.")
         rows = [
             [(f"🔍 Ключи: {str(rule.get('triggers') or '—')[:34]}",
               f"nat:demp_r_edit:{lot_id}:triggers")],
@@ -1340,14 +1387,7 @@ class PanelExtraMixin:
             [("🗑 Удалить правило", f"nat:demp_r_del:{lot_id}")],
             [("⬅️ Назад", "nat:price")],
         ]
-        self._show(
-            chat_id,
-            f"📉 <b>Настройки лота #{_esc(lot_id)}</b>\n"
-            f"{_esc(title[:90])}\n"
-            "Указывай просто цену — пол по СБП бот ставит сам по "
-            "ставке категории. Макс — цена покупателя по СБП."
-            f"{coef_line}{last_line}\n\nВыбери параметр ниже.",
-            rows, message_id)
+        self._show(chat_id, screen_text, rows, message_id)
 
     def _show_demp_add(self, chat_id: int, message_id: int | None = None,
                        page: int = 0) -> None:
@@ -1989,25 +2029,21 @@ class PanelExtraMixin:
         chat_id = message.chat.id
         pending = self._pending.get(user_id)
         if not pending:
-            # Просто присланный админом .py — плагин, ставим сразу.
+            # Плагины файлом из панели не ставятся: Chat Sync и остальные
+            # бывшие плагины — встроенные функции SpaceFunPay.
             filename = str(getattr(message.document, "file_name", "") or "")
-            if filename.lower().endswith(".py") and self.plugins is not None:
-                try:
-                    filename, content = self._download_document(message)
-                except Exception as exc:  # noqa: BLE001
-                    self._screen(chat_id,
-                                 f"❌ Не удалось скачать файл: {_esc(exc)}")
-                    return True
-                ok, message_text = self.plugins.install(filename, content)
-                self._note(chat_id, ("✅ " if ok else "❌ ")
-                           + _esc(message_text))
-                self._show_plugins(chat_id)
+            if filename.lower().endswith(".py"):
+                self._screen(
+                    chat_id,
+                    "🧩 Плагины файлом больше не ставятся: синхронизация "
+                    "чатов и остальные функции уже встроены в SpaceFunPay "
+                    "и настраиваются в своих разделах панели.")
                 return True
             self._screen(
                 chat_id,
                 "📄 Файл получил, но не знаю, что с ним делать. Сначала выберите "
                 "действие в панели: товар файлом — в правиле автовыдачи, "
-                "плагин — в разделе «Плагины», конфиг — в «Настройках».")
+                "конфиг — в «Настройках».")
             return True
         action = pending.get("action")
         data = pending.get("data") or {}
@@ -2037,10 +2073,8 @@ class PanelExtraMixin:
             self._show_delivery_rule(chat_id, index)
             return True
         if action == "plugin_install":
-            ok, message_text = (self.plugins.install(filename, content)
-                                if self.plugins else (False, "Плагины недоступны."))
-            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
-            self._show_plugins(chat_id)
+            # Старое ожидание ввода из прошлой версии: плагины не ставим.
+            self.show_main_menu(chat_id)
             return True
         if action == "backup_restore":
             from .backup import restore_backup
@@ -2612,8 +2646,16 @@ class PanelExtraMixin:
 
     def _show_game(self, chat_id: int, category_id: str, page: int = 0,
                    message_id: int | None = None) -> None:
-        self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
         name, lots, sections = self._game_stats(category_id)
+        if len(sections) == 1:
+            # Один раздел — сразу в его лоты, без экрана выбора, как
+            # в демпинге. «Назад» по стеку вернёт в список игр.
+            sub = sections[0]["subcategory_id"]
+            self._show_section(
+                chat_id, "none" if sub is None else str(sub),
+                page=0, message_id=message_id)
+            return
+        self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
         page_items, page, total = paginate(sections, page)
         self._game_sections_page[(chat_id, category_id)] = page
         self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
@@ -2713,7 +2755,16 @@ class PanelExtraMixin:
                           f"lot:bulk:s:{subcategory_id}:off")])
             rows.append([("💰 Цены раздела ±%", f"lot:pct:s:{subcategory_id}")])
         game_page = self._game_sections_page.get((chat_id, category_id), 0)
-        rows.append([("⬅️ К разделам игры",
+        single_section = len(
+            self.engine.lots_cache.sections_of_game(category_id)) == 1
+        if single_section and category_id != "none":
+            # Экран игры пропущен — его действия живут здесь.
+            rows.append([("🔎 Пересканировать игру",
+                          f"lot:scan_game:{category_id}"),
+                         ("⬆️ Поднять лоты игры",
+                          f"lot:raise_game:{category_id}")])
+        rows.append([("⬅️ К играм" if single_section
+                      else "⬅️ К разделам игры",
                       f"lot:game:{category_id}:{game_page}")])
         self._show(
             chat_id,

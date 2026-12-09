@@ -515,6 +515,23 @@ class ChatSyncService:
             message_thread_id=thread_id, reply_markup=reply_markup,
             disable_notification=disable_notification)
 
+    def send_to_general(self, text: str) -> bool:
+        """Сообщение в General синк-группы (без message_thread_id).
+
+        True — ушло в группу; False — группа не привязана/синк выключен/
+        отправка не удалась, вызывающий делает фолбэк в личку админу.
+        Ошибка логируется коротко и наружу не пробрасывается.
+        """
+        if not self.enabled or self.group_id is None:
+            return False
+        try:
+            self._call_group("send_message", self.group_id, text[:4096])
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Синхронизация чатов: сообщение в General "
+                           "не ушло (%s)", type(exc).__name__)
+            return False
+
     # --- темы -------------------------------------------------------------------
     def _chat_lock(self, chat_id: Any) -> threading.RLock:
         key = str(chat_id)

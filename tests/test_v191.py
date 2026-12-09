@@ -31,7 +31,7 @@ def calc_with(coefs):
 
 class TestSbpRates(DempingBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.1")
+        self.assertEqual(__version__, "1.9.2")
 
     def test_rate_differs_by_category_and_plain_price_input(self):
         # Maxim указывает просто цену, пол по СБП ставит бот по ставке
@@ -185,7 +185,7 @@ class TestDempingHierarchy(PanelBase):
         text = self.last_text()
         self.assertIn("Цена: 200.00 ₽", text)
         self.assertIn("+8.00%", text)
-        self.assertIn("мин. цена по СБП: 216.00 ₽", text)
+        self.assertIn("Мин. цена по СБП: 216.00 ₽", text)
         # Назад по стеку: раздел → игра → демпинг.
         self.panel._handle_callback(self.call("panel:back"))
         self.assertIn("Алмазы", self.last_text())

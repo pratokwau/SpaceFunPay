@@ -804,6 +804,49 @@ class EventHandler:
         except Exception:
             logger.exception("Автоответ на системное сообщение не ушёл")
 
+    def _maybe_greeting(self, message: Any) -> bool:
+        """Приветствие покупателю с кулдауном; True — отправлено."""
+        chat_id = getattr(message, "chat_id", None)
+        if chat_id is None or self.offers_hidden:
+            return False
+        if not self.config.module_enabled("greeting"):
+            return False
+        author_id = getattr(message, "author_id", None)
+        # У системных сообщений автор — FunPay, покупатель — имя чата.
+        username = (getattr(message, "chat_name", "")
+                    if author_id == 0 else
+                    getattr(message, "author", "")) or \
+            getattr(message, "chat_name", "") or ""
+        if self.blacklist_blocks(str(username), author_id, "response"):
+            return False
+        greeting_cfg = self.config.section("greeting")
+        if not self.state.greeting_due(
+                chat_id,
+                cooldown_days=float(
+                    greeting_cfg.get("cooldown_days", 1) or 0),
+                only_new_chats=bool(
+                    greeting_cfg.get("only_new_chats", False))):
+            return False
+        greeting = self.config.template("greeting")
+        if not greeting:
+            return False
+        values = {
+            "username": username,
+            "chat_id": chat_id,
+            "seller": str(getattr(self.account, "username", "") or ""),
+            "lot_name": "",
+            "order_id": "",
+            "message_text": getattr(message, "text", None) or "",
+        }
+        try:
+            self.send_to_buyer(chat_id, templates.render(greeting, values))
+        except Exception:
+            logger.exception(
+                "Не удалось отправить приветствие в чат %s", chat_id)
+            return False
+        self.state.mark_greeting_sent(chat_id)
+        return True
+
     def on_new_message(self, message: Any, sync_ignore: bool = False) -> None:
         # Команда продавца (/готово) — до пропуска своих сообщений.
         # Работает и из Telegram-темы синк-плагина (sync_ignore её не глушит).
@@ -828,6 +871,11 @@ class EventHandler:
         if author_id == 0 or (msg_type and msg_type != "NON_SYSTEM"):
             # Системные сообщения FunPay: обычные автоответы не срабатывают,
             # но правила с allow_system — да (например, сообщение о возврате).
+            # Приветствие на системные — только если Maxim включил тумблер
+            # «Отвечать на системные сообщения» (по умолчанию выкл).
+            if not bool(self.config.section("greeting")
+                        .get("ignore_system", True)):
+                self._maybe_greeting(message)
             self._maybe_system_autoresponse(message)
             return
 
@@ -849,27 +897,7 @@ class EventHandler:
 
         block_response = self.blacklist_blocks(str(username), author_id, "response")
         first_message = chat_id is not None and not self.state.is_greeted(chat_id)
-        greeting_cfg = self.config.section("greeting")
-        greeting_due = chat_id is not None and self.state.greeting_due(
-            chat_id,
-            cooldown_days=float(greeting_cfg.get("cooldown_days", 1) or 0),
-            only_new_chats=bool(greeting_cfg.get("only_new_chats", False)))
-        greeted_now = False
-        if (
-            not block_response
-            and not self.offers_hidden
-            and self.config.module_enabled("greeting")
-            and chat_id is not None
-            and greeting_due
-        ):
-            greeting = self.config.template("greeting")
-            if greeting:
-                try:
-                    self.send_to_buyer(chat_id, templates.render(greeting, values))
-                    greeted_now = True
-                    self.state.mark_greeting_sent(chat_id)
-                except Exception:
-                    logger.exception("Не удалось отправить приветствие в чат %s", chat_id)
+        greeted_now = self._maybe_greeting(message)
 
         if (not block_response and self.config.module_enabled("auto_response")
                 and not greeted_now):

@@ -66,6 +66,15 @@ def _short_value(value: Any, limit: int = 300) -> str:
 def _esc(value: Any) -> str:
     return html.escape(str(value))
 
+def clip_label(text: Any, limit: int) -> str:
+    """Обрезка только для кнопок (лимит Telegram) — с многоточием.
+
+    В тексте сообщения названия лотов показываются целиком.
+    """
+    text = str(text)
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
 
 def paginate(items: list, page: int, per_page: int = PAGE_SIZE):
     """(срез страницы, номер страницы, всего страниц)."""
@@ -125,6 +134,18 @@ class PanelExtraMixin:
     def _template_owner(self, name: str) -> str:
         return self.TEMPLATE_OWNERS.get(name, "menu:main")
 
+    def _open_owner_screen(self, data: str, chat_id: int,
+                           user_id: int) -> None:
+        """Открыть экран-владелец по его callback-данным."""
+        from types import SimpleNamespace
+        call = SimpleNamespace(
+            data=data, id="cb",
+            from_user=SimpleNamespace(id=user_id),
+            message=SimpleNamespace(
+                message_id=self._panel_message.get(chat_id),
+                chat=SimpleNamespace(id=chat_id)))
+        self._handle_callback(call)
+
     def _show_templates(self, chat_id: int, message_id: int | None = None) -> None:
         # Совместимость со старыми кнопками: отдельного раздела шаблонов нет.
         self.show_main_menu(chat_id, message_id)
@@ -137,7 +158,9 @@ class PanelExtraMixin:
         if name not in TEMPLATE_TITLES:
             self.show_main_menu(chat_id, message_id)
             return
-        if action == "edit":
+        if action in ("edit", "set"):
+            # Одно нажатие — сразу ввод нового текста (текущий и пример
+            # показаны в приглашении), без промежуточного экрана.
             current = self.config.template(name)
             preview = templates.render(current, {
                 "username": "Покупатель", "order_id": "ABC123",
@@ -147,21 +170,16 @@ class PanelExtraMixin:
                 "subcategory": "Ключи", "currency": "₽", "buyer_id": 555,
                 "chat_id": "users-555-777",
             })
-            self._show(
-                chat_id,
-                f"{TEMPLATE_TITLES[name]}\n\n<b>Сейчас:</b>\n<code>{_esc(current)}</code>\n\n"
-                f"<b>Пример:</b>\n{_esc(preview)}",
-                [[("✏️ Изменить", f"tpl:set:{name}")],
-                 [("⬅️ Назад", self._template_owner(name))]],
-                message_id)
-        elif action == "set":
             self._pending[user_id] = {"action": "set_template_event",
                                       "data": {"name": name}}
             self._screen(
                 chat_id,
-                f"Пришлите новый текст шаблона «{TEMPLATE_TITLES[name]}». "
-                "Переменные вида $username подставятся автоматически. "
-                "/cancel — отмена.")
+                f"{TEMPLATE_TITLES[name]}\n\n"
+                f"<b>Сейчас:</b>\n<code>{_esc(current)}</code>\n\n"
+                f"<b>Пример:</b>\n{_esc(preview)}\n\n"
+                "Пришлите новый текст. Переменные вида $username "
+                "подставятся автоматически. /cancel — отмена.",
+                [[("⬅️ Отмена", self._template_owner(name))]])
 
     # --- пользователи (админы панели) ----------------------------------------------
     def _show_users(self, chat_id: int, message_id: int | None = None,
@@ -690,9 +708,13 @@ class PanelExtraMixin:
         section = self.config.section("greeting")
         enabled = self.config.module_enabled("greeting")
         cooldown = section.get("cooldown_days", 1)
+        respond_system = not bool(section.get("ignore_system", True))
         rows = [
             [(f"{'✅' if enabled else '⬜'} Приветствие", "mod:greeting")],
             [("✏️ Текст приветствия", "tpl:edit:greeting")],
+            [(f"{'✅' if respond_system else '⬜'} "
+              "Отвечать на системные сообщения",
+              "set:greet_ignore_system")],
             [(f"⏳ Кулдаун: {cooldown:g} дн.", "set:greet_cooldown")],
             self._back_row(),
         ]
@@ -701,8 +723,11 @@ class PanelExtraMixin:
             "👋 <b>Приветствие покупателя</b>\n\n"
             f"Состояние: {'✅ включено' if enabled else '⬜ выключено'}\n"
             "Покупатель пишет в чат (новый или старый) — бот отправляет "
-            "приветствие. Системные сообщения FunPay игнорируются. "
-            f"Повторно в том же чате — не чаще раза в {cooldown:g} дн.\n\n"
+            "приветствие. "
+            + ("На системные сообщения FunPay бот тоже отвечает "
+               "приветствием. " if respond_system else
+               "Системные сообщения FunPay игнорируются. ")
+            + f"Повторно в том же чате — не чаще раза в {cooldown:g} дн.\n\n"
             f"<b>Текст:</b>\n<code>{_esc(self.config.template('greeting'))}</code>",
             rows, message_id)
 
@@ -1318,7 +1343,7 @@ class PanelExtraMixin:
         ]
         for cat_key, game in page_items:
             rows.append([(
-                f"🎮 {game['name'][:36]} · 🟢{game['active']} "
+                f"🎮 {clip_label(game['name'], 36)} · 🟢{game['active']} "
                 f"🔴{game['total'] - game['active']} · "
                 f"разделов: {len(game['sections'])}",
                 f"nat:demp_game:{cat_key}:0")])
@@ -1422,7 +1447,7 @@ class PanelExtraMixin:
         items = sorted(game["sections"].items(),
                        key=lambda kv: kv[1]["name"].casefold())
         page_items, page, total = paginate(items, page, per_page=10)
-        rows = [[(f"📂 {section['name'][:36]} · 🟢{section['active']} "
+        rows = [[(f"📂 {clip_label(section['name'], 36)} · 🟢{section['active']} "
                   f"🔴{section['total'] - section['active']} · "
                   f"лотов: {section['total']}",
                   f"nat:demp_section:{cat_key}:{sub_key}:0")]
@@ -1460,7 +1485,7 @@ class PanelExtraMixin:
         for lot_id, rule in page_items:
             mark = "🟢" if rule.get("active", True) else "🔴"
             title = self._demp_lot_title(lot_id, rule)
-            rows.append([(f"{mark} #{lot_id} · {title[:44]}",
+            rows.append([(f"{mark} #{lot_id} · {clip_label(title, 44)}",
                           f"nat:demp_rule:{lot_id}")])
         nav = page_nav_row(
             f"nat:demp_section:{cat_key}:{sub_key}", page, total)
@@ -1512,7 +1537,7 @@ class PanelExtraMixin:
         floor = native.effective_min_price(rule, coef)
         # Аккуратными блоками: лот, место, деньги, подсказка. Каждая
         # величина своей подписанной строкой, между блоками пустая.
-        info_lines = [f"🏷 {_esc(title[:120])}"]
+        info_lines = [f"🏷 {_esc(title)}"]
         if cached.get("category_name"):
             info_lines.append(
                 f"🎮 Игра: {_esc(cached['category_name'])}")
@@ -1551,7 +1576,7 @@ class PanelExtraMixin:
               "проверки ставок СБП."
             + "\n\nВыбери параметр ниже.")
         rows = [
-            [(f"🔍 Ключи: {str(rule.get('triggers') or '—')[:34]}",
+            [(f"🔍 Ключи: {clip_label(str(rule.get('triggers') or '—'), 34)}",
               f"nat:demp_r_edit:{lot_id}:triggers")],
             [(f"🆔 ID: {lot_id}", f"nat:demp_r_edit:{lot_id}:offer_id"),
              (f"{'🟢 Активно' if rule.get('active', True) else '🔴 Выключено'}",
@@ -1592,7 +1617,7 @@ class PanelExtraMixin:
         for lot in page_items:
             mark = "🟢" if lot.get("active") else "🔴"
             rows.append([(f"{mark} #{lot.get('id')} · "
-                          f"{str(lot.get('title') or '')[:44]}",
+                          f"{clip_label(str(lot.get('title') or ''), 44)}",
                           f"nat:demp_add_lot:{lot.get('id')}")])
         nav = page_nav_row("nat:demp_add", page, total)
         if nav:
@@ -1630,7 +1655,7 @@ class PanelExtraMixin:
             game["count"] += 1
         items = sorted(games.items(), key=lambda kv: -kv[1]["count"])
         page_items, page, total = paginate(items, page, per_page=10)
-        rows = [[(f"🎮 {game['name'][:36]} · лотов без правила: "
+        rows = [[(f"🎮 {clip_label(game['name'], 36)} · лотов без правила: "
                   f"{game['count']}",
                   f"nat:demp_mass_game:{cat_id}:0")]
                 for cat_id, game in page_items]
@@ -1661,7 +1686,7 @@ class PanelExtraMixin:
             section["count"] += 1
         items = sorted(sections.items(), key=lambda kv: -kv[1]["count"])
         page_items, page, total = paginate(items, page, per_page=10)
-        rows = [[(f"📂 {section['name'][:36]} · {section['count']}",
+        rows = [[(f"📂 {clip_label(section['name'], 36)} · {section['count']}",
                   f"nat:demp_mass:sec:{sub_id}")]
                 for sub_id, section in page_items]
         nav = page_nav_row(f"nat:demp_mass_game:{category_id}", page, total)
@@ -2753,8 +2778,8 @@ class PanelExtraMixin:
             })
             self._note(
                 chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
-            self._callback_templates(f"tpl:edit:{name}", chat_id, None,
-                                     user_id)
+            self._open_owner_screen(self._template_owner(name), chat_id,
+                                    user_id)
             return True
         if action == "sync_add_bot":
             sync = getattr(self, "chat_sync", None)
@@ -2992,7 +3017,7 @@ class PanelExtraMixin:
         for game in page_items:
             cat = game["category_id"]
             rows.append([(
-                f"🎮 {game['name'][:34]} ({game['total']}) "
+                f"🎮 {clip_label(game['name'], 34)} ({game['total']}) "
                 f"🟢{game['active']} 🔴{game['inactive']} · "
                 f"разделов {game.get('sections', 1)}",
                 f"lot:game:{cat if cat is not None else 'none'}:0")])
@@ -3050,7 +3075,7 @@ class PanelExtraMixin:
         for section in page_items:
             sub = section["subcategory_id"]
             rows.append([(
-                f"📂 {section['name'][:36]} ({section['total']}) "
+                f"📂 {clip_label(section['name'], 36)} ({section['total']}) "
                 f"🟢{section['active']} 🔴{section['inactive']}",
                 f"lot:sec:{sub if sub is not None else 'none'}:0")])
         nav = page_nav_row(f"lot:gpage:{category_id}", page, total)
@@ -3106,7 +3131,7 @@ class PanelExtraMixin:
 
     def _lot_button(self, lot: dict) -> tuple[str, str]:
         mark = "🟢" if lot.get("active") else "🔴"
-        title = str(lot.get("title") or f"Лот {lot.get('id')}")[:42]
+        title = clip_label(str(lot.get("title") or f"Лот {lot.get('id')}"), 42)
         price = lot.get("price")
         currency = lot.get("currency") or ""
         suffix = f" — {price:g} {currency}".rstrip() \
@@ -3172,7 +3197,7 @@ class PanelExtraMixin:
             text, data = self._lot_button(lot)
             where = " → ".join(x for x in (lot.get("category_name"),
                                            lot.get("subcategory_name")) if x)
-            rows.append([(f"{text[:34]} · {where[:26]}" if where else text,
+            rows.append([(f"{clip_label(text, 34)} · {clip_label(where, 26)}" if where else text,
                           data)])
         nav = page_nav_row("lot:searchres", page, total)
         if nav:
@@ -3442,7 +3467,7 @@ class PanelExtraMixin:
         back = self._bulk_back(chat_id, scope, scope_id)
         factor = 1.0 + percent / 100.0
         preview = "\n".join(
-            f"• {_esc(str(lot.get('title') or lot.get('id'))[:40])}: "
+            f"• {_esc(str(lot.get('title') or lot.get('id')))}: "
             f"{lot['price']:g} → {max(0.01, round(lot['price'] * factor, 2)):g}"
             for lot in priced[:5])
         sign = f"+{percent:g}" if percent > 0 else f"{percent:g}"

@@ -29,7 +29,7 @@ from .config import Config
 from .delivery import DEFAULT_TEMPLATE, DeliveryRule
 from .engine import FunPayEngine, test_connection
 from .i18n import tr
-from .panel_extra import PanelExtraMixin, page_nav_row, paginate
+from .panel_extra import PanelExtraMixin, clip_label, page_nav_row, paginate
 from .plugins import PluginManager
 from .storage import GoodsStock, StateStore
 from .updater import BotUpdater, UpdateCheck
@@ -1503,7 +1503,7 @@ class TelegramPanel(PanelExtraMixin):
         for index, rule in page_rules:
             mark = "✅" if rule.enabled else "⬜"
             stock = "∞" if rule.infinite else str(self._stock(rule).count())
-            rows.append([(f"{mark} {rule.name} — на складе {stock}",
+            rows.append([(f"{mark} {clip_label(rule.name, 44)} — на складе {stock}",
                           f"del:rule:{index}")])
         nav = page_nav_row("del:page", page, total)
         if nav:
@@ -1551,9 +1551,15 @@ class TelegramPanel(PanelExtraMixin):
             return "✅" if effective else "⬜"
         photo_label = (f"photo{rule.photo_id}" if rule.photo_id
                        else "не привязано")
+        # Полное название целиком: у импортированных правил name мог
+        # быть обрезан при импорте, а description_exact хранит целиком.
+        full_title = rule.name
+        exact = (rule.description_exact or "").strip()
+        if exact and exact.startswith(rule.name) and len(exact) > len(rule.name):
+            full_title = exact
         text = (
             f"🚀 <b>Правило автовыдачи</b>\n\n"
-            f"🏷 {_esc(rule.name)}\n\n"
+            f"🏷 {_esc(full_title)}\n\n"
             f"{'✅ Состояние: включено' if rule.enabled else '⬜ Состояние: выключено'}\n"
             f"📦 На складе: {'∞ (без файла)' if rule.infinite else str(self._stock(rule).count()) + ' ед.'}\n"
             f"📷 Фото: {photo_label}\n\n"
@@ -1630,7 +1636,7 @@ class TelegramPanel(PanelExtraMixin):
         rule = rules[index]
         photos = self._uploaded_photos()
         lines = ["📷 <b>Фото правила</b>", "",
-                 f"🏷 {_esc(rule.name)}",
+                 f"🏷 {_esc(rule.description_exact or rule.name)}",
                  f"Сейчас: {('photo' + str(rule.photo_id)) if rule.photo_id else 'не привязано'}",
                  "",
                  "При автовыдаче фото сразу отправится покупателю "
@@ -1683,7 +1689,7 @@ class TelegramPanel(PanelExtraMixin):
                     mark = "🟢" if getattr(lot, "active", False) else "🔴"
                     game = getattr(getattr(lot, "subcategory", None), "category", None)
                     game_name = getattr(game, "name", "") if game else ""
-                    label = f"{mark} {title[:45]}" + (f" · {game_name[:20]}" if game_name else "")
+                    label = f"{mark} {clip_label(title, 45)}" + (f" · {clip_label(game_name, 20)}" if game_name else "")
                     rows.append([(label, f"del:pick:{offset + i}")])
                 nav = page_nav_row("del:add_lot", page_now, total)
                 if nav:

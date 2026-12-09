@@ -323,7 +323,7 @@ def buyer_to_base_price(buyer_price: float, coefficient: float) -> float:
 
 
 def _esc_title(title: str) -> str:
-    return html.escape(str(title)[:60])
+    return html.escape(str(title))
 
 
 def target_price(competitor_price: float | None, rule: dict[str, Any],

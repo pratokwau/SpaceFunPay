@@ -17,13 +17,14 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import templates
+from . import __version__, templates
 from .autoresponse import AutoResponseRule
 from .config import Config
 from .delivery import DEFAULT_TEMPLATE, DeliveryRule
 from .engine import FunPayEngine, test_connection
 from .plugins import PluginManager
 from .storage import GoodsStock, StateStore
+from .updater import BotUpdater, UpdateCheck
 
 logger = logging.getLogger("spacefunpay.telegram")
 
@@ -68,12 +69,18 @@ class TelegramPanel:
         state: StateStore,
         engine: FunPayEngine,
         plugins: PluginManager | None = None,
+        updater: BotUpdater | None = None,
+        restart_argv: list[str] | None = None,
     ):
         self.config = config
         self.base_dir = Path(base_dir)
         self.state = state
         self.engine = engine
         self.plugins = plugins
+        self.updater = updater or BotUpdater(self.base_dir)
+        # Аргументы исходного запуска для execv-перезапуска после обновления.
+        self.restart_argv = restart_argv
+        self._update_in_progress = False
         self.bot: Any = None
         self._pending: dict[int, dict[str, Any]] = {}
         self._reply_tokens: dict[str, Any] = {}
@@ -133,6 +140,7 @@ class TelegramPanel:
 
     def greet_admins(self) -> None:
         """Первое сообщение админам после установки/запуска."""
+        self._report_pending_update()
         if not self.config.golden_key:
             text = ("🪐 <b>SpaceFunPay установлен!</b>\n\n"
                     "Осталось подключить FunPay. Нажмите /start — проведу по настройке "
@@ -148,6 +156,32 @@ class TelegramPanel:
                 self.bot.send_message(admin_id, text)
             except Exception:
                 logger.exception("Не удалось написать админу %s", admin_id)
+
+    def _report_pending_update(self) -> None:
+        """После перезапуска с обновлением: «✅ Обновлён: старый → новый»."""
+        try:
+            pending = self.updater.read_and_clear_pending()
+        except Exception:
+            logger.exception("Не удалось прочитать update_pending.json")
+            return
+        if not pending or self.bot is None:
+            return
+        from_commit = str(pending.get("from_commit") or "")[:7] or "—"
+        to_commit = str(pending.get("to_commit") or "")[:7] or "—"
+        if from_commit == to_commit:
+            text = (f"♻️ <b>SpaceFunPay перезапущен</b> и работает.\n"
+                    f"Версия {__version__}, коммит <code>{to_commit}</code>.")
+        else:
+            text = (f"✅ <b>SpaceFunPay обновлён:</b> "
+                    f"<code>{from_commit}</code> → <code>{to_commit}</code>\n"
+                    f"Версия {__version__}, бот перезапущен и работает.")
+        chat_id = pending.get("chat_id")
+        targets = [int(chat_id)] if chat_id else list(self.config.admin_ids)
+        for target in targets:
+            try:
+                self.bot.send_message(target, text)
+            except Exception:
+                logger.exception("Не удалось сообщить об обновлении в чат %s", target)
 
     # ----------------------------------------------------------------- хелперы
     def _is_admin(self, user_id: int | None) -> bool:
@@ -226,6 +260,7 @@ class TelegramPanel:
             [("🚀 Автовыдача", "menu:delivery"), ("💬 Автоответы", "menu:answers")],
             [("🔑 FunPay", "menu:funpay"), ("🔔 Уведомления", "menu:notify")],
             [("⬆️ Поднятие лотов", "menu:raise"), ("🧩 Плагины", "menu:plugins")],
+            [("🔄 Обновить бота", "menu:update")],
         ]
 
     def show_main_menu(self, chat_id: int, message_id: int | None = None) -> None:
@@ -445,6 +480,10 @@ class TelegramPanel:
             self._show_notify(chat_id, message_id)
         elif data == "menu:raise":
             self._show_raise(chat_id, message_id)
+        elif data == "menu:update":
+            self._show_update(chat_id, message_id)
+        elif data.startswith("upd:"):
+            self._callback_update(data, chat_id, message_id, user_id)
         elif data == "menu:plugins":
             names = [name for name, _ in self.plugins.plugins] if self.plugins else []
             text = ("🧩 <b>Плагины</b>\n\n" +
@@ -828,6 +867,122 @@ class TelegramPanel:
         elif action in ("check", "min"):
             self._pending[user_id] = {"action": f"raise_{action}", "data": {}}
             self.bot.send_message(chat_id, "Пришлите интервал в секундах (число). /cancel — отмена.")
+
+    # --- обновление бота с GitHub ---------------------------------------------------
+    def _show_update(self, chat_id: int, message_id: int | None = None) -> None:
+        self._show(chat_id, "🔄 <b>Обновление бота</b>\n\n⏳ Проверяю GitHub…",
+                   [[("⬅️ Назад", "menu:main")]], message_id)
+
+        def _work() -> None:
+            check = self.updater.check_updates()
+            self._render_update(chat_id, check, message_id)
+
+        threading.Thread(target=_work, name="spacefunpay-update-check",
+                         daemon=True).start()
+
+    def _render_update(self, chat_id: int, check: UpdateCheck,
+                       message_id: int | None = None) -> None:
+        current_line = (f"Коммит: <code>{_esc(check.current.describe())}</code>"
+                        if check.current else "Коммит: неизвестен")
+        head = (f"🔄 <b>Обновление бота</b>\n\n"
+                f"Текущая версия: <b>{__version__}</b>\n{current_line}\n\n")
+        if check.error:
+            self._show(chat_id, head + f"❌ {_esc(check.error)}",
+                       [[("🔁 Проверить ещё раз", "upd:check")],
+                        [("♻️ Просто перезапустить", "upd:restart_confirm")],
+                        [("⬅️ Назад", "menu:main")]], message_id)
+            return
+        if not check.has_updates:
+            self._show(
+                chat_id,
+                head + "✅ Установлена последняя версия, обновлений на GitHub нет.",
+                [[("🔁 Проверить ещё раз", "upd:check")],
+                 [("♻️ Просто перезапустить", "upd:restart_confirm")],
+                 [("⬅️ Назад", "menu:main")]], message_id)
+            return
+        lines = "\n".join(
+            f"• <code>{_esc(commit.short)}</code> {_esc(commit.subject)}"
+            for commit in check.commits)
+        self._show(
+            chat_id,
+            head + f"⬇️ На GitHub есть обновление: новых коммитов — {check.behind}.\n\n"
+                   f"{lines}",
+            [[("⬇️ Обновить и перезапустить", "upd:confirm")],
+             [("⬅️ Назад", "menu:main")]], message_id)
+
+    def _callback_update(self, data: str, chat_id: int, message_id: int,
+                         user_id: int) -> None:
+        action = data.split(":", 1)[1]
+        if action == "check":
+            self._show_update(chat_id, message_id)
+        elif action == "confirm":
+            self._show(
+                chat_id,
+                "⬇️ <b>Точно обновить бота?</b>\n\n"
+                "Скачаю новый код с GitHub, обновлю зависимости и "
+                "перезапущу бота. Настройки, товары, данные и плагины "
+                "сохранятся. На время перезапуска бот будет недоступен "
+                "несколько секунд.",
+                [[("✅ Да, обновить", "upd:do"), ("⬅️ Отмена", "menu:update")]],
+                message_id)
+        elif action == "do":
+            if self._update_in_progress:
+                self.bot.send_message(chat_id, "⏳ Обновление уже идёт, подождите.")
+                return
+            self._update_in_progress = True
+            threading.Thread(target=self._perform_update_work, args=(chat_id,),
+                             name="spacefunpay-update", daemon=True).start()
+        elif action == "restart_confirm":
+            self._show(
+                chat_id,
+                "♻️ <b>Перезапустить бота?</b>\n\n"
+                "Без обновления, просто рестарт. Настройки и товары сохранятся.",
+                [[("✅ Да, перезапустить", "upd:restart"),
+                  ("⬅️ Отмена", "menu:update")]],
+                message_id)
+        elif action == "restart":
+            if self._update_in_progress:
+                self.bot.send_message(chat_id, "⏳ Обновление уже идёт, подождите.")
+                return
+            current = self.updater.current_commit()
+            commit = current.sha if current else ""
+            self.updater.write_pending(chat_id, commit, commit)
+            self.bot.send_message(chat_id, "♻️ Перезапускаюсь…")
+            self.updater.schedule_restart(self.restart_argv)
+
+    def _perform_update_work(self, chat_id: int) -> None:
+        try:
+            def progress(text: str) -> None:
+                self.bot.send_message(chat_id, text)
+
+            result = self.updater.perform_update(progress=progress)
+            if not result.success:
+                self.bot.send_message(
+                    chat_id,
+                    f"❌ <b>Обновление не удалось.</b>\n{_esc(result.error or '')}",
+                    reply_markup=self._keyboard(
+                        [[("🔄 К обновлению", "menu:update")],
+                         [("⬅️ В меню", "menu:main")]]))
+                return
+            self.updater.write_pending(
+                chat_id, result.from_commit, result.to_commit,
+                version=result.version or None)
+            self.bot.send_message(
+                chat_id,
+                "♻️ Перезапускаюсь на новой версии… "
+                "Как поднимусь, напишу сюда.")
+            self.updater.schedule_restart(self.restart_argv)
+        except Exception:
+            logger.exception("Ошибка обновления бота")
+            try:
+                self.bot.send_message(
+                    chat_id,
+                    "❌ Обновление упало с неожиданной ошибкой, смотрите логи. "
+                    "Бот продолжает работать на старой версии.")
+            except Exception:
+                pass
+        finally:
+            self._update_in_progress = False
 
     # ------------------------------------------------------------------ текстовый ввод
     def _handle_pending(self, message: Any, pending: dict[str, Any]) -> None:

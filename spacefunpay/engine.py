@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import templates
+from . import __version__, templates
 from .autoresponse import AutoResponseRule, build_reply
 from .config import Config
 from .delivery import DeliveryRule, DeliveryService, order_title
@@ -69,7 +69,7 @@ def test_connection(config: Config) -> tuple[bool, str, Any | None]:
             user_agent=config.user_agent or None,
             proxy=config.proxy,
             locale=config.locale,
-            client_name="SpaceFunPay/1.0.0",
+            client_name=f"SpaceFunPay/{__version__}",
         )
         account.get()
     except Exception as exc:  # noqa: BLE001 - ошибку показываем админу как есть

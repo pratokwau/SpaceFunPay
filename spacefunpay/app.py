@@ -21,6 +21,7 @@ from .engine import FunPayEngine
 from .plugins import PluginContext, PluginManager
 from .storage import StateStore
 from .telegram_bot import TelegramPanel
+from .updater import BotUpdater
 
 logger = logging.getLogger("spacefunpay")
 
@@ -61,8 +62,17 @@ class SpaceFunPayApp:
         self.engine = FunPayEngine(
             self.config, self.base_dir, self.state, notifier, self.plugins
         )
+        self.updater = BotUpdater(self.base_dir)
+        # Аргументы повторного запуска после обновления из Telegram:
+        # тот же интерпретатор (venv), тот же main.py, та же папка.
+        # main() дописывает сюда --config, если он был задан.
+        self.restart_argv = [
+            sys.executable, str(self.base_dir / "main.py"),
+            "--base-dir", str(self.base_dir),
+        ]
         self.panel = TelegramPanel(
-            self.config, self.base_dir, self.state, self.engine, self.plugins
+            self.config, self.base_dir, self.state, self.engine, self.plugins,
+            updater=self.updater, restart_argv=self.restart_argv,
         )
 
     def run(self) -> int:
@@ -123,6 +133,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="путь к config.json (по умолчанию <base-dir>/configs/config.json)")
     args = parser.parse_args(argv)
     app = SpaceFunPayApp(args.base_dir, args.config)
+    if args.config:
+        # Сохраняем --config, чтобы перезапуск после обновления
+        # поднялся ровно с тем же конфигом.
+        app.restart_argv += ["--config", str(Path(args.config).resolve())]
     return app.run()
 
 

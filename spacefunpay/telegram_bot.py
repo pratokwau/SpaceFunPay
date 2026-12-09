@@ -104,6 +104,12 @@ class TelegramPanel(PanelExtraMixin):
         self._reply_counter = 0
         self._lots_cache: dict[int, list[Any]] = {}
         self._lock = threading.RLock()
+        # Панель живёт в ОДНОМ сообщении на чат: помним его id и все
+        # переходы/подтверждения/прогресс редактируют именно его.
+        self._panel_message: dict[int, int] = {}
+        self._panel_notes: dict[int, list[str]] = {}
+        self._panel_screen: dict[int, str] = {}
+        self._callback_toast: dict[int, Any] = {}
 
     # ------------------------------------------------------------------ запуск
     def start(self) -> None:
@@ -238,14 +244,67 @@ class TelegramPanel(PanelExtraMixin):
 
     def _show(self, chat_id: int, text: str, rows: list[list[tuple[str, str]]] | None = None,
               message_id: int | None = None) -> None:
+        """Показать экран панели в том же сообщении (edit), а не новым.
+
+        Новое сообщение отправляется только если редактировать нечего
+        (первый /menu) или edit невозможен (сообщение удалено/устарело);
+        его id запоминается как панельный, дальше снова только edit-ы.
+        «message is not modified» глотается молча.
+        """
+        notes = self._panel_notes.pop(chat_id, [])
+        if notes:
+            text = "\n".join(notes) + "\n\n" + text
         markup = self._keyboard(rows) if rows else None
-        if message_id is not None:
+        target = message_id if message_id is not None \
+            else self._panel_message.get(chat_id)
+        if target is not None:
             try:
-                self.bot.edit_message_text(text, chat_id, message_id, reply_markup=markup)
+                self.bot.edit_message_text(text, chat_id, target,
+                                           reply_markup=markup)
+                self._panel_message[chat_id] = target
                 return
-            except Exception:
-                pass
-        self.bot.send_message(chat_id, text, reply_markup=markup)
+            except Exception as exc:  # noqa: BLE001
+                if "not modified" in str(exc).lower():
+                    self._panel_message[chat_id] = target
+                    return
+                # Сообщение удалено/слишком старое — отправим новое ниже.
+        sent = self.bot.send_message(chat_id, text, reply_markup=markup)
+        sent_id = getattr(sent, "message_id", None)
+        if sent_id is not None:
+            self._panel_message[chat_id] = sent_id
+
+    def _toast(self, chat_id: int, text: str) -> bool:
+        """Всплывашка answer_callback_query вместо отдельного сообщения."""
+        call_id = self._callback_toast.pop(chat_id, None)
+        if call_id is None or self.bot is None:
+            return False
+        plain = re.sub(r"<[^>]+>", "", text).strip()
+        try:
+            self.bot.answer_callback_query(call_id, plain[:190])
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _note(self, chat_id: int, text: str) -> None:
+        """Короткое подтверждение: всплывашка + строка сверху следующего экрана.
+
+        Следующий _show (экран раздела) покажет заметку в том же панельном
+        сообщении, отдельное сообщение не плодится.
+        """
+        self._toast(chat_id, text)
+        self._panel_notes.setdefault(chat_id, []).append(text)
+
+    def _screen(self, chat_id: int, text: str,
+                rows: list[list[tuple[str, str]]] | None = None) -> None:
+        """Самостоятельный экран панели (ошибка, результат, приглашение ввода).
+
+        Редактирует панельное сообщение; кнопка внизу — «Отмена», если
+        ждём ввод админа, иначе «В меню».
+        """
+        if rows is None:
+            rows = [[("⬅️ Отмена", "panel:cancel")]] if self._pending \
+                else [[("⬅️ В меню", "menu:main")]]
+        self._show(chat_id, text, rows)
 
     def _delivery_rules(self) -> list[DeliveryRule]:
         raw = self.config.section("delivery").get("rules") or []
@@ -308,6 +367,7 @@ class TelegramPanel(PanelExtraMixin):
         ]
 
     def show_main_menu(self, chat_id: int, message_id: int | None = None) -> None:
+        self._panel_screen[chat_id] = "menu:main"
         self._show(chat_id, tr(self.config.language, "menu_title"),
                    self.main_menu_rows(), message_id)
 
@@ -343,14 +403,14 @@ class TelegramPanel(PanelExtraMixin):
         def _cancel(message: Any) -> None:
             if self._is_admin(message.from_user.id):
                 self._pending.pop(message.from_user.id, None)
-                bot.send_message(message.chat.id, "Отменено.")
+                self._note(message.chat.id, "Отменено.")
                 self.show_main_menu(message.chat.id)
 
         @bot.message_handler(commands=["help"])
         def _help(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
                 return
-            bot.send_message(
+            self._screen(
                 message.chat.id,
                 "🪐 <b>SpaceFunPay</b>\n"
                 "/menu — панель управления (всё настраивается там)\n"
@@ -380,7 +440,7 @@ class TelegramPanel(PanelExtraMixin):
                 self._handle_command(message)
             except Exception:
                 logger.exception("Ошибка команды %s", message.text)
-                bot.send_message(message.chat.id, "❌ Ошибка, смотрите логи.")
+                self._screen(message.chat.id, "❌ Ошибка, смотрите логи.")
 
         @bot.message_handler(content_types=["photo"])
         def _photo(message: Any) -> None:
@@ -390,7 +450,7 @@ class TelegramPanel(PanelExtraMixin):
                 self._handle_photo(message)
             except Exception:
                 logger.exception("Ошибка обработки фото")
-                bot.send_message(message.chat.id, "❌ Не удалось обработать фото.")
+                self._screen(message.chat.id, "❌ Не удалось обработать фото.")
 
         @bot.callback_query_handler(func=lambda call: True)
         def _callback(call: Any) -> None:
@@ -416,7 +476,7 @@ class TelegramPanel(PanelExtraMixin):
                 self._handle_document(message)
             except Exception:
                 logger.exception("Ошибка обработки документа")
-                bot.send_message(message.chat.id, "❌ Не удалось обработать файл, смотрите логи.")
+                self._screen(message.chat.id, "❌ Не удалось обработать файл, смотрите логи.")
 
         @bot.message_handler(content_types=["text"])
         def _text(message: Any) -> None:
@@ -430,7 +490,7 @@ class TelegramPanel(PanelExtraMixin):
                     self._handle_pending(message, pending)
                 except Exception:
                     logger.exception("Ошибка ввода %s", pending.get("action"))
-                    bot.send_message(message.chat.id, "❌ Что-то пошло не так, смотрите логи.")
+                    self._screen(message.chat.id, "❌ Что-то пошло не так, смотрите логи.")
                 return
             # Reply на уведомление = ответ покупателю в FunPay.
             reply = getattr(message, "reply_to_message", None)
@@ -450,7 +510,7 @@ class TelegramPanel(PanelExtraMixin):
         if command == "profile":
             def _work() -> None:
                 balance = self.engine.balance_text() or "не удалось получить"
-                self.bot.send_message(
+                self._screen(
                     chat_id,
                     f"👤 <b>{_esc(self.engine.username or 'FunPay не подключён')}</b>\n"
                     f"💰 Баланс: {_esc(balance)}")
@@ -465,25 +525,25 @@ class TelegramPanel(PanelExtraMixin):
                     continue
                 path.unlink(missing_ok=True)
                 removed += 1
-            self.bot.send_message(chat_id, f"🧹 Удалено старых логов: {removed}")
+            self._screen(chat_id, f"🧹 Удалено старых логов: {removed}")
         elif command == "sys":
             self._show_system(chat_id)
         elif command in ("ban", "unban"):
             if not arg:
-                self.bot.send_message(chat_id, f"Использование: /{command} ник_покупателя")
+                self._screen(chat_id, f"Использование: /{command} ник_покупателя")
                 return
             if command == "ban":
                 self.config.blacklist_add(arg)
-                self.bot.send_message(chat_id, f"🚫 {_esc(arg)} добавлен в чёрный список.")
+                self._screen(chat_id, f"🚫 {_esc(arg)} добавлен в чёрный список.")
             else:
                 self.config.blacklist_remove(arg)
-                self.bot.send_message(chat_id, f"✅ {_esc(arg)} убран из чёрного списка.")
+                self._screen(chat_id, f"✅ {_esc(arg)} убран из чёрного списка.")
         elif command == "black_list":
             self._show_blacklist(chat_id)
         elif command == "watermark":
             self.config.data["watermark"] = "" if arg in ("", "-") else arg
             self.config.save()
-            self.bot.send_message(
+            self._screen(
                 chat_id, "✍️ Подпись: " + (_esc(arg) if arg and arg != "-" else "убрана"))
         elif command == "restart":
             self._show(chat_id, "🔄 Перезапустить SpaceFunPay?",
@@ -507,7 +567,7 @@ class TelegramPanel(PanelExtraMixin):
             image_type = "chat" if command == "upload_chat_img" else "offer"
             self._pending[user_id] = {"action": "upload_image",
                                       "data": {"type": image_type}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 f"Пришлите фото — загружу на FunPay ({image_type}) и верну ID "
                 "для вставки $photo=ID в тексты. /cancel — отмена.")
@@ -535,9 +595,9 @@ class TelegramPanel(PanelExtraMixin):
                     payload = self._download_file_id(file_id)
                     image_id = self.engine.upload_image(payload, "chat")
                     self.engine.send_image_to_buyer(funpay_chat_id, image_id)
-                    self.bot.send_message(chat_id, "✅ Фото отправлено покупателю в FunPay.")
+                    self._screen(chat_id, "✅ Фото отправлено покупателю в FunPay.")
                 except Exception as exc:
-                    self.bot.send_message(chat_id, f"❌ Фото не отправилось: {_esc(exc)}")
+                    self._screen(chat_id, f"❌ Фото не отправилось: {_esc(exc)}")
             threading.Thread(target=_send, daemon=True).start()
         elif action == "upload_image":
             image_type = (pending.get("data") or {}).get("type", "chat")
@@ -546,15 +606,15 @@ class TelegramPanel(PanelExtraMixin):
                 try:
                     payload = self._download_file_id(file_id)
                     image_id = self.engine.upload_image(payload, image_type)
-                    self.bot.send_message(
+                    self._screen(
                         chat_id,
                         f"🖼 Картинка загружена на FunPay, ID: <code>{_esc(image_id)}</code>\n"
                         f"Вставка в текст: <code>$photo={_esc(image_id)}</code>")
                 except Exception as exc:
-                    self.bot.send_message(chat_id, f"❌ Загрузка не удалась: {_esc(exc)}")
+                    self._screen(chat_id, f"❌ Загрузка не удалась: {_esc(exc)}")
             threading.Thread(target=_upload, daemon=True).start()
         else:
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Фото получено, но непонятно, что с ним делать. Чтобы отправить "
                 "покупателю — нажмите «Ответить» под уведомлением и пришлите фото; "
@@ -579,14 +639,14 @@ class TelegramPanel(PanelExtraMixin):
     def _send_reply_to_buyer(self, message: Any, funpay_chat_id: Any) -> None:
         try:
             self.engine.handler.send_to_buyer(funpay_chat_id, message.text)
-            self.bot.send_message(message.chat.id, "✅ Отправлено покупателю в FunPay.")
+            self.self._screen(message.chat.id, "✅ Отправлено покупателю в FunPay.")
         except Exception as exc:
-            self.bot.send_message(message.chat.id, f"❌ Не отправилось: {_esc(exc)}")
+            self.self._screen(message.chat.id, f"❌ Не отправилось: {_esc(exc)}")
 
     # ------------------------------------------------------------------- мастер
     def _wizard_start(self, chat_id: int, user_id: int) -> None:
         self._pending[user_id] = {"action": "wizard_golden", "data": {}}
-        self.bot.send_message(
+        self._screen(
             chat_id,
             "🪐 <b>Первичная настройка SpaceFunPay</b>\n\n"
             "Шаг 1 из 2. Пришлите <b>golden_key</b> вашего аккаунта FunPay.\n\n"
@@ -610,21 +670,21 @@ class TelegramPanel(PanelExtraMixin):
         )
 
     def _wizard_finish(self, chat_id: int) -> None:
-        self.bot.send_message(chat_id, "⏳ Проверяю подключение к FunPay…")
+        self._show(chat_id, "⏳ Проверяю подключение к FunPay…")
 
         def _work() -> None:
             ok, message, _account = test_connection(self.config)
             if not ok:
-                self.bot.send_message(
+                self._screen(
                     chat_id,
                     f"❌ {_esc(message)}\n\nНажмите /start и попробуйте ещё раз "
                     "с другим golden_key.")
                 return
             started, start_message = self.engine.start()
             if not started:
-                self.bot.send_message(chat_id, f"❌ {_esc(start_message)}")
+                self._screen(chat_id, f"❌ {_esc(start_message)}")
                 return
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 f"✅ {_esc(message)}\n\n"
                 "SpaceFunPay работает: вечный онлайн, уведомления и "
@@ -642,28 +702,41 @@ class TelegramPanel(PanelExtraMixin):
         chat_id = call.message.chat.id
         message_id = call.message.message_id
         user_id = call.from_user.id
+        # Всплывашка для коротких подтверждений этого нажатия.
+        self._callback_toast[chat_id] = getattr(call, "id", None)
+        # Кнопки под уведомлениями — не панель: уведомление не трогаем,
+        # приглашение/история/подтверждение живут в панельном сообщении.
+        if not data.startswith(("reply:", "replytpl:", "replyhist:",
+                                "sendtpl:", "refund:")):
+            self._panel_message[chat_id] = message_id
+            self._panel_screen[chat_id] = data
+        if data == "panel:cancel":
+            self._pending.pop(user_id, None)
+            self._note(chat_id, "Отменено.")
+            self.show_main_menu(chat_id, message_id)
+            return
 
         if data.startswith("reply:"):
             funpay_chat_id = self._reply_tokens.get(data.split(":", 1)[1])
             if funpay_chat_id is None:
-                self.bot.send_message(chat_id, "Это уведомление устарело, ответить уже нельзя.")
+                self._toast(chat_id, "Это уведомление устарело, ответить уже нельзя.")
                 return
             self._pending[user_id] = {"action": "reply_buyer",
                                       "data": {"chat_id": funpay_chat_id}}
-            self.bot.send_message(chat_id, "✉️ Напишите текст — отправлю покупателю в FunPay. /cancel — отмена.")
+            self._screen(chat_id, "✉️ Напишите текст — отправлю покупателю в FunPay. /cancel — отмена.")
             return
 
         if data.startswith(("replytpl:", "replyhist:")):
             token = data.split(":", 1)[1]
             funpay_chat_id = self._reply_tokens.get(token)
             if funpay_chat_id is None:
-                self.bot.send_message(chat_id, "Это уведомление устарело.")
+                self._toast(chat_id, "Это уведомление устарело.")
                 return
             if data.startswith("replytpl:"):
                 templates_list = [str(t) for t in
                                   self.config.data.get("reply_templates") or []]
                 if not templates_list:
-                    self.bot.send_message(
+                    self._screen(
                         chat_id, "Заготовок пока нет: /menu → 💬 Автоответы → 📝 Заготовки ответов.")
                     return
                 rows = [[(f"📝 {text[:50]}", f"sendtpl:{token}:{i}")]
@@ -674,17 +747,17 @@ class TelegramPanel(PanelExtraMixin):
                     try:
                         messages = self.engine.chat_history(funpay_chat_id)
                     except Exception as exc:
-                        self.bot.send_message(chat_id, f"❌ История недоступна: {_esc(exc)}")
+                        self._screen(chat_id, f"❌ История недоступна: {_esc(exc)}")
                         return
                     if not messages:
-                        self.bot.send_message(chat_id, "🕘 История чата пуста или недоступна.")
+                        self._screen(chat_id, "🕘 История чата пуста или недоступна.")
                         return
                     lines = []
                     for msg in messages:
                         author = getattr(msg, "author", "") or getattr(msg, "chat_name", "") or "?"
                         text = getattr(msg, "text", "") or "[изображение]"
                         lines.append(f"<b>{_esc(author)}</b>: {_esc(text)}")
-                    self.bot.send_message(chat_id, "🕘 <b>Последние сообщения чата</b>\n\n"
+                    self._screen(chat_id, "🕘 <b>Последние сообщения чата</b>\n\n"
                                           + "\n".join(lines))
                 threading.Thread(target=_hist, daemon=True).start()
             return
@@ -694,14 +767,14 @@ class TelegramPanel(PanelExtraMixin):
             funpay_chat_id = self._reply_tokens.get(token)
             templates_list = [str(t) for t in self.config.data.get("reply_templates") or []]
             if funpay_chat_id is None or not idx.isdigit() or int(idx) >= len(templates_list):
-                self.bot.send_message(chat_id, "Заготовка или уведомление устарели.")
+                self._toast(chat_id, "Заготовка или уведомление устарели.")
                 return
             try:
                 self.engine.handler.send_to_buyer(
                     funpay_chat_id, templates.render(templates_list[int(idx)], {}))
-                self.bot.send_message(chat_id, "✅ Заготовка отправлена покупателю.")
+                self._toast(chat_id, "✅ Заготовка отправлена покупателю.")
             except Exception as exc:
-                self.bot.send_message(chat_id, f"❌ Не отправилось: {_esc(exc)}")
+                self._screen(chat_id, f"❌ Не отправилось: {_esc(exc)}")
             return
 
         if data.startswith("refund:"):
@@ -711,10 +784,10 @@ class TelegramPanel(PanelExtraMixin):
                 def _refund() -> None:
                     try:
                         self.engine.refund(real_id)
-                        self.bot.send_message(
+                        self._screen(
                             chat_id, f"💸 Деньги по заказу #{_esc(real_id)} возвращены покупателю.")
                     except Exception as exc:
-                        self.bot.send_message(chat_id, f"❌ Возврат не удался: {_esc(exc)}")
+                        self._screen(chat_id, f"❌ Возврат не удался: {_esc(exc)}")
                 threading.Thread(target=_refund, daemon=True).start()
             else:
                 self._show(
@@ -733,7 +806,7 @@ class TelegramPanel(PanelExtraMixin):
             return
         if data == "wizard:cancel":
             self._pending.pop(user_id, None)
-            self.bot.send_message(chat_id, "Настройка отменена. /start — начать заново.")
+            self._screen(chat_id, "Настройка отменена. /start — начать заново.")
             return
 
         if data == "menu:main":
@@ -750,6 +823,8 @@ class TelegramPanel(PanelExtraMixin):
             name = data.split(":", 1)[1]
             if name in MODULE_TITLES:
                 self.config.set_module(name, not self.config.module_enabled(name))
+                self._toast(chat_id, "✅ Включено" if self.config.module_enabled(name)
+                            else "⬜ Выключено")
             self._handle_callback(_FakeCall(call, "menu:modules"))
         elif data == "menu:funpay":
             self._show_funpay(chat_id, message_id)
@@ -831,27 +906,27 @@ class TelegramPanel(PanelExtraMixin):
         action = data.split(":", 1)[1]
         if action == "golden":
             self._pending[user_id] = {"action": "set_golden", "data": {}}
-            self.bot.send_message(chat_id, "Пришлите новый golden_key. /cancel — отмена.")
+            self._screen(chat_id, "Пришлите новый golden_key. /cancel — отмена.")
         elif action == "ua":
             self._pending[user_id] = {"action": "set_ua", "data": {}}
-            self.bot.send_message(chat_id, "Пришлите новый user-agent. /cancel — отмена.")
+            self._screen(chat_id, "Пришлите новый user-agent. /cancel — отмена.")
         elif action == "proxy":
             self._pending[user_id] = {"action": "set_proxy", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Пришлите прокси для FunPay в виде "
                 "<code>http://логин:пароль@хост:порт</code> или "
                 "<code>socks5://хост:порт</code>.\n"
                 "Чтобы выключить прокси, пришлите слово <b>выкл</b>. /cancel — отмена.")
         elif action in ("test", "restart"):
-            self.bot.send_message(chat_id, "⏳ Проверяю подключение к FunPay…")
+            self._show(chat_id, "⏳ Проверяю подключение к FunPay…")
 
             def _work() -> None:
                 if action == "restart":
                     ok, message = self.engine.restart()
                 else:
                     ok, message, _ = test_connection(self.config)
-                self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+                self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
                 self._show_funpay(chat_id)
 
             threading.Thread(target=_work, daemon=True).start()
@@ -929,20 +1004,20 @@ class TelegramPanel(PanelExtraMixin):
         if action == "add_lot":
             page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
             if not self.engine.running and not self.engine.cached_lots():
-                self.bot.send_message(
+                self._screen(
                     chat_id, "Сначала подключите FunPay: /menu → 🔑 FunPay.")
                 return
-            self.bot.send_message(chat_id, "⏳ Загружаю ваши лоты…")
+            self._show(chat_id, "⏳ Загружаю ваши лоты…")
 
             def _work() -> None:
                 try:
                     # Кэш скана (включая деактивированные 🔴) + профиль.
                     lots = self.engine.my_lots_for_picker()
                 except Exception as exc:
-                    self.bot.send_message(chat_id, f"❌ Не удалось получить лоты: {_esc(exc)}")
+                    self._screen(chat_id, f"❌ Не удалось получить лоты: {_esc(exc)}")
                     return
                 if not lots:
-                    self.bot.send_message(
+                    self._screen(
                         chat_id,
                         "Лотов пока не нашлось. Откройте /menu → 🏷 Мои лоты — "
                         "бот просканирует все игры (деактивированные лоты в "
@@ -976,7 +1051,7 @@ class TelegramPanel(PanelExtraMixin):
             lots = self._lots_cache.get(user_id) or []
             index = int(parts[2])
             if not (0 <= index < len(lots)):
-                self.bot.send_message(chat_id, "Список лотов устарел, откройте заново.")
+                self._screen(chat_id, "Список лотов устарел, откройте заново.")
                 return
             lot = lots[index]
             title = str(getattr(lot, "description", "") or f"Лот {getattr(lot, 'id', '')}")
@@ -994,7 +1069,7 @@ class TelegramPanel(PanelExtraMixin):
             self._save_delivery_rules(rules)
             self._pending[user_id] = {"action": "add_goods",
                                       "data": {"rule_index": len(rules) - 1}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 f"✅ Правило «{_esc(title)}» создано.\n\n"
                 "Теперь пришлите товар: одна строка = одна единица "
@@ -1008,7 +1083,7 @@ class TelegramPanel(PanelExtraMixin):
             return
 
         if action == "test_info":
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "🧪 Тест автовыдачи: в карточке правила нажмите «Тестовая выдача» — "
                 "бот покажет точное сообщение покупателю с первым товаром склада, "
@@ -1017,13 +1092,13 @@ class TelegramPanel(PanelExtraMixin):
 
         if action == "add_manual":
             self._pending[user_id] = {"action": "manual_rule_name", "data": {}}
-            self.bot.send_message(chat_id, "Название правила (для себя, например «Ключи Steam»):")
+            self._screen(chat_id, "Название правила (для себя, например «Ключи Steam»):")
             return
 
         if action == "outofstock":
             current = self.config.section("delivery").get("out_of_stock_template") or ""
             self._pending[user_id] = {"action": "set_outofstock", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Текст покупателю, когда товар закончился. Сейчас:\n"
                 f"<code>{_esc(current)}</code>\n\n"
@@ -1041,13 +1116,13 @@ class TelegramPanel(PanelExtraMixin):
             self._show_delivery_rule(chat_id, index, message_id)
         elif action == "goods":
             self._pending[user_id] = {"action": "add_goods", "data": {"rule_index": index}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 f"Пришлите товар для «{_esc(rule.name)}»: одна строка = одна единица. "
                 f"Сейчас на складе: {self._stock(rule).count()}. /cancel — отмена.")
         elif action == "template":
             self._pending[user_id] = {"action": "set_template", "data": {"rule_index": index}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Шаблон сообщения покупателю. Переменные: $username, $order_id, "
                 "$lot_name, $price, $amount, $goods (сам товар), $seller, $date.\n\n"
@@ -1069,7 +1144,7 @@ class TelegramPanel(PanelExtraMixin):
         elif action == "goods_file":
             self._pending[user_id] = {"action": "goods_file",
                                       "data": {"rule_index": index}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 f"Пришлите файл .txt с товаром для «{_esc(rule.name)}»: "
                 "одна строка = одна единица. /cancel — отмена.")
@@ -1080,14 +1155,16 @@ class TelegramPanel(PanelExtraMixin):
                 ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8"),
                 caption=f"📦 Склад «{rule.name}»: {len(lines)} ед. "
                         "Файл содержит товар — не пересылайте посторонним.")
+            self._note(chat_id, "📄 Склад отправлен файлом ниже.")
+            self._show_delivery_rule(chat_id, index, message_id)
         elif action == "search":
             self._pending[user_id] = {"action": "goods_search",
                                       "data": {"rule_index": index}}
-            self.bot.send_message(chat_id, "Что искать на складе? Пришлите часть строки товара. /cancel — отмена.")
+            self._screen(chat_id, "Что искать на складе? Пришлите часть строки товара. /cancel — отмена.")
         elif action == "rename":
             self._pending[user_id] = {"action": "rule_rename",
                                       "data": {"rule_index": index}}
-            self.bot.send_message(chat_id, "Новое название правила. /cancel — отмена.")
+            self._screen(chat_id, "Новое название правила. /cancel — отмена.")
         elif action in ("multi", "restore", "deact", "infinite"):
             if action == "infinite":
                 rule.infinite = not rule.infinite
@@ -1105,7 +1182,7 @@ class TelegramPanel(PanelExtraMixin):
         elif action in ("delay", "lowstock"):
             self._pending[user_id] = {"action": f"rule_{action}",
                                       "data": {"rule_index": index}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 ("Задержка выдачи для этого правила в секундах (0 — сразу, "
                  "«-» — общая настройка)." if action == "delay" else
@@ -1115,7 +1192,7 @@ class TelegramPanel(PanelExtraMixin):
             stock = self._stock(rule)
             goods = [] if rule.infinite else stock.peek(1)
             if not rule.infinite and not goods:
-                self.bot.send_message(chat_id, "🧪 Склад пуст — тестовую выдачу показать не с чем.")
+                self._screen(chat_id, "🧪 Склад пуст — тестовую выдачу показать не с чем.")
                 return
             from .delivery import DeliveryService
             service = DeliveryService(rules, self.base_dir, self.state)
@@ -1128,7 +1205,7 @@ class TelegramPanel(PanelExtraMixin):
             text = templates.render(
                 rule.template,
                 service.template_values(fake_order, goods, self.engine.username))
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "🧪 <b>Тестовая выдача</b> (товар не списан, покупателю ничего не ушло):\n\n"
                 + _esc(text))
@@ -1165,7 +1242,7 @@ class TelegramPanel(PanelExtraMixin):
 
         if action == "add":
             self._pending[user_id] = {"action": "ans_trigger", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "На какую фразу покупателя отвечать? Например: <code>привет</code> "
                 "или <code>когда выдача</code>. /cancel — отмена.")
@@ -1175,7 +1252,7 @@ class TelegramPanel(PanelExtraMixin):
             pending.setdefault("data", {})["mode"] = parts[2]
             pending["action"] = "ans_response"
             self._pending[user_id] = pending
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Теперь текст ответа. Переменные: $username, $seller, $date. /cancel — отмена.")
             return
@@ -1186,7 +1263,7 @@ class TelegramPanel(PanelExtraMixin):
         if action == "greeting_text":
             current = self.config.section("auto_response").get("greeting_text") or ""
             self._pending[user_id] = {"action": "greeting_text", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 f"Приветствие при первом сообщении покупателя. Сейчас:\n"
                 f"<code>{_esc(current)}</code>\n\nПришлите новый текст "
@@ -1202,7 +1279,7 @@ class TelegramPanel(PanelExtraMixin):
             return
         if action == "tpl_add":
             self._pending[user_id] = {"action": "reply_template_add", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Пришлите текст заготовки ответа. Переменная $username подставится "
                 "при отправке. /cancel — отмена.")
@@ -1239,7 +1316,7 @@ class TelegramPanel(PanelExtraMixin):
                 "notify_text": "Текст уведомления вам о срабатывании команды («-» — стандартный). Переменные: $username, $message_text.",
                 "cooldown": "Кулдаун этого правила в одном чате, секунды (0 — общий).",
             }
-            self.bot.send_message(chat_id, prompts[action] + " /cancel — отмена.")
+            self._screen(chat_id, prompts[action] + " /cancel — отмена.")
             return
         if action == "mode_toggle":
             rule.mode = "contains" if rule.mode == "exact" else "exact"
@@ -1352,7 +1429,7 @@ class TelegramPanel(PanelExtraMixin):
             self._show_notify(chat_id, message_id)
         elif action == "add_chat":
             self._pending[user_id] = {"action": "add_notify_chat", "data": {}}
-            self.bot.send_message(chat_id, "Пришлите ID чата (число, для групп — отрицательное). /cancel — отмена.")
+            self._screen(chat_id, "Пришлите ID чата (число, для групп — отрицательное). /cancel — отмена.")
         elif action == "del_chat":
             target = int(parts[2])
             telegram["notification_chat_ids"] = [c for c in chats if c != target]
@@ -1383,22 +1460,29 @@ class TelegramPanel(PanelExtraMixin):
         action = data.split(":", 1)[1]
         if action == "now":
             if not self.engine.running:
-                self.bot.send_message(chat_id, "FunPay не подключён.")
+                self._screen(chat_id, "FunPay не подключён.")
                 return
-            self.bot.send_message(chat_id, "⏳ Поднимаю лоты…")
+            self._show(chat_id, "⏳ Поднимаю лоты…")
 
             def _work() -> None:
                 self.engine._next_raise.clear()
                 raised = self.engine.raise_due_categories()
-                self.bot.send_message(
+                self._screen(
                     chat_id,
                     "⬆️ Поднято: " + _esc(", ".join(raised)) if raised
                     else "Поднимать пока нечего или FunPay просит подождать.")
 
             threading.Thread(target=_work, daemon=True).start()
+        elif action == "refresh":
+            # Категории берутся из кэша скана лотов, trade-страницы не дёргаем.
+            self.engine.refresh_lots_cache(force=True)
+            games = self.engine.cached_games()
+            self._note(chat_id, f"🔄 Категорий с лотами в кэше: {len(games)}. "
+                                "Обновить список — 🏷 Мои лоты → сканировать.")
+            self._show_raise(chat_id, message_id)
         elif action in ("check", "min"):
             self._pending[user_id] = {"action": f"raise_{action}", "data": {}}
-            self.bot.send_message(chat_id, "Пришлите интервал в секундах (число). /cancel — отмена.")
+            self._screen(chat_id, "Пришлите интервал в секундах (число). /cancel — отмена.")
 
     # --- обновление бота с GitHub ---------------------------------------------------
     def _show_update(self, chat_id: int, message_id: int | None = None) -> None:
@@ -1459,7 +1543,7 @@ class TelegramPanel(PanelExtraMixin):
                 message_id)
         elif action == "do":
             if self._update_in_progress:
-                self.bot.send_message(chat_id, "⏳ Обновление уже идёт, подождите.")
+                self._toast(chat_id, "⏳ Обновление уже идёт, подождите.")
                 return
             self._update_in_progress = True
             threading.Thread(target=self._perform_update_work, args=(chat_id,),
@@ -1474,32 +1558,32 @@ class TelegramPanel(PanelExtraMixin):
                 message_id)
         elif action == "restart":
             if self._update_in_progress:
-                self.bot.send_message(chat_id, "⏳ Обновление уже идёт, подождите.")
+                self._toast(chat_id, "⏳ Обновление уже идёт, подождите.")
                 return
             current = self.updater.current_commit()
             commit = current.sha if current else ""
             self.updater.write_pending(chat_id, commit, commit)
-            self.bot.send_message(chat_id, "♻️ Перезапускаюсь…")
+            self._show(chat_id, "♻️ Перезапускаюсь…")
             self.updater.schedule_restart(self.restart_argv)
 
     def _perform_update_work(self, chat_id: int) -> None:
         try:
             def progress(text: str) -> None:
-                self.bot.send_message(chat_id, text)
+                # Прогресс обновления — edit того же панельного сообщения.
+                self._show(chat_id, text)
 
             result = self.updater.perform_update(progress=progress)
             if not result.success:
-                self.bot.send_message(
+                self._show(
                     chat_id,
                     f"❌ <b>Обновление не удалось.</b>\n{_esc(result.error or '')}",
-                    reply_markup=self._keyboard(
-                        [[("🔄 К обновлению", "menu:update")],
-                         [("⬅️ В меню", "menu:main")]]))
+                    [[("🔄 К обновлению", "menu:update")],
+                     [("⬅️ В меню", "menu:main")]])
                 return
             self.updater.write_pending(
                 chat_id, result.from_commit, result.to_commit,
                 version=result.version or None)
-            self.bot.send_message(
+            self._show(
                 chat_id,
                 "♻️ Перезапускаюсь на новой версии… "
                 "Как поднимусь, напишу сюда.")
@@ -1507,7 +1591,7 @@ class TelegramPanel(PanelExtraMixin):
         except Exception:
             logger.exception("Ошибка обновления бота")
             try:
-                self.bot.send_message(
+                self._screen(
                     chat_id,
                     "❌ Обновление упало с неожиданной ошибкой, смотрите логи. "
                     "Бот продолжает работать на старой версии.")
@@ -1531,7 +1615,7 @@ class TelegramPanel(PanelExtraMixin):
 
         if action == "wizard_golden":
             if len(text) < 10 or " " in text:
-                self.bot.send_message(chat_id, "Это не похоже на golden_key. Пришлите ключ целиком, без пробелов.")
+                self._screen(chat_id, "Это не похоже на golden_key. Пришлите ключ целиком, без пробелов.")
                 return
             self.config.section("funpay")["golden_key"] = text
             self.config.save()
@@ -1546,7 +1630,7 @@ class TelegramPanel(PanelExtraMixin):
             self.config.section("funpay")["golden_key"] = text
             self.config.save()
             done()
-            self.bot.send_message(chat_id, "⏳ Проверяю новый golden_key и переподключаюсь…")
+            self._show(chat_id, "⏳ Проверяю новый golden_key и переподключаюсь…")
             threading.Thread(target=lambda: self._reconnect_and_report(chat_id), daemon=True).start()
         elif action == "set_ua":
             self.config.section("funpay")["user_agent"] = text
@@ -1559,7 +1643,7 @@ class TelegramPanel(PanelExtraMixin):
             elif re.match(r"^(https?|socks5h?)://", text):
                 self.config.section("funpay")["proxy"] = {"http": text, "https": text}
             else:
-                self.bot.send_message(chat_id, "Не похоже на прокси. Формат: http://хост:порт или socks5://хост:порт, либо слово «выкл».")
+                self._screen(chat_id, "Не похоже на прокси. Формат: http://хост:порт или socks5://хост:порт, либо слово «выкл».")
                 return
             self.config.save()
             done()
@@ -1572,10 +1656,10 @@ class TelegramPanel(PanelExtraMixin):
             index = int(data.get("rule_index", -1))
             done()
             if not (0 <= index < len(rules)):
-                self.bot.send_message(chat_id, "Правило уже удалено.")
+                self._screen(chat_id, "Правило уже удалено.")
                 return
             added = self._stock(rules[index]).add(text.splitlines())
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 f"✅ Добавлено единиц: {added}. "
                 f"Теперь на складе «{_esc(rules[index].name)}»: "
@@ -1593,18 +1677,18 @@ class TelegramPanel(PanelExtraMixin):
                     "lot_name": rules[index].name, "goods": "TEST-KEY-0000",
                     "price": "100", "amount": 1, "seller": self.engine.username,
                 })
-                self.bot.send_message(chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
+                self._note(chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
                 self._show_delivery_rule(chat_id, index)
         elif action == "set_outofstock":
             self.config.section("delivery")["out_of_stock_template"] = "" if text == "-" else message.text
             self.config.save()
             done()
-            self.bot.send_message(chat_id, "✅ Сохранено.")
+            self._note(chat_id, "✅ Сохранено.")
             self._show_delivery(chat_id)
         elif action == "manual_rule_name":
             pending["action"] = "manual_rule_contains"
             pending["data"] = {"name": text}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Какая фраза содержится в названии лота? По ней бот узнает заказы "
                 "этого лота. Например: <code>Steam ключ</code>. "
@@ -1622,7 +1706,7 @@ class TelegramPanel(PanelExtraMixin):
             self._save_delivery_rules(rules)
             self._pending[user_id] = {"action": "add_goods",
                                       "data": {"rule_index": len(rules) - 1}}
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 f"✅ Правило «{_esc(name)}» создано. Пришлите товар: одна строка = одна единица. "
                 "/cancel — добавить позже.")
@@ -1642,19 +1726,19 @@ class TelegramPanel(PanelExtraMixin):
             ))
             self._save_answer_rules(rules)
             done()
-            self.bot.send_message(chat_id, "✅ Автоответ добавлен и уже работает.")
+            self._note(chat_id, "✅ Автоответ добавлен и уже работает.")
             self._show_answers(chat_id)
         elif action == "greeting_text":
             self.config.section("auto_response")["greeting_text"] = message.text
             self.config.save()
             done()
-            self.bot.send_message(chat_id, "✅ Приветствие сохранено.")
+            self._note(chat_id, "✅ Приветствие сохранено.")
             self._show_answers(chat_id)
         elif action == "add_notify_chat":
             try:
                 target = int(text)
             except ValueError:
-                self.bot.send_message(chat_id, "ID чата должен быть числом. Попробуйте ещё раз или /cancel.")
+                self._screen(chat_id, "ID чата должен быть числом. Попробуйте ещё раз или /cancel.")
                 return
             telegram = self.config.section("telegram")
             chats = [int(c) for c in telegram.get("notification_chat_ids") or []]
@@ -1663,7 +1747,7 @@ class TelegramPanel(PanelExtraMixin):
                 telegram["notification_chat_ids"] = chats
                 self.config.save()
             done()
-            self.bot.send_message(chat_id, f"✅ Чат {target} добавлен в уведомления.")
+            self._note(chat_id, f"✅ Чат {target} добавлен в уведомления.")
             self._show_notify(chat_id)
         elif action in ("raise_check", "raise_min"):
             try:
@@ -1671,13 +1755,13 @@ class TelegramPanel(PanelExtraMixin):
                 if seconds < 30:
                     raise ValueError
             except ValueError:
-                self.bot.send_message(chat_id, "Нужно число секунд, минимум 30.")
+                self._screen(chat_id, "Нужно число секунд, минимум 30.")
                 return
             key = "check_interval_seconds" if action == "raise_check" else "min_interval_seconds"
             self.config.section("raise")[key] = seconds
             self.config.save()
             done()
-            self.bot.send_message(chat_id, "✅ Сохранено, применяется сразу.")
+            self._note(chat_id, "✅ Сохранено, применяется сразу.")
             self._show_raise(chat_id)
         else:
             done()
@@ -1685,10 +1769,10 @@ class TelegramPanel(PanelExtraMixin):
 
     def _reconnect_and_report(self, chat_id: int) -> None:
         if not self.config.golden_key:
-            self.bot.send_message(chat_id, "✅ Сохранено. golden_key пока не задан — /start для настройки.")
+            self._note(chat_id, "✅ Сохранено. golden_key пока не задан — /start для настройки.")
             return
         ok, message = self.engine.restart()
-        self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+        self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
         self._show_funpay(chat_id)
 
 

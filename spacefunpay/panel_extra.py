@@ -125,7 +125,7 @@ class PanelExtraMixin:
         elif action == "set":
             self._pending[user_id] = {"action": "set_template_event",
                                       "data": {"name": name}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 f"Пришлите новый текст шаблона «{TEMPLATE_TITLES[name]}». "
                 "Переменные вида $username подставятся автоматически. "
@@ -164,7 +164,7 @@ class PanelExtraMixin:
             self._show_blacklist(chat_id, message_id)
         elif action == "add":
             self._pending[user_id] = {"action": "add_admin", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Пришлите числовой Telegram ID нового админа "
                 "(узнать можно у @userinfobot). /cancel — отмена.")
@@ -184,7 +184,7 @@ class PanelExtraMixin:
                          ("⬅️ Нет", "menu:users")]], message_id)
         elif action == "del_yes":
             ok, message = self.config.remove_admin(target, actor_id=user_id)
-            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
             self._show_users(chat_id, message_id, user_id)
 
     # --- чёрный список -----------------------------------------------------------------
@@ -230,7 +230,7 @@ class PanelExtraMixin:
             self._show_blacklist(chat_id, message_id)
         elif action == "add":
             self._pending[user_id] = {"action": "blacklist_add", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Пришлите ник покупателя на FunPay или его числовой ID. /cancel — отмена.")
         elif action == "pin":
@@ -262,7 +262,7 @@ class PanelExtraMixin:
                              ("⬅️ Нет", "menu:blacklist")]], message_id)
             else:
                 ok, message = self.config.blacklist_remove(entry)
-                self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+                self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
                 self._show_blacklist(chat_id, message_id)
 
     # --- настройки и конфиг ---------------------------------------------------------------
@@ -322,7 +322,7 @@ class PanelExtraMixin:
             nxt = order[(order.index(current) + 1) % len(order)]
             self.config.section("funpay")["locale"] = nxt
             self.config.save()
-            self.bot.send_message(
+            self._show(
                 chat_id, f"🌍 Локаль FunPay: {nxt}. Переподключаюсь…")
             threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                              daemon=True).start()
@@ -339,16 +339,18 @@ class PanelExtraMixin:
                 caption="⚙️ Конфиг SpaceFunPay. golden_key, токен бота и прокси "
                         "в файле замаскированы (***) — при импорте текущие "
                         "секреты сохранятся.")
+            self._note(chat_id, "📄 Конфиг отправлен файлом ниже.")
+            self._show_settings(chat_id, message_id)
         elif action == "import":
             self._pending[user_id] = {"action": "config_import", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Пришлите файл конфига .json документом. Текущие golden_key, "
                 "токен и прокси сохранятся, если в файле они замаскированы. "
                 "/cancel — отмена.")
         elif action == "watermark":
             self._pending[user_id] = {"action": "set_watermark", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Подпись в начале каждого сообщения покупателям (например 🪐). "
                 "Слово «выкл» — убрать подпись. /cancel — отмена.")
@@ -362,7 +364,7 @@ class PanelExtraMixin:
             self._show_greeting_settings(chat_id, message_id)
         elif action == "greet_cooldown":
             self._pending[user_id] = {"action": "set_greet_cooldown", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id, "Кулдаун приветствия в днях (0 — здороваться каждый раз, "
                          "если выключено «только новые чаты»). /cancel — отмена.")
         elif action == "seller_done":
@@ -374,7 +376,7 @@ class PanelExtraMixin:
             self._show_seller_done_settings(chat_id, message_id)
         elif action == "seller_commands":
             self._pending[user_id] = {"action": "set_seller_commands", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Команды продавца через запятую, например: /готово, /done\n"
                 "Вы напишете команду в чат с покупателем на FunPay — бот сразу "
@@ -407,7 +409,7 @@ class PanelExtraMixin:
             star = parts[2]
             self._pending[user_id] = {"action": "set_review_text",
                                       "data": {"star": star}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 f"Текст ответа на отзыв {'⭐' * int(star)}. Переменные: $username, "
                 "$order_id, $rating, $review_text, $lot_name. /cancel — отмена.")
@@ -415,7 +417,7 @@ class PanelExtraMixin:
             self._show_proxies(chat_id, message_id)
         elif action == "proxy_add":
             self._pending[user_id] = {"action": "proxy_add", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Прокси FunPay: http://логин:пароль@хост:порт или socks5://хост:порт. "
                 "/cancel — отмена.")
@@ -423,7 +425,7 @@ class PanelExtraMixin:
             proxies = [str(x) for x in self.config.data.get("proxies") or []]
             idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
             if action == "proxy_check":
-                self.bot.send_message(chat_id, "⏳ Проверяю прокси…")
+                self._show(chat_id, "⏳ Проверяю прокси…")
                 threading.Thread(target=lambda: self._check_proxies(chat_id),
                                  daemon=True).start()
                 return
@@ -438,13 +440,13 @@ class PanelExtraMixin:
             else:
                 self.config.section("funpay")["proxy"] = proxies[idx]
                 self.config.save()
-                self.bot.send_message(chat_id, "🧦 Прокси выбран, переподключаюсь к FunPay…")
+                self._show(chat_id, "🧦 Прокси выбран, переподключаюсь к FunPay…")
                 threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                                  daemon=True).start()
         elif action == "proxy_off":
             self.config.section("funpay")["proxy"] = None
             self.config.save()
-            self.bot.send_message(chat_id, "🧦 Прокси FunPay выключен, переподключаюсь…")
+            self._show(chat_id, "🧦 Прокси FunPay выключен, переподключаюсь…")
             threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                              daemon=True).start()
         elif action == "backup":
@@ -465,9 +467,11 @@ class PanelExtraMixin:
                 chat_id, "spacefunpay-backup.zip", create_backup(self.base_dir),
                 caption="🗄 Бэкап SpaceFunPay. ⚠️ Внутри golden_key, токен и товар — "
                         "не пересылайте посторонним.")
+            self._note(chat_id, "📄 Бэкап отправлен файлом ниже.")
+            self._show_settings(chat_id, message_id)
         elif action == "backup_put":
             self._pending[user_id] = {"action": "backup_restore", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Пришлите файл бэкапа .zip документом. Текущие конфиг, данные, "
                 "товары и плагины будут перезаписаны. /cancel — отмена.")
@@ -495,7 +499,7 @@ class PanelExtraMixin:
                            "socks5://хост:порт. Слово «выкл» — отключить. "
                            "Применится после перезапуска бота.",
             }
-            self.bot.send_message(chat_id, prompts[action] + " /cancel — отмена.")
+            self._screen(chat_id, prompts[action] + " /cancel — отмена.")
 
     def _show_seller_done_settings(self, chat_id: int,
                                    message_id: int | None = None) -> None:
@@ -587,7 +591,7 @@ class PanelExtraMixin:
     def _check_proxies(self, chat_id: int) -> None:
         proxies = [str(x) for x in self.config.data.get("proxies") or []]
         if not proxies:
-            self.bot.send_message(chat_id, "Список прокси пуст.")
+            self._screen(chat_id, "Список прокси пуст.")
             return
         lines = []
         for proxy in proxies:
@@ -601,7 +605,7 @@ class PanelExtraMixin:
             except Exception:
                 ok = False
             lines.append(f"{'🟢' if ok else '🔴'} {_esc(self._mask_proxy(proxy))}")
-        self.bot.send_message(chat_id, "🧦 <b>Проверка прокси</b>\n" + "\n".join(lines))
+        self._screen(chat_id, "🧦 <b>Проверка прокси</b>\n" + "\n".join(lines))
 
     # --- статистика ---------------------------------------------------------------------------
     def _stats_text(self) -> str:
@@ -698,6 +702,8 @@ class PanelExtraMixin:
             self._send_document(chat_id, "spacefunpay.log",
                                 text.encode("utf-8"),
                                 caption="📜 Логи SpaceFunPay (секреты вырезаны)")
+            self._note(chat_id, "📄 Лог отправлен файлом ниже.")
+            self._show_system(chat_id, message_id)
         elif action == "restart_confirm":
             self._show(chat_id, "♻️ <b>Перезапустить бота?</b>\nНастройки и товары сохранятся.",
                        [[("✅ Да, перезапустить", "sys:restart"),
@@ -706,7 +712,7 @@ class PanelExtraMixin:
             current = self.updater.current_commit()
             commit = current.sha if current else ""
             self.updater.write_pending(chat_id, commit, commit)
-            self.bot.send_message(chat_id, "♻️ Перезапускаюсь…")
+            self._show(chat_id, "♻️ Перезапускаюсь…")
             self.updater.schedule_restart(self.restart_argv)
         elif action == "stop_confirm":
             self._show(chat_id,
@@ -717,7 +723,7 @@ class PanelExtraMixin:
                        [[("⏹ Да, остановить", "sys:stop"),
                          ("⬅️ Отмена", "menu:system")]], message_id)
         elif action == "stop":
-            self.bot.send_message(chat_id, "⏹ Останавливаюсь. До связи!")
+            self._show(chat_id, "⏹ Останавливаюсь. До связи!")
             stop = getattr(self, "on_stop", None)
             if callable(stop):
                 threading.Timer(1.0, stop).start()
@@ -762,6 +768,7 @@ class PanelExtraMixin:
             lines.append(f"Автор: {_esc(info.author)}")
         if info.description:
             lines.append(f"\n{_esc(info.description)}")
+        pinned = [str(x) for x in self.config.section("plugins").get("pinned") or []]
         lines.append(f"\nСостояние: {'✅ включён и загружен' if info.loaded else ('⬜ выключен' if not info.enabled else '⚠️ не загрузился')}")
         if info.hooks:
             lines.append("Хуки: " + ", ".join(info.hooks))
@@ -785,14 +792,14 @@ class PanelExtraMixin:
                                int(stem) if stem.isdigit() else 0)
         elif action == "install":
             self._pending[user_id] = {"action": "plugin_install", "data": {}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "Пришлите файл плагина .py документом. Он сразу загрузится "
                 "без перезапуска бота.\n\n⚠️ Плагин получит полный доступ "
                 "к аккаунту FunPay и серверу. /cancel — отмена.")
         elif action == "reload":
             loaded = self.plugins.reload() if self.plugins else []
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 f"♻️ Плагины перезагружены. Активно: {len(loaded)}"
                 + (f" ({', '.join(loaded)})" if loaded else ""))
@@ -831,7 +838,7 @@ class PanelExtraMixin:
                 disabled.remove(stem)
                 self.config.section("plugins")["disabled"] = disabled
                 self.config.save()
-            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
             self._show_plugins(chat_id, message_id)
 
     # --- документы и текстовый ввод новых разделов ------------------------------------------------------
@@ -841,7 +848,7 @@ class PanelExtraMixin:
         chat_id = message.chat.id
         pending = self._pending.get(user_id)
         if not pending:
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 "📄 Файл получил, но не знаю, что с ним делать. Сначала выберите "
                 "действие в панели: товар файлом — в правиле автовыдачи, "
@@ -852,22 +859,22 @@ class PanelExtraMixin:
         try:
             filename, content = self._download_document(message)
         except Exception as exc:  # noqa: BLE001
-            self.bot.send_message(chat_id, f"❌ Не удалось скачать файл: {_esc(exc)}")
+            self._screen(chat_id, f"❌ Не удалось скачать файл: {_esc(exc)}")
             return True
         self._pending.pop(user_id, None)
         if action == "goods_file":
             rules = self._delivery_rules()
             index = int(data.get("rule_index", -1))
             if not (0 <= index < len(rules)):
-                self.bot.send_message(chat_id, "Правило уже удалено.")
+                self._screen(chat_id, "Правило уже удалено.")
                 return True
             try:
                 text = content.decode("utf-8")
             except UnicodeDecodeError:
-                self.bot.send_message(chat_id, "❌ Файл товара должен быть текстом UTF-8, одна строка = одна единица.")
+                self._screen(chat_id, "❌ Файл товара должен быть текстом UTF-8, одна строка = одна единица.")
                 return True
             added = self._stock(rules[index]).add(text.splitlines())
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 f"✅ Из файла «{_esc(filename)}» добавлено единиц: {added}. "
                 f"Теперь на складе «{_esc(rules[index].name)}»: "
@@ -877,32 +884,35 @@ class PanelExtraMixin:
         if action == "plugin_install":
             ok, message_text = (self.plugins.install(filename, content)
                                 if self.plugins else (False, "Плагины недоступны."))
-            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
             self._show_plugins(chat_id)
             return True
         if action == "backup_restore":
             from .backup import restore_backup
-            ok, message_text = restore_backup(self.base_dir, payload)
-            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            ok, message_text = restore_backup(self.base_dir, content)
             if ok:
                 self.config.reload()
-            return
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._show_settings(chat_id)
+            return True
         if action == "config_import":
             try:
                 incoming = json.loads(content.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
-                self.bot.send_message(chat_id, "❌ Файл не является JSON-конфигом.")
+                self._screen(chat_id, "❌ Файл не является JSON-конфигом.")
                 return True
             ok, message_text = self.config.import_data(incoming)
-            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
             if ok:
-                self.bot.send_message(
+                self._note(
                     chat_id,
                     "Если в импорте другой golden_key/прокси — бот переподключится сам.")
                 threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                                  daemon=True).start()
+            else:
+                self._show_settings(chat_id)
             return True
-        self.bot.send_message(chat_id, "📄 Этот файл сейчас не ожидался.")
+        self._screen(chat_id, "📄 Этот файл сейчас не ожидался.")
         return True
 
     def _handle_pending_extra(self, message: Any, pending: dict[str, Any]) -> bool:
@@ -929,23 +939,23 @@ class PanelExtraMixin:
                 "price": "199", "amount": 1, "rating": 5,
                 "review_text": "Всё супер!", "seller": self.engine.username,
             })
-            self.bot.send_message(
+            self._note(
                 chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
             self._show_templates(chat_id)
             return True
         if action == "add_admin":
             if not text.isdigit():
-                self.bot.send_message(chat_id, "ID должен быть числом. Попробуйте ещё раз или /cancel.")
+                self._screen(chat_id, "ID должен быть числом. Попробуйте ещё раз или /cancel.")
                 return True
             ok, message_text = self.config.add_admin(int(text))
             done()
-            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
             self._show_users(chat_id, user_id=user_id)
             return True
         if action == "blacklist_add":
             ok, message_text = self.config.blacklist_add(text)
             done()
-            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
             self._show_blacklist(chat_id)
             return True
         if action in ("set_req_delay", "set_delivery_delay", "set_low_stock",
@@ -955,7 +965,7 @@ class PanelExtraMixin:
                 if value < 0 or (action == "set_req_delay" and value < 1):
                     raise ValueError
             except ValueError:
-                self.bot.send_message(chat_id, "Нужно целое число секунд/единиц. Попробуйте ещё раз или /cancel.")
+                self._screen(chat_id, "Нужно целое число секунд/единиц. Попробуйте ещё раз или /cancel.")
                 return True
             if action == "set_req_delay":
                 self.config.section("funpay")["requests_delay"] = value
@@ -971,17 +981,17 @@ class PanelExtraMixin:
                 note = "Применяется сразу."
             self.config.save()
             done()
-            self.bot.send_message(chat_id, f"✅ Сохранено. {note}")
+            self._note(chat_id, f"✅ Сохранено. {note}")
             self._show_settings(chat_id)
             return True
         if action == "set_seller_commands":
             if not text:
-                self.bot.send_message(chat_id, "Пустая команда. Попробуйте ещё раз или /cancel.")
+                self._screen(chat_id, "Пустая команда. Попробуйте ещё раз или /cancel.")
                 return True
             self.config.section("seller_commands")["commands"] = text
             self.config.save()
             done()
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 "✅ Команды сохранены: "
                 + _esc(", ".join(self.config.seller_done_commands())))
@@ -993,14 +1003,14 @@ class PanelExtraMixin:
             elif text.startswith(("http://", "https://", "socks5://", "socks5h://")):
                 self.config.section("telegram")["proxy"] = text
             else:
-                self.bot.send_message(
+                self._screen(
                     chat_id,
                     "Не похоже на прокси. Формат: http://хост:порт или "
                     "socks5://хост:порт, либо слово «выкл».")
                 return True
             self.config.save()
             done()
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 "✅ Прокси Telegram сохранён. Применится после перезапуска бота: "
                 "/menu → Система и логи → Перезапустить.")
@@ -1054,6 +1064,7 @@ class PanelExtraMixin:
 
     def _show_lots(self, chat_id: int, message_id: int | None = None,
                    page: int = 0) -> None:
+        self._panel_screen[chat_id] = "menu:lots"
         if not self.engine.running and not self.engine.cached_games():
             self._show(chat_id, "🏷 <b>Мои лоты</b>\n\nFunPay не подключён: /menu → 🔑 FunPay.",
                        [self._back_row()], message_id)
@@ -1129,34 +1140,37 @@ class PanelExtraMixin:
 
     def _start_lots_scan_ui(self, chat_id: int,
                             only_category_id: int | None = None) -> None:
-        """Скан в фоне + живое сообщение с прогрессом и кнопкой остановки."""
-        progress_message: dict[str, Any] = {"id": None, "at": 0.0}
+        """Скан в фоне; прогресс — edit панельного сообщения (троттлинг 15 c).
+
+        Если админ ушёл с экрана лотов в другой раздел, прогресс панель
+        не перехватывает: статус виден при возврате в «Мои лоты».
+        """
+        progress_state: dict[str, Any] = {"at": 0.0, "shown": False}
 
         def progress(status: dict[str, Any]) -> None:
+            screen = self._panel_screen.get(chat_id, "")
+            if not (screen.startswith("lot:") or screen == "menu:lots"):
+                return
             now = time.time()
             finished = status.get("state") in ("done", "stopped")
-            if not finished and now - progress_message["at"] < 15 \
-                    and progress_message["id"] is not None:
+            if not finished and progress_state["shown"] \
+                    and now - progress_state["at"] < 15:
                 return
-            progress_message["at"] = now
-            text = "🏷 <b>Мои лоты</b>\n\n" + self._lots_scan_text()
-            rows = []
-            if not finished:
-                rows.append([("⏹ Остановить скан", "lot:scan_stop")])
-            rows.append([("🎮 К списку игр", "lot:games:0")])
-            if progress_message["id"] is None:
-                sent = self.bot.send_message(
-                    chat_id, text, reply_markup=self._keyboard(rows))
-                progress_message["id"] = getattr(sent, "message_id", None)
-            else:
-                self._show(chat_id, text, rows, progress_message["id"])
+            progress_state["at"] = now
+            progress_state["shown"] = True
             if finished:
                 self._show_lots(chat_id)
+                return
+            text = "🏷 <b>Мои лоты</b>\n\n" + self._lots_scan_text()
+            rows = [[("⏹ Остановить скан", "lot:scan_stop")],
+                    [("🎮 К списку игр", "lot:games:0")]]
+            self._show(chat_id, text, rows)
 
         ok, message = self.engine.start_lots_scan(
             progress=progress, only_category_id=only_category_id)
         if not ok:
-            self.bot.send_message(chat_id, f"ℹ️ {_esc(message)}")
+            self._note(chat_id, f"ℹ️ {_esc(message)}")
+            self._show_lots(chat_id)
 
     def _find_lot(self, chat_id: int, lot_id: str):
         return self.engine.lots_cache.get_lot(lot_id)
@@ -1233,20 +1247,20 @@ class PanelExtraMixin:
             self._show_game_lots(chat_id, arg, page, message_id)
         elif action == "scan":
             if not self.engine.running:
-                self.bot.send_message(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
+                self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
                 return
             self._start_lots_scan_ui(chat_id)
             self._show_lots(chat_id, message_id)
         elif action == "scan_game":
             if not self.engine.running:
-                self.bot.send_message(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
+                self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
                 return
             self._start_lots_scan_ui(chat_id, only_category_id=int(arg))
         elif action == "speed":
             new_speed = ("normal" if self.engine.lots_scan_speed() == "fast"
                          else "fast")
             self.engine.set_lots_scan_speed(new_speed)
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 ("🚀 Быстрый скан включён: паузы 1.5→0.6 сек. FunPay может "
                  "отвечать 429 — тогда скан сам замедлится и продолжит."
@@ -1256,7 +1270,7 @@ class PanelExtraMixin:
             self._show_lots(chat_id, message_id)
         elif action == "scan_stop":
             stopped = self.engine.stop_lots_scan()
-            self.bot.send_message(
+            self._note(
                 chat_id,
                 "⏹ Останавливаю скан… Найденные лоты уже в списке, "
                 "продолжить можно кнопкой «Продолжить скан»."
@@ -1265,7 +1279,7 @@ class PanelExtraMixin:
         elif action == "info":
             self._show_lot(chat_id, arg, message_id)
         elif action == "toggle":
-            self.bot.send_message(chat_id, "⏳ Меняю состояние лота…")
+            self._show(chat_id, "⏳ Меняю состояние лота…")
 
             def _work() -> None:
                 try:
@@ -1273,9 +1287,9 @@ class PanelExtraMixin:
                     new_active = not bool(getattr(fields, "active", False))
                     self.engine.set_lot_active(int(arg), new_active)
                 except Exception as exc:  # noqa: BLE001
-                    self.bot.send_message(chat_id, f"❌ Не получилось: {_esc(exc)}")
+                    self._screen(chat_id, f"❌ Не получилось: {_esc(exc)}")
                     return
-                self.bot.send_message(
+                self._note(
                     chat_id,
                     f"{'🟢 Лот активирован' if new_active else '🔴 Лот деактивирован'}.")
                 self._show_lot(chat_id, arg)
@@ -1284,7 +1298,7 @@ class PanelExtraMixin:
         elif action in ("price", "amount"):
             self._pending[user_id] = {"action": f"lot_{action}",
                                       "data": {"lot_id": arg}}
-            self.bot.send_message(
+            self._screen(
                 chat_id,
                 ("Пришлите новую цену лота (число, например 199 или 199.50)."
                  if action == "price" else

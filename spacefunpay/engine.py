@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import re
+from types import SimpleNamespace
 import logging
 import threading
 import time
@@ -371,6 +372,33 @@ class EventHandler:
         if self.plugins:
             self.plugins.emit("on_low_stock", rule, remaining)
 
+    def _on_feedback_message(self, message: Any) -> None:
+        text = getattr(message, "text", "") or ""
+        match = re.search(r"#([A-Za-z0-9]+)", text)
+        order_id = match.group(1) if match else ""
+        review = None
+        if order_id and self.account is not None:
+            try:
+                order = self.account.get_order(order_id)
+                review = getattr(order, "review", None)
+                if review is not None:
+                    if not getattr(review, "order_id", None):
+                        review.order_id = order_id
+                    if not getattr(review, "author", None):
+                        review.author = (getattr(message, "initiator_username", "")
+                                         or getattr(order, "buyer_username", ""))
+            except Exception:
+                logger.debug("get_order для отзыва %s не удался", order_id,
+                             exc_info=True)
+        if review is None:
+            review = SimpleNamespace(
+                id=order_id or getattr(message, "id", None),
+                order_id=order_id,
+                author=getattr(message, "initiator_username", "") or "",
+                author_id=getattr(message, "initiator_id", None),
+                stars="", text=text)
+        self.on_review(review)
+
     def on_review(self, review: Any) -> None:
         """Новый отзыв: уведомление, плагины, автоответ (если API позволяет)."""
         review_id = getattr(review, "id", None) or getattr(review, "order_id", None)
@@ -385,9 +413,9 @@ class EventHandler:
                     or getattr(review, "author", None)
                     or getattr(review, "chat_name", None)
                     or getattr(review, "username", "") or "")
-        rating = getattr(review, "rating", None)
+        rating = getattr(review, "stars", None)
         if rating is None:
-            rating = getattr(review, "stars", "")
+            rating = getattr(review, "rating", "")
         text = getattr(review, "text", "") or getattr(review, "comment", "") or ""
         order_id = getattr(review, "order_id", "") or ""
         if self.config.notification_enabled("review"):
@@ -545,10 +573,10 @@ class EventHandler:
         if getattr(message, "by_bot", False):
             return
         msg_type = _enum_name(getattr(message, "type", None))
-        if "REVIEW" in msg_type:
-            # Системное сообщение об отзыве: уведомление + автоответ.
-            review = getattr(message, "review", None) or message
-            self.on_review(review)
+        if msg_type in ("NEW_FEEDBACK", "FEEDBACK_CHANGED"):
+            # Системное сообщение об отзыве: order_id только в тексте,
+            # сам отзыв достаём через get_order(include_review=True).
+            self._on_feedback_message(message)
             return
         if author_id == 0 or (msg_type and msg_type != "NON_SYSTEM"):
             return  # системные сообщения FunPay (оплата и т.п.)
@@ -1018,9 +1046,12 @@ class FunPayEngine:
         if self.account is None:
             return ""
         try:
-            balance = self.account.get_balance()
+            get_api_balance = getattr(self.account, "get_api_balance", None)
+            balance = get_api_balance() if callable(get_api_balance) else None
+            if balance is None:
+                balance = getattr(self.account, "balance", None)
         except Exception:
-            logger.debug("get_balance не удался", exc_info=True)
+            logger.debug("get_api_balance не удался", exc_info=True)
             return ""
         if balance is None:
             return ""
@@ -1034,6 +1065,23 @@ class FunPayEngine:
                                  + (f" (доступно {available})" if available != "" else ""))
                 else:
                     parts.append(f"{value} {currency}")
+            return ", ".join(parts)
+        # types.Balance: total_rub/available_rub/total_usd/.../deals
+        parts = []
+        for attr, sign in (("total_rub", "₽"), ("total_usd", "$"),
+                           ("total_eur", "€")):
+            total = getattr(balance, attr, None)
+            if total is None:
+                continue
+            available = getattr(balance, attr.replace("total", "available"), None)
+            part = f"{total:g} {sign}" if isinstance(total, (int, float)) else f"{total} {sign}"
+            if available is not None:
+                part += f" (доступно {available:g})" if isinstance(available, (int, float)) else f" (доступно {available})"
+            parts.append(part)
+        deals = getattr(balance, "deals", None)
+        if deals:
+            parts.append(f"в сделках {deals:g} ₽" if isinstance(deals, (int, float)) else f"в сделках {deals} ₽")
+        if parts:
             return ", ".join(parts)
         total = getattr(balance, "total", None)
         if total is not None:
@@ -1076,7 +1124,7 @@ class FunPayEngine:
     def upload_image(self, data: bytes, image_type: str = "chat") -> Any:
         if self.account is None:
             raise RuntimeError("Аккаунт FunPay не подключён.")
-        return self.account.upload_image(data, type=image_type)
+        return self.account.upload_image(data, type_=image_type)
 
     def send_image_to_buyer(self, chat_id: Any, image_id: Any) -> Any:
         if self.account is None:

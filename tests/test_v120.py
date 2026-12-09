@@ -97,7 +97,7 @@ class FakeAccount:
     def send_image(self, chat_id, image_id):
         self.images.append((chat_id, image_id))
 
-    def upload_image(self, data, type="chat"):
+    def upload_image(self, data, type_="chat"):
         return 4242
 
     def raise_lots(self, category_id):
@@ -120,8 +120,10 @@ class FakeAccount:
         self.saved.append(fields)
         return True
 
-    def get_balance(self):
-        return {"RUB": {"total": 1500, "available": 1200}}
+    def get_api_balance(self):
+        return SimpleNamespace(total_rub=1500, available_rub=None,
+                               total_usd=10, available_usd=None,
+                               total_eur=None, available_eur=None, deals=300)
 
     def refund(self, order_id):
         self.refunds.append(order_id)
@@ -341,7 +343,9 @@ class TestEngineV120(Base):
         engine.set_lot_amount(5, 7)
         self.assertEqual((fields.active, fields.price, fields.amount),
                          (False, 150, 7))
-        self.assertIn("1500", engine.balance_text())
+        self.assertIn("1500 ₽", engine.balance_text())
+        self.assertIn("в сделках 300 ₽", engine.balance_text())
+        self.assertEqual(engine.upload_image(b"img", "chat"), 4242)
         engine.refund("ABC")
         self.assertEqual(account.refunds, ["ABC"])
 
@@ -367,6 +371,26 @@ class TestEngineV120(Base):
         handler.on_order_status(order)
         handler.on_order_status(order)
         self.assertEqual(len(account.sent), 1)
+
+    def test_feedback_system_message(self):
+        account = FakeAccount()
+        order = SimpleNamespace(
+            buyer_username="buyer",
+            review=SimpleNamespace(stars=5, text="супер", order_id="",
+                                   author="", author_id=555))
+        account.get_order = lambda order_id: order
+        handler = EventHandler(self.config, self.base, self.state, self.notifier)
+        handler.account = account
+        self.config.section("modules")["review_reply"] = True
+        self.config.data["review_reply"] = {
+            "5": {"enabled": True, "text": "Спасибо за отзыв!"}}
+        message = SimpleNamespace(
+            author_id=0, author="", chat_id="chat1",
+            text="Покупатель buyer оставил отзыв к заказу #ORD777",
+            type=SimpleNamespace(name="NEW_FEEDBACK"), by_bot=False,
+            initiator_username="buyer", initiator_id=555, id=99)
+        handler.on_new_message(message)
+        self.assertEqual(account.reviews, [("ORD777", "Спасибо за отзыв!")])
 
     def test_watermark_photo_sleep_and_blacklist(self):
         account = FakeAccount()

@@ -1334,7 +1334,9 @@ class PanelExtraMixin:
              (f"🔔 Уведомл.: {'вкл' if cfg.get('notify_admin') else 'выкл'}",
               "nat:price_notify")],
             [(f"📊 Ставки СБП: {format_spec(self._scheduler().get_spec('sbp_rates'))}",
-              "nat:demp_sbp_interval")],
+              "nat:demp_sbp_interval"),
+             (f"💵 Мин. прибыль: {float(cfg.get('min_profit') or 0):g} ₽",
+              "nat:demp_min_profit")],
             [("Режим: уведомления" + (" ✅" if cfg.get("mode") != "auto" else ""),
               "nat:price_mode:notify"),
              ("Режим: автоцены" + (" ✅" if cfg.get("mode") == "auto" else ""),
@@ -1375,6 +1377,10 @@ class PanelExtraMixin:
             f"{format_spec(self._scheduler().get_spec('sbp_rates'))}\n"
             f"🔔 Уведомления: {'вкл' if cfg.get('notify_admin') else 'выкл'}"
             f" → {notify_dest}\n"
+            f"💵 Мин. прибыль: {float(cfg.get('min_profit') or 0):g} ₽"
+            + (" (пол не ниже цена + прибыль по СБП)"
+               if float(cfg.get('min_profit') or 0) > 0
+               else " (выключена)") + "\n"
             f"📦 Правил: {len(rules)} · активных: {active}\n\n"
             "Выбери игру → раздел → лот.\n\n"
             "Мин. цена задаётся просто ценой — пол по СБП бот ставит "
@@ -1535,7 +1541,8 @@ class PanelExtraMixin:
                 str(sub_id)) or {}
             coef = float(coef["coef"]) if coef.get("coef") else None
         base_price = float(rule.get("min_base_price") or 0)
-        floor = native.effective_min_price(rule, coef)
+        min_profit = native.min_profit()
+        floor = native.effective_min_price(rule, coef, min_profit)
         # Аккуратными блоками: лот, место, деньги, подсказка. Каждая
         # величина своей подписанной строкой, между блоками пустая.
         info_lines = [f"🏷 {_esc(title)}"]
@@ -1559,7 +1566,9 @@ class PanelExtraMixin:
             "📊 Ставка СБП категории: "
             + (f"+{(coef - 1) * 100:.2f}%" if coef
                else "ещё не проверена"),
-            f"🛡 Мин. цена по СБП: {floor:.2f} ₽",
+            f"🛡 Мин. цена по СБП: {floor:.2f} ₽"
+            + (f" (цена {base_price:.2f} + мин. прибыль "
+               f"{min_profit:g} ₽, по СБП)" if min_profit > 0 else ""),
             f"💰 Макс. цена по СБП: {rule.get('max_price', 99999)} ₽",
         ]
         if last.get("price") is not None:
@@ -1843,6 +1852,22 @@ class PanelExtraMixin:
                   ("15 мин", "nat:price_interval:15"),
                   ("60 мин", "nat:price_interval:60")],
                  [("⬅️ Отмена", "nat:price")]])
+        elif action == "demp_min_profit":
+            cfg = native.settings("price_optimizer")
+            self._pending[user_id] = {"action": "demp_min_profit",
+                                      "data": {}}
+            self._screen(
+                chat_id,
+                "💵 <b>Мин. прибыль демпинга</b>\n\n"
+                f"Сейчас: {float(cfg.get('min_profit') or 0):g} ₽.\n"
+                "Сумма в рублях, которую бот прибавляет к цене лота "
+                "при расчёте пола: демпинг не опустит цену ниже "
+                "(цена + мин. прибыль) в СБП-цене покупателя по "
+                "ставке категории. Если у правила свой пол выше — "
+                "действует больший. Применяется ко всем правилам "
+                "сразу, без рестарта. 0 — выключить.\n\n"
+                "Пришли сумму, например 50 или 12.5. /cancel — отмена.",
+                [[("⬅️ Отмена", "nat:price")]])
         elif action == "demp_currency":
             self._note(chat_id, "💱 Цены демпинга в рублях: мин. цена "
                                 "задаётся просто ценой, пол по СБП бот "
@@ -1876,7 +1901,10 @@ class PanelExtraMixin:
                 "5. Мин. рейтинг: демпим только продавцов не ниже него; "
                 "«без рейтинга» — демпить ли тех, у кого рейтинга нет; "
                 "«обгонять оффлайн» — учитывать ли оффлайн-конкурентов.\n"
-                "6. Проверка — по интервалу, который ты задал сам. "
+                "6. 💵 Мин. прибыль на главном экране демпинга "
+                "прибавляется к цене лота в расчёте пола: ниже "
+                "(цена + прибыль) по СБП бот не опустит.\n"
+                "7. Проверка — по интервалу, который ты задал сам. "
                 "В режиме уведомлений цены не трогаются, автоцены "
                 "включаются отдельным режимом.",
                 [[("⬅️ Назад", "nat:price")]], message_id)
@@ -2451,10 +2479,28 @@ class PanelExtraMixin:
             self._show_seller_command(chat_id, index)
             return True
         if action in ("demp_interval", "demp_rule_field", "demp_add_manual",
-                      "demp_tpl_field"):
+                      "demp_tpl_field", "demp_min_profit"):
             native = getattr(self, "native", None)
             if native is None:
                 done()
+                return True
+            if action == "demp_min_profit":
+                try:
+                    value = float(text.replace(",", ".").replace("₽", "")
+                                  .strip())
+                    if value < 0:
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Нужна сумма от 0, например "
+                                          "50. Ещё раз или /cancel.")
+                    return True
+                native.set_setting("price_optimizer", "min_profit",
+                                   round(value, 2))
+                done()
+                self._note(chat_id, f"💵 Мин. прибыль: {value:g} ₽"
+                                    + (" (выключена)." if not value
+                                       else ", пол пересчитан."))
+                self._show_demping(chat_id)
                 return True
             if action == "demp_tpl_field":
                 field = str(data.get("field") or "")

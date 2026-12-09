@@ -80,6 +80,8 @@ DEFAULT_NATIVE: dict[str, Any] = {
         "sbp_interval_minutes": 60,  # проверка ставок СБП; та же настройка
         # редактируется в демпинге и в «⏰ Время», дублей нет
         "currency": "₽",
+        "min_profit": 0,           # мин. прибыль ₽ к цене лота в поле;
+        # 0 = выключено, задаётся на главном экране демпинга
         "competitors_limit": 10,
         "notify_admin": True,
         # Шаблон по умолчанию для автозаполнения новых правил (Maxim
@@ -1149,17 +1151,33 @@ class NativeModules:
 
     @staticmethod
     def effective_min_price(rule: dict[str, Any],
-                            coef: float | None) -> float:
+                            coef: float | None,
+                            min_profit: float = 0) -> float:
         """Пол правила в СБП-цене покупателя.
 
         Maxim указывает просто цену (min_base_price), бот сам ставит
-        мин. цену по СБП = цена * ставка категории. Без ставки или без
-        базовой цены — сохранённый min_price как раньше.
+        мин. цену по СБП = цена * ставка категории. Общая мин. прибыль
+        прибавляется к цене: пол не ниже (цена + мин. прибыль) по СБП;
+        если собственный пол правила выше — действует больший.
         """
         base = float(rule.get("min_base_price") or 0)
-        if base > 0 and coef:
-            return round(base * coef, 2)
-        return float(rule.get("min_price") or 0)
+        own = round(base * coef, 2) if base > 0 and coef \
+            else float(rule.get("min_price") or 0)
+        profit = float(min_profit or 0)
+        if profit > 0:
+            price = base or (own / coef if coef else own)
+            if price > 0:
+                candidate = round((price + profit) * (coef or 1), 2)
+                stored = float(rule.get("min_price") or 0)
+                return max(own, stored, candidate)
+        return own
+
+    def min_profit(self) -> float:
+        try:
+            return max(0.0, float(
+                self.settings("price_optimizer").get("min_profit") or 0))
+        except (TypeError, ValueError):
+            return 0.0
 
     def set_rule_min_base_price(self, lot_id: Any,
                                 base_price: float) -> dict[str, Any]:
@@ -1416,7 +1434,7 @@ class NativeModules:
                 # и ежечасной проверкой, даже между её запусками.
                 effective = dict(rule)
                 effective["min_price"] = self.effective_min_price(
-                    rule, coef)
+                    rule, coef, self.min_profit())
                 target = target_price(best, effective, current)
                 if target is None:
                     continue

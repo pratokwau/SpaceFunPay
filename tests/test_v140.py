@@ -158,7 +158,7 @@ class TestHierarchy(LotsBase):
                                 for t, d in self.buttons()), self.buttons())
         for data in ("lot:scan_game:129", "lot:raise_game:129",
                      "lot:bulk:g:129:on", "lot:bulk:g:129:off",
-                     "lot:pct:g:129", "lot:games:0"):
+                     "lot:pct:g:129", "panel:back"):
             self.assertIn(data, self.datas())
 
         panel._handle_callback(self.call("lot:sec:948:0"))
@@ -171,7 +171,7 @@ class TestHierarchy(LotsBase):
         self.assertTrue(any(t.startswith("🔴") for t, _d in lot_buttons))
         for data in ("lot:secrefresh:948:0", "lot:sort:948",
                      "lot:bulk:s:948:on", "lot:pct:s:948",
-                     "lot:game:129:0"):
+                     "panel:back"):
             self.assertIn(data, self.datas())
         for _t, data in self.buttons():
             self.assertLessEqual(len(data.encode("utf-8")), 64, data)
@@ -186,9 +186,9 @@ class TestHierarchy(LotsBase):
         panel._handle_callback(self.call("lot:game:129:1"))
         self.assertIn("lot:gpage:129:0", self.datas())
         panel._handle_callback(self.call("lot:sec:5009:0"))
-        self.assertIn("lot:game:129:1", self.datas())  # назад на ту же стр.
+        self.assertIn("panel:back", self.datas())  # назад по стеку
         self.open_lot(101)
-        self.assertIn("lot:sec:948:0", self.datas())
+        self.assertIn("panel:back", self.datas())
 
     def test_sort_cycle(self):
         panel = self.panel
@@ -220,11 +220,11 @@ class TestHierarchy(LotsBase):
         panel._handle_callback(self.call("lot:info:201"))
         self.assertTrue(self.wait_for(
             lambda: "Пришлите ID" in self.text()), self.text())
-        self.assertIn("lot:searchres:0", self.datas())
+        self.assertIn("panel:back", self.datas())
 
     def test_scan_progress_does_not_hijack_new_screens(self):
         panel = self.panel
-        for screen in ("lot:game:129:0", "lot:sec:948:0", "lot:info:101",
+        for screen in ("lot:game:129:0", "panel:back", "lot:info:101",
                        "lot:bulk:s:948:on", "lot:searchres:0"):
             panel._panel_screen[111] = screen
             self.assertFalse(panel._on_lots_games_screen(111), screen)
@@ -243,7 +243,7 @@ class TestLotDetailAndEdits(LotsBase):
         for data in ("lot:toggle:101", "lot:price:101", "lot:amount:101",
                      "lot:edit:101:title_ru", "lot:edit:101:description_ru",
                      "lot:edit:101:payment_msg_ru", "lot:desc:101:1",
-                     "lot:das:101", "lot:del:101", "lot:sec:948:0"):
+                     "lot:das:101", "lot:del:101", "panel:back"):
             self.assertIn(data, self.datas())
         # Описание по кнопке.
         self.panel._handle_callback(self.call("lot:desc:101:1"))
@@ -325,7 +325,7 @@ class TestLotDetailAndEdits(LotsBase):
         self.assertEqual(panel.engine.lots_cache.get_lot(101)["price"], 111)
         self.assertIsNone(panel.engine.lots_cache.get_lot(102))
 
-        panel._handle_callback(self.call("lot:game:129:0"))
+        panel._handle_callback(self.call("panel:back"))
         panel._handle_callback(self.call("lot:raise_game:129"))
         self.assertTrue(self.wait_for(
             lambda: self.account.raised == [129]))
@@ -361,7 +361,7 @@ class TestBulk(LotsBase):
 
     def test_bulk_game_off_counts_all(self):
         panel = self.panel
-        panel._handle_callback(self.call("lot:game:129:0"))
+        panel._handle_callback(self.call("panel:back"))
         panel._handle_callback(self.call("lot:bulk:g:129:on"))
         self.assertIn("Будет изменено лотов: <b>5</b> из 6", self.text())
         self.assertIn("Mobile Legends", self.text())

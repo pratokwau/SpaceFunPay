@@ -75,9 +75,19 @@ DEFAULT_NATIVE: dict[str, Any] = {
     "price_optimizer": {
         "enabled": False,
         "mode": "notify",          # notify | auto (auto — менять цены)
-        "interval_minutes": 60,
+        "interval_minutes": 1,     # Maxim задаёт сам в панели, дефолт 1 мин
+        "currency": "₽",
         "competitors_limit": 10,
         "notify_admin": True,
+        # Шаблон по умолчанию для автозаполнения новых правил (Maxim
+        # задаёт один раз, вручную по каждому лоту вбивать не надо).
+        "tpl_price_step": 0.01,
+        "tpl_rounding": 0.01,
+        "tpl_min_rating": 3,
+        "tpl_skip_no_rating": True,
+        "tpl_outbid_offline": False,
+        "tpl_min_percent": 10,     # мин. цена = текущая СБП-цена минус %
+        "tpl_max_price": 99999,
     },
 }
 
@@ -116,24 +126,193 @@ def parse_sras_html(text: str) -> dict[str, int]:
     return result
 
 
+def _phrase_in(phrase: str, title_low: str) -> bool:
+    """Фраза в названии; числа — только отдельным токеном (60 не в 600)."""
+    phrase = phrase.strip().casefold()
+    if not phrase:
+        return False
+    pattern = re.escape(phrase)
+    if phrase[0].isalnum():
+        pattern = r"(?<![\w])" + pattern
+    if phrase[-1].isalnum():
+        pattern += r"(?![\w])"
+    return re.search(pattern, title_low) is not None
+
+
 def trigger_matches(triggers: str, title: str) -> bool:
     """Совпадение названия лота конкурента с ключевыми словами правила.
 
-    Формат из старых правил: запятая разделяет альтернативы, «|» внутри
-    альтернативы — обязательные части («60 | алмазов» = в названии есть
-    и «60», и «алмазов»). Без учёта регистра.
+    Логика Maxim (как в AutoDemping): ключевые слова через «|» —
+    альтернативы, лот подходит, если в описании есть любое из них
+    («300 gold | 300 золота»). Запятая внутри альтернативы — обязательные
+    части («100 золота, пополнение по id» = нужны обе фразы), так записаны
+    импортированные правила. Без учёта регистра.
     """
     title_low = (title or "").casefold()
-    alternatives = [a.strip() for a in (triggers or "").split(",")
+    alternatives = [a.strip() for a in (triggers or "").split("|")
                     if a.strip()]
     if not alternatives:
         return False
     for alternative in alternatives:
-        parts = [p.strip().casefold() for p in alternative.split("|")
-                 if p.strip()]
-        if parts and all(part in title_low for part in parts):
+        parts = [p.strip() for p in alternative.split(",") if p.strip()]
+        if parts and all(_phrase_in(part, title_low) for part in parts):
             return True
     return False
+
+
+# Поля правила демпинга 1.9.0. «Друзья», «Мин. 1₽» и «Автоключи» из
+# старого плагина Maxim убрал — при сохранении правила они вычищаются.
+DEMPING_RULE_FIELDS = (
+    "active", "triggers", "min_price", "max_price", "price_step",
+    "rounding", "min_rating", "skip_no_rating", "outbid_offline",
+    "subcategory_id", "title",
+)
+
+
+def normalize_demping_rule(rule: dict[str, Any]) -> dict[str, Any]:
+    """Правило демпинга к модели 1.9.0 без лишних полей старого плагина."""
+    out: dict[str, Any] = {}
+    for field in DEMPING_RULE_FIELDS:
+        if field in rule:
+            out[field] = rule[field]
+    out.setdefault("active", True)
+    out.setdefault("triggers", "")
+    out.setdefault("min_price", 0)
+    out.setdefault("max_price", 99999)
+    out.setdefault("price_step", 0.01)
+    out.setdefault("rounding", 0.01)
+    out.setdefault("min_rating", 0)
+    out.setdefault("skip_no_rating", True)
+    out.setdefault("outbid_offline", False)
+    return out
+
+
+# Синонимы валют/товаров для автогенерации ключевых слов из названия лота.
+_CURRENCY_SYNONYMS = {
+    "gold": ("gold", "золота"), "золота": ("золота", "gold"),
+    "золото": ("золото", "gold"), "алмазов": ("алмазов", "diamonds"),
+    "алмазы": ("алмазы", "diamonds"), "diamonds": ("diamonds", "алмазов"),
+    "diamond": ("diamond", "алмазов"), "bc": ("BC", "Black Coin"),
+    "кристаллов": ("кристаллов", "crystals"),
+    "кристаллы": ("кристаллы", "crystals"),
+    "монет": ("монет", "coins"), "coins": ("coins", "монет"),
+    "гемов": ("гемов", "gems"), "gems": ("gems", "гемов"),
+    "рубинов": ("рубинов", "rubies"), "серебра": ("серебра", "silver"),
+    "m-cash": ("M-Cash",), "mcash": ("M-Cash",),
+}
+_STOPWORDS = {"быстро", "продам", "дёшево", "дешево", "выгодно", "онлайн",
+              "сразу", "мгновенно", "пополнение", "по", "id", "айди",
+              "без", "входа", "аккаунт", "скидка", "акция", "топ"}
+
+
+def auto_triggers(title: str, description: str = "") -> str:
+    """Ключевые слова правила из названия лота, без ручного ввода.
+
+    Номинал + валюта/товар и варианты через «|»: «300 gold» ->
+    «300 gold | 300 золота», «60 алмазов» -> «60 алмазов | 60 diamonds».
+    Без номинала — ядро названия без служебных слов.
+    """
+    text = f"{title or ''} {description or ''}".strip()
+    variants: list[str] = []
+
+    def add(value: str) -> None:
+        value = re.sub(r"\s+", " ", value).strip(" |,-")
+        if value and value.casefold() not in {v.casefold() for v in variants}:
+            variants.append(value)
+
+    for amount, word in re.findall(
+            r"(\d[\d\s]{0,9}?)\s*([A-Za-zА-Яа-яЁё][\w\-]*)", text):
+        amount = re.sub(r"\s+", "", amount)
+        synonyms = _CURRENCY_SYNONYMS.get(word.casefold())
+        if synonyms:
+            for synonym in synonyms:
+                add(f"{amount} {synonym}")
+            break
+    if not variants:
+        # Номинал без известной валюты: «86 примогемов» и т.п.
+        match = re.search(r"(\d[\d\s]{0,9}?)\s*([A-Za-zА-Яа-яЁё][\w\-]*)",
+                          text)
+        if match:
+            add(f"{re.sub(r'\s+', '', match.group(1))} {match.group(2)}")
+    if not variants:
+        words = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9\-]+", text)
+                 if w.casefold() not in _STOPWORDS]
+        if words:
+            add(" ".join(words[:4]))
+    return " | ".join(variants[:4])
+
+
+def build_rule_from_lot(lot: dict[str, Any], template: dict[str, Any],
+                        sbp_coef: float | None = None) -> dict[str, Any]:
+    """Правило демпинга из лота и общего шаблона, без ручного ввода.
+
+    Ключи генерируются из названия, мин. цена — текущая СБП-цена лота
+    минус заданный в шаблоне процент, остальное — из шаблона.
+    """
+    title = str(lot.get("title") or "")
+    price = float(lot.get("price") or 0)
+    percent = float(template.get("tpl_min_percent") or 0)
+    min_price = 0.0
+    if price > 0:
+        buyer_price = price * sbp_coef if sbp_coef else price
+        min_price = round(buyer_price * (1 - percent / 100), 2)
+    return normalize_demping_rule({
+        "active": True,
+        "triggers": auto_triggers(title, str(lot.get("subcategory_name")
+                                             or "")),
+        "min_price": min_price,
+        "max_price": template.get("tpl_max_price", 99999),
+        "price_step": template.get("tpl_price_step", 0.01),
+        "rounding": template.get("tpl_rounding", 0.01),
+        "min_rating": template.get("tpl_min_rating", 3),
+        "skip_no_rating": template.get("tpl_skip_no_rating", True),
+        "outbid_offline": template.get("tpl_outbid_offline", False),
+        "subcategory_id": lot.get("subcategory_id"),
+        "title": title,
+    })
+
+
+def sbp_coefficient_from_methods(methods: Any, base_price: float) -> float | None:
+    """Коэффициент СБП-цены покупателя к базовой цене из calc/методов.
+
+    methods — PaymentMethod из FunPayAPI calc() или calc_result лота:
+    ищем «СБП (оплата по QR)» в рублях. None, если метода нет.
+    """
+    if not base_price:
+        return None
+    best = None
+    for method in methods or []:
+        name = str(getattr(method, "name", "") or "")
+        currency = str(getattr(getattr(method, "currency", ""), "name",
+                               getattr(method, "currency", "") or ""))
+        if currency not in ("RUB", "₽", ""):
+            continue
+        try:
+            price = float(getattr(method, "price", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        if "СБП" in name.upper() or "QR" in name.upper():
+            return price / float(base_price)
+        if best is None or price < best:
+            best = price
+    # СБП не нашёлся: самая дешёвая рублёвая цена покупателя — честный
+    # фолбэк, именно её покупатель видит в списке лотов.
+    return best / float(base_price) if best else None
+
+
+def buyer_to_base_price(buyer_price: float, coefficient: float) -> float:
+    """Базовая цена лота для заданной СБП-цены покупателя.
+
+    Округляем вверх до 0.001, чтобы цена покупателя не ушла ниже цели
+    (и ниже мин. цены правила) из-за округления.
+    """
+    return math.ceil(buyer_price / coefficient * 1000) / 1000
+
+
+def _esc_title(title: str) -> str:
+    return html.escape(str(title)[:60])
 
 
 def target_price(competitor_price: float | None, rule: dict[str, Any],
@@ -158,7 +337,7 @@ def target_price(competitor_price: float | None, rule: dict[str, Any],
         target = max(target, floor)
     if cap:
         target = min(target, cap)
-    target = round(math.floor(target / rounding) * rounding, 2)
+    target = round(math.floor(target / rounding + 1e-9) * rounding, 2)
     if floor and target < floor:
         target = round(floor, 2)
     if current_price is not None and abs(target - float(current_price)) < 0.005:
@@ -190,7 +369,11 @@ class NativeModules:
             "refund_attempted": [],
             "sras_snapshot": None,
             "price_last": {},        # lot_id -> {price, competitor, at}
+            "sbp_coef": {},          # subcategory_id -> {coef, at}
+            "price_backoff_until": 0,
+            "price_backoff_step": 0,
         }
+        self._sleep = time.sleep
         self.load_state()
 
     # --- настройки -------------------------------------------------------------
@@ -250,10 +433,84 @@ class NativeModules:
         return {}
 
     def save_price_rules(self, rules: dict[str, Any]) -> None:
+        clean = {str(lot_id): normalize_demping_rule(rule)
+                 for lot_id, rule in (rules or {}).items()
+                 if isinstance(rule, dict)}
         self.rules_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.rules_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.rules_path)
+
+    def update_price_rule(self, lot_id: Any, **fields: Any) -> dict[str, Any]:
+        """Изменить поля правила одного лота (offer id) и сохранить."""
+        rules = self.price_rules()
+        rule = normalize_demping_rule(rules.get(str(lot_id)) or {})
+        rule.update(fields)
+        rules[str(lot_id)] = rule
+        self.save_price_rules(rules)
+        return rule
+
+    def delete_price_rule(self, lot_id: Any) -> bool:
+        rules = self.price_rules()
+        if str(lot_id) not in rules:
+            return False
+        rules.pop(str(lot_id), None)
+        self.save_price_rules(rules)
+        return True
+
+    def mass_add_rules(self, lots: list[dict[str, Any]],
+                       progress: Any = None) -> dict[str, int]:
+        """Массово добавить правила для лотов без правила, в один тап.
+
+        Существующие (в т.ч. импортированные) правила не трогаем.
+        Ключи и мин. цена заполняются автоматически из лота и шаблона;
+        коэффициент СБП берётся один раз на раздел (кэш на сутки).
+        """
+        rules = self.price_rules()
+        template = self.settings("price_optimizer")
+        stats = {"added": 0, "skipped": 0}
+        coefs: dict[Any, float | None] = {}
+        total = len(lots)
+        for index, lot in enumerate(lots, 1):
+            lot_id = str(lot.get("id") or "")
+            if not lot_id or lot_id in rules:
+                stats["skipped"] += 1
+                continue
+            sub_id = lot.get("subcategory_id")
+            if sub_id not in coefs:
+                coefs[sub_id] = (self.sbp_coefficient(int(sub_id))
+                                 if sub_id else None)
+            rules[lot_id] = build_rule_from_lot(lot, template, coefs[sub_id])
+            stats["added"] += 1
+            if progress and (index % 50 == 0 or index == total):
+                progress(index, total, stats["added"])
+        if stats["added"]:
+            self.save_price_rules(rules)
+        return stats
+
+    def apply_template_to_rules(self) -> int:
+        """Применить общий шаблон ко всем существующим правилам.
+
+        Шаг, округление, рейтинг, без рейтинга, оффлайн. Ключи и мин.
+        цена каждого лота не трогаются — они точечные.
+        """
+        template = self.settings("price_optimizer")
+        rules = self.price_rules()
+        for lot_id, rule in rules.items():
+            if not isinstance(rule, dict):
+                continue
+            rule = normalize_demping_rule(rule)
+            rule.update({
+                "price_step": template.get("tpl_price_step", 0.01),
+                "rounding": template.get("tpl_rounding", 0.01),
+                "min_rating": template.get("tpl_min_rating", 3),
+                "skip_no_rating": template.get("tpl_skip_no_rating", True),
+                "outbid_offline": template.get("tpl_outbid_offline", False),
+            })
+            rules[lot_id] = rule
+        if rules:
+            self.save_price_rules(rules)
+        return len(rules)
 
     # --- доступ к движку ---------------------------------------------------------
     @property
@@ -437,7 +694,7 @@ class NativeModules:
         self._stop.set()
 
     def _loop(self) -> None:
-        while not self._stop.wait(30):
+        while not self._stop.wait(5):
             try:
                 self.tick()
             except Exception:  # noqa: BLE001
@@ -452,8 +709,15 @@ class NativeModules:
             self._last_sras_check = now
             self.check_sras(notify=True)
         cfg = self.settings("price_optimizer")
-        if cfg.get("enabled") and now - self._last_price_cycle >= \
-                max(5, int(cfg.get("interval_minutes") or 60)) * 60:
+        # Интервал задаёт Maxim в панели (минуты, можно дробный, напр. 0.5);
+        # применяется сразу, без рестарта. Минимум 30 секунд.
+        try:
+            interval = float(cfg.get("interval_minutes") or 1)
+        except (TypeError, ValueError):
+            interval = 1.0
+        if cfg.get("enabled") and now >= float(
+                self.state.get("price_backoff_until") or 0) \
+                and now - self._last_price_cycle >= max(30.0, interval * 60):
             self._last_price_cycle = now
             self.price_cycle()
 
@@ -704,18 +968,69 @@ class NativeModules:
         return text
 
     # --- демпинг / оптимизатор цен ------------------------------------------------------
+    def sbp_coefficient(self, subcategory_id: int) -> float | None:
+        """Коэффициент СБП-цены покупателя к базовой цене раздела.
+
+        Берётся из FunPayAPI calc() по разделу и кэшируется на сутки:
+        один запрос на раздел, а не на каждый лот. None — коэффициент
+        узнать не удалось, автоцены по такому разделу не трогаем.
+        """
+        key = str(int(subcategory_id))
+        cached = (self.state.get("sbp_coef") or {}).get(key) or {}
+        try:
+            coef = float(cached.get("coef") or 0)
+        except (TypeError, ValueError):
+            coef = 0.0
+        if coef > 0 and time.time() - float(cached.get("at") or 0) < 86400:
+            return coef
+        account = self.account
+        calc = getattr(account, "calc", None)
+        if not callable(calc):
+            return coef or None
+        try:
+            try:
+                from FunPayAPI.common.enums import SubCategoryTypes
+                common = SubCategoryTypes.COMMON
+            except ImportError:
+                common = "COMMON"  # тесты без FunPayAPI
+            result = calc(common, int(subcategory_id), price=1000)
+        except Exception:  # noqa: BLE001
+            logger.warning("Демпинг: calc раздела %s не удался",
+                           subcategory_id, exc_info=True)
+            return coef or None
+        coef = sbp_coefficient_from_methods(
+            getattr(result, "methods", None),
+            1000.0) or 0.0
+        if coef > 0:
+            with self._lock:
+                self.state.setdefault("sbp_coef", {})[key] = {
+                    "coef": coef, "at": time.time()}
+                self.save_state()
+            return coef
+        return None
+
     def price_cycle(self) -> dict[str, int]:
-        """Один цикл демпинга. В режиме notify цены не трогает."""
+        """Один цикл демпинга по логике Maxim.
+
+        Цены конкурентов из списка раздела — цены покупателя; мин/макс/шаг
+        правила тоже в цене покупателя по СБП. Базовая цена лота для
+        установки = целевая цена покупателя / коэффициент СБП раздела.
+        В режиме notify цены не трогаем, только уведомления о новой цели.
+        Один запрос списка на раздел на цикл, паузы между разделами,
+        при 429 цикл останавливается с нарастающим бэкоффом.
+        """
         cfg = self.settings("price_optimizer")
         rules = self.price_rules()
-        stats = {"checked": 0, "changed": 0, "notified": 0, "errors": 0}
+        stats = {"checked": 0, "changed": 0, "notified": 0, "errors": 0,
+                 "skipped": 0}
         if not cfg.get("enabled") or self.account is None or not rules:
+            return stats
+        if time.time() < float(self.state.get("price_backoff_until") or 0):
             return stats
         auto = str(cfg.get("mode") or "notify") == "auto"
         limit = max(1, int(cfg.get("competitors_limit") or 10))
         my_id = getattr(self.account, "id", None)
         by_subcategory: dict[int, list[tuple[str, dict[str, Any]]]] = {}
-        # Подкатегорию лота знаем из кэша своих лотов; без неё лот пропускаем.
         cache = {}
         engine = self.engine
         if engine is not None:
@@ -730,26 +1045,42 @@ class NativeModules:
             sub_id = rule.get("subcategory_id") or \
                 (cache.get(str(lot_id)) or {}).get("subcategory_id")
             if not sub_id:
+                stats["skipped"] += 1
                 continue
             by_subcategory.setdefault(int(sub_id), []).append(
-                (str(lot_id), rule))
+                (str(lot_id), normalize_demping_rule(rule)))
         for sub_id, lots in by_subcategory.items():
             try:
                 public = self._public_lots(sub_id)
             except Exception as exc:  # noqa: BLE001
                 stats["errors"] += 1
                 if "429" in str(exc):
-                    logger.warning("Демпинг: 429 на подкатегории %s, "
-                                   "цикл остановлен", sub_id)
+                    step = int(self.state.get("price_backoff_step") or 0) + 1
+                    pause = min(3600, 300 * (2 ** (step - 1)))
+                    with self._lock:
+                        self.state["price_backoff_step"] = step
+                        self.state["price_backoff_until"] = \
+                            time.time() + pause
+                        self.save_state()
+                    logger.warning(
+                        "Демпинг: 429 на разделе %s, цикл остановлен, "
+                        "пауза %s сек", sub_id, pause)
                     break
-                logger.warning("Демпинг: лоты подкатегории %s не "
-                               "прочитались", sub_id, exc_info=True)
+                logger.warning("Демпинг: лоты раздела %s не прочитались",
+                               sub_id, exc_info=True)
                 continue
+            coef = self.sbp_coefficient(sub_id)
             for lot_id, rule in lots:
                 stats["checked"] += 1
                 mine = next((lot for lot in public
                              if str(getattr(lot, "id", "")) == lot_id), None)
-                current = float(getattr(mine, "price", 0) or 0) or None
+                cached = cache.get(lot_id) or {}
+                if mine is not None:
+                    current = float(getattr(mine, "price", 0) or 0) or None
+                elif coef and cached.get("price"):
+                    current = float(cached["price"]) * coef
+                else:
+                    current = None
                 competitors = []
                 for lot in public:
                     if str(getattr(lot, "id", "")) == lot_id:
@@ -763,51 +1094,89 @@ class NativeModules:
                                                        "") or "")):
                         continue
                     stars = getattr(seller, "stars", None)
-                    if rule.get("skip_no_rating", True) and stars is None:
-                        continue
-                    if stars is not None and stars < int(
-                            rule.get("min_rating") or 0):
+                    if stars is None:
+                        # «Без рейтинга: нет» — таких не демпим.
+                        if rule.get("skip_no_rating", True):
+                            continue
+                    elif stars < int(rule.get("min_rating") or 0):
                         continue
                     if not rule.get("outbid_offline", False) and \
                             seller is not None and \
                             not getattr(seller, "online", True):
-                        continue  # оффлайн-конкурентов не подрезаем
+                        continue  # оффлайн не обгоняем
                     competitors.append(lot)
                 competitors.sort(key=lambda lot: float(
                     getattr(lot, "price", 0) or 0))
-                best = float(getattr(competitors[0], "price", 0)) \
-                    if competitors[:limit] else None
+                best_lot = competitors[0] if competitors[:limit] else None
+                best = float(getattr(best_lot, "price", 0)) \
+                    if best_lot is not None else None
                 target = target_price(best, rule, current)
                 if target is None:
                     continue
+                last = (self.state.get("price_last") or {}).get(lot_id) or {}
+                already = abs(float(last.get("price") or -1) - target) < 0.005
                 with self._lock:
                     self.state["price_last"][lot_id] = {
                         "price": target, "competitor": best,
+                        "current": current, "coef": coef,
                         "at": time.time()}
                     self.save_state()
+                changed = False
                 if auto:
+                    if cached and not cached.get("active", True) \
+                            and mine is None:
+                        stats["skipped"] += 1
+                        continue  # деактивированный лот цену не меняет
+                    if not coef:
+                        stats["errors"] += 1
+                        logger.warning(
+                            "Демпинг: нет коэффициента СБП раздела %s, "
+                            "цена лота %s не изменена", sub_id, lot_id)
+                        continue
+                    base = buyer_to_base_price(target, coef)
                     try:
-                        self.engine.set_lot_price(int(lot_id), target)
+                        self.engine.set_lot_price(int(lot_id), base)
                         stats["changed"] += 1
-                        logger.info("Демпинг: лот %s цена %s → %s "
-                                    "(конкурент %s)", lot_id, current,
-                                    target, best)
+                        changed = True
+                        logger.info(
+                            "Демпинг: лот %s цена покупателя %s → %s ₽ "
+                            "(базовая %s, конкурент %s)", lot_id,
+                            None if current is None else round(current, 2),
+                            target, base, best)
                     except Exception:  # noqa: BLE001
                         stats["errors"] += 1
                         logger.warning("Демпинг: цена лота %s не изменилась",
                                        lot_id, exc_info=True)
                         continue
-                if cfg.get("notify_admin"):
+                if cfg.get("notify_admin") and (changed or not already):
                     stats["notified"] += 1
+                    title = str(cached.get("title") or rule.get("title")
+                                or lot_id)
+                    seller_name = ""
+                    if best_lot is not None and \
+                            getattr(best_lot, "seller", None) is not None:
+                        seller_name = str(getattr(
+                            best_lot.seller, "username", "") or "")
                     self._notify_admin(
                         f"📉 <b>Демпинг</b>: лот "
                         f"<a href=\"https://funpay.com/lots/offer?id={lot_id}\">"
-                        f"{lot_id}</a> цена {current} → {target} "
-                        f"(конкурент {best})"
+                        f"#{lot_id}</a> {_esc_title(title)}\n"
+                        f"Цена покупателя: "
+                        f"{'—' if current is None else f'{current:.2f}'} → "
+                        f"<b>{target:.2f} ₽</b>"
+                        + (f" (конкурент {best:.2f} ₽"
+                           + (f", {html.escape(seller_name)}"
+                              if seller_name else "") + ")"
+                           if best is not None else " (конкурентов нет)")
                         + ("" if auto else
                            "\nРежим уведомлений: цена не изменена."),
                         kind="system")
-            time.sleep(2)  # пауза между подкатегориями, бережём 429
+            self._sleep(0.5)  # пауза между разделами, бережём 429
+        else:
+            with self._lock:
+                if self.state.get("price_backoff_step"):
+                    self.state["price_backoff_step"] = 0
+                    self.save_state()
         logger.info("Демпинг: цикл завершён %s", stats)
         return stats
 

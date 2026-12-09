@@ -111,6 +111,22 @@ def test_connection(config: Config) -> tuple[bool, str, Any | None]:
     return True, f"Подключение успешно: аккаунт {username} (ID {getattr(account, 'id', '?')}).", account
 
 
+def parse_offers_hidden(html_text: str) -> bool | None:
+    """Режим предложений со страницы funpay.com/account/settings.
+
+    В разделе «Торговля» переключатель trade-lock: активный пункт
+    megaswitch-radio data-value="0" — «Показывать мои предложения»,
+    data-value="1" — «Скрывать мои предложения». None — не распознано.
+    """
+    for match in re.finditer(
+            r'megaswitch-radio([^"]*)"\s+data-value="([01])".{0,400}?'
+            r'(Показывать|Скрывать) мои предложения',
+            html_text or "", re.S):
+        if "active" in match.group(1):
+            return match.group(2) == "1"
+    return None
+
+
 class EventHandler:
     """Обработка событий FunPay. Вся бизнес-логика — здесь, транспорт снаружи."""
 
@@ -128,6 +144,9 @@ class EventHandler:
         self._notify_raw = notifier
         self.plugins = plugins
         self.chat_sync: Any = None  # нативная синхронизация чатов (app)
+        # Предложения скрыты на сайте (account/settings → Торговля):
+        # фон почти выключен, команды продавца продолжают работать.
+        self.offers_hidden: bool | None = None
         self.native: Any = None     # встроенные модули (app)
         self.account: Any = None
 
@@ -254,7 +273,13 @@ class EventHandler:
         order = self._full_order(order_shortcut)
         if self.plugins:
             self.plugins.emit("on_new_order", order)
-        if self.native is not None:
+        if self.offers_hidden:
+            # Предложения скрыты на сайте: автовыдача и обработка заказов
+            # выключены. Уведомление о заказе ниже всё равно уйдёт админу,
+            # команды продавца в чате продолжают работать.
+            logger.info("Заказ %s: предложения скрыты, автовыдача пропущена",
+                        getattr(order, "id", "?"))
+        elif self.native is not None:
             try:
                 self.native.on_new_order(order)
             except Exception:  # noqa: BLE001
@@ -295,6 +320,8 @@ class EventHandler:
 
         if status and status != "PAID":
             return  # выдаём только оплаченные заказы
+        if self.offers_hidden:
+            return
         self._maybe_after_payment(order)
         if not self.config.module_enabled("auto_delivery"):
             return
@@ -803,6 +830,7 @@ class EventHandler:
         greeted_now = False
         if (
             not block_response
+            and not self.offers_hidden
             and self.config.module_enabled("greeting")
             and chat_id is not None
             and greeting_due
@@ -887,6 +915,8 @@ class FunPayEngine:
         self.handler.chat_sync = chat_sync
         self.account: Any = None
         self.runner: Any = None
+        self.offers_hidden: bool | None = None
+        self._offers_checked_at = 0.0
         self.running = False
         self.last_error = ""
         self._stop = threading.Event()
@@ -949,7 +979,53 @@ class FunPayEngine:
             except Exception:  # noqa: BLE001 - плагин не роняет старт
                 logger.exception("Плагин упал при старте движка")
         logger.info("SpaceFunPay подключён к FunPay как %s", self.username)
+        threading.Thread(target=lambda: self.check_offers_hidden(force=True),
+                         name="spacefunpay-offers", daemon=True).start()
         return True, message
+
+    def check_offers_hidden(self, force: bool = False) -> bool | None:
+        """Прочитать режим предложений с account/settings (кэш 5 минут).
+
+        Сайт — источник правды: скрыты предложения — фон почти выключен
+        (вечный онлайн, автовыдача/заказы, приветствие), команды продавца
+        работают. При смене режима уведомление админу один раз.
+        """
+        now = time.time()
+        if not force and now - self._offers_checked_at < 300:
+            return self.offers_hidden
+        if self.account is None:
+            return self.offers_hidden
+        self._offers_checked_at = now
+        try:
+            response = self.account.method(
+                "get", "account/settings", {"accept": "*/*"}, {},
+                raise_not_200=True)
+            html_text = response.content.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            logger.warning("Режим предложений не прочитался", exc_info=True)
+            return self.offers_hidden
+        hidden = parse_offers_hidden(html_text)
+        if hidden is None:
+            logger.warning("Режим предложений на странице настроек "
+                           "не распознан")
+            return self.offers_hidden
+        previous = self.offers_hidden
+        self.offers_hidden = hidden
+        self.handler.offers_hidden = hidden
+        if previous != hidden:
+            logger.info("Предложения на FunPay: %s",
+                        "скрыты" if hidden else "показываются")
+            if previous is not None or hidden:
+                self.notify(
+                    ("🙈 <b>Предложения скрыты на FunPay.</b>\n"
+                     "Фон почти выключен: вечный онлайн, автовыдача/"
+                     "обработка заказов и приветствие не работают. "
+                     "Команды продавца (/готово и остальные) работают."
+                     if hidden else
+                     "👀 <b>Предложения снова показываются на FunPay.</b>\n"
+                     "Бот функционирует полностью."),
+                    kind="system")
+        return hidden
 
     def stop(self) -> None:
         """Остановить движок. Поток runner замораживается через pause().
@@ -996,7 +1072,10 @@ class FunPayEngine:
                 loop_thread.start()
                 self._threads.append(loop_thread)
             delay = self.config.requests_delay
-            if not self.config.module_enabled("always_online"):
+            if not self.config.module_enabled("always_online") \
+                    or self.offers_hidden:
+                # Вечный онлайн выключен (или предложения скрыты): опрос
+                # реже, но события и команды продавца продолжают приходить.
                 delay = max(delay, 30.0)
             for event in self.runner.listen(requests_delay=delay):
                 if self._stop.is_set():
@@ -1011,16 +1090,25 @@ class FunPayEngine:
                 self.running = False
 
     def _session_loop(self) -> None:
-        """Вечный онлайн: раз в час обновляем сессию аккаунта.
+        """Сессия и режим предложений.
 
-        При ошибке авторизации (403/бан/протухший golden_key) не долбим
-        FunPay: бэкофф 5 мин → 10 → ... до часа и уведомление админу.
+        Раз в 5 минут смотрим account/settings (скрыты ли предложения),
+        раз в час обновляем сессию (вечный онлайн; при скрытых
+        предложениях не обновляем). При ошибке авторизации бэкофф.
         """
         failures = 0
-        while not self._stop.wait(3600 if failures == 0
-                                   else min(3600, 300 * (2 ** (failures - 1)))):
+        last_refresh = 0.0
+        while not self._stop.wait(300):
             if self.account is None:
                 continue
+            self.check_offers_hidden()
+            if self.offers_hidden:
+                continue
+            if time.time() - last_refresh < \
+                    (3600 if failures == 0
+                     else min(3600, 300 * (2 ** (failures - 1)))):
+                continue
+            last_refresh = time.time()
             try:
                 self.account.get()
                 failures = 0

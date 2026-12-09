@@ -43,7 +43,7 @@ class TestStatusInfiniteRules(Base):
         self.assertEqual(message_id, panel_id)
         self.assertIn("SpaceFunPay", text)
         callbacks = [b.callback_data for row in markup.keyboard for b in row]
-        self.assertIn("menu:main", callbacks, "кнопка назад в главное меню")
+        self.assertIn("panel:back", callbacks, "кнопка назад по стеку")
         panel._handle_callback(self.call("menu:main"))
         self.assertEqual(len(panel.bot.sent), 1)
 

@@ -130,6 +130,12 @@ class TelegramPanel(PanelExtraMixin):
         self._lot_search: dict[int, dict[str, Any]] = {}
         self._lot_pct: dict[int, float] = {}
         self._callback_toast: dict[int, Any] = {}
+        # Стек навигации панели на чат: «Назад» возвращает именно в то
+        # меню, откуда нажали кнопку действия (требование Maxim).
+        self._nav_stack: dict[int, list[str]] = {}
+        self._nav_current: dict[int, tuple] = {}
+        self._nav_suppress_push: set[int] = set()
+        self._rendering_for: dict[int, str] = {}
 
     # ------------------------------------------------------------------ запуск
     def prepare(self) -> None:
@@ -405,19 +411,108 @@ class TelegramPanel(PanelExtraMixin):
             markup.row(*buttons)
         return markup
 
-    def _show(self, chat_id: int, text: str, rows: list[list[tuple[str, str]]] | None = None,
-              message_id: int | None = None) -> None:
-        """Показать экран панели в том же сообщении (edit), а не новым.
+    @staticmethod
+    def _nav_signature(rows) -> tuple:
+        """Подпись экрана по кнопкам: цифры нормализованы, чтобы пагинация
+        и тогглы считались тем же экраном, а не новым уровнем стека."""
+        datas = []
+        for row in rows or []:
+            for _text, data in row:
+                data = str(data)
+                if data in ("panel:back", "panel:cancel"):
+                    continue
+                datas.append(re.sub(r"\d+", "#", data))
+        return tuple(datas)
 
-        Новое сообщение отправляется только если редактировать нечего
-        (первый /menu) или edit невозможен (сообщение удалено/устарело);
-        его id запоминается как панельный, дальше снова только edit-ы.
-        «message is not modified» глотается молча.
+    def _nav_record(self, chat_id: int, text: str, rows,
+                    screen_id: str | None, fresh: bool = False) -> None:
+        """Записать показанный экран в стек навигации чата."""
+        fallback = None
+        kind = "screen"
+        for row in rows or []:
+            for label, data in row:
+                if str(label).startswith("⬅️") and fallback is None:
+                    fallback = str(data)
+                if str(data) == "panel:cancel" or "Отмена" in str(label):
+                    kind = "prompt"
+                if str(data).endswith((":yes", "_yes")) or ":confirm" in str(data):
+                    kind = "confirm"
+        if "⏳" in (text or ""):
+            kind = "loading"
+        signature = self._nav_signature(rows)
+        current = self._nav_current.get(chat_id)
+        if fresh or current is None:
+            if fresh:
+                self._nav_stack[chat_id] = []
+            self._nav_current[chat_id] = (screen_id, signature, kind, fallback)
+            return
+        cur_id, cur_sig, cur_kind, cur_fallback = current
+        if signature == cur_sig:
+            # Тот же экран перерисован (тоггл, пагинация, прогресс):
+            # уровень стека не растёт, id экрана сохраняем.
+            self._nav_current[chat_id] = (cur_id, signature, kind,
+                                          fallback or cur_fallback)
+            return
+        if chat_id in self._nav_suppress_push:
+            self._nav_suppress_push.discard(chat_id)
+            self._nav_current[chat_id] = (screen_id, signature, kind, fallback)
+            return
+        if cur_kind in ("prompt", "confirm", "loading"):
+            # Уходим с приглашения ввода/подтверждения/загрузки на результат:
+            # назад должен вести не на них, а на экран до них.
+            self._nav_current[chat_id] = (screen_id or fallback, signature,
+                                          kind, fallback)
+            return
+        back_target = cur_id or cur_fallback
+        if back_target and back_target != screen_id:
+            stack = self._nav_stack.setdefault(chat_id, [])
+            if not stack or stack[-1] != back_target:
+                stack.append(back_target)
+            del stack[:-30]
+        self._nav_current[chat_id] = (screen_id or fallback, signature,
+                                      kind, fallback)
+
+    def _nav_back(self, call: Any) -> None:
+        """Кнопка «Назад»/«Отмена»: возврат по стеку в меню-источник."""
+        chat_id = call.message.chat.id
+        self._pending.pop(call.from_user.id, None)
+        stack = self._nav_stack.get(chat_id) or []
+        target = stack.pop() if stack else "menu:main"
+        self._nav_suppress_push.add(chat_id)
+        self._handle_callback(_FakeCall(call, target))
+
+    def _show(self, chat_id: int, text: str, rows: list[list[tuple[str, str]]] | None = None,
+              message_id: int | None = None, fresh: bool = False,
+              screen_id: str | None = None) -> None:
+        """Показать экран панели.
+
+        Обычные переходы редактируют текущее панельное сообщение.
+        fresh=True (/menu, /start) — всегда НОВОЕ сообщение главного
+        меню, чтобы панель не тонула в старом сообщении чата; новое
+        становится текущим, стек навигации сбрасывается.
+        Кнопки «⬅️ …» (кроме «В меню») ведут по стеку навигации.
         """
         notes = self._panel_notes.pop(chat_id, [])
         if notes:
             text = "\n".join(notes) + "\n\n" + text
+        if rows:
+            rows = [[(label, "panel:back"
+                       if str(label).startswith("⬅️")
+                       and "В меню" not in str(label)
+                       and "To menu" not in str(label)
+                       and str(label).strip() != "⬅️"
+                       else data)
+                      for label, data in row] for row in rows]
+        self._nav_record(chat_id, text, rows,
+                         screen_id or self._rendering_for.get(chat_id),
+                         fresh=fresh)
         markup = self._keyboard(rows) if rows else None
+        if fresh:
+            sent = self.bot.send_message(chat_id, text, reply_markup=markup)
+            sent_id = getattr(sent, "message_id", None)
+            if sent_id is not None:
+                self._panel_message[chat_id] = sent_id
+            return
         target = message_id if message_id is not None \
             else self._panel_message.get(chat_id)
         if target is not None:
@@ -505,6 +600,16 @@ class TelegramPanel(PanelExtraMixin):
         return GoodsStock(path)
 
     # ------------------------------------------------------------------ экраны
+    def _offers_mode_line(self) -> str:
+        hidden = getattr(self.engine, "offers_hidden", None)
+        if hidden is None:
+            return "Предложения: режим ещё не прочитан с сайта"
+        if hidden:
+            return ("🙈 Предложения скрыты на сайте: вечный онлайн, "
+                    "автовыдача/заказы и приветствие выключены, "
+                    "команды продавца работают")
+        return "👀 Предложения показываются на сайте: бот работает полностью"
+
     def status_text(self) -> str:
         stats = self.state.stats
         rules = self._delivery_rules()
@@ -525,7 +630,7 @@ class TelegramPanel(PanelExtraMixin):
             engine_line += f"\nОшибка: {_esc(self.engine.last_error)}"
         return (
             "🪐 <b>SpaceFunPay</b>\n\n"
-            f"FunPay: {engine_line}\n\n"
+            f"FunPay: {engine_line}\n{self._offers_mode_line()}\n\n"
             f"<b>Модули:</b>\n{modules}\n\n"
             f"<b>Статистика:</b> заказов {stats.get('orders', 0)}, "
             f"выдач {stats.get('deliveries', 0)}, сообщений {stats.get('messages', 0)}, "
@@ -571,10 +676,12 @@ class TelegramPanel(PanelExtraMixin):
                     [("🕰 Старые заказы", "nat:old")],
                     [("⬅️ Назад", "menu:main")]], message_id)
 
-    def show_main_menu(self, chat_id: int, message_id: int | None = None) -> None:
+    def show_main_menu(self, chat_id: int, message_id: int | None = None,
+                       fresh: bool = False) -> None:
         self._panel_screen[chat_id] = "menu:main"
         self._show(chat_id, tr(self.config.language, "menu_title"),
-                   self.main_menu_rows(), message_id)
+                   self.main_menu_rows(), message_id, fresh=fresh,
+                   screen_id="menu:main")
 
     def _dispatch_chat_sync_message(self, message: Any) -> bool:
         """Сообщение синк-группы нативному модулю (только админы)."""
@@ -663,12 +770,15 @@ class TelegramPanel(PanelExtraMixin):
             if not self.config.golden_key:
                 self._wizard_start(message.chat.id, message.from_user.id)
             else:
-                self._show(message.chat.id, self.status_text(), self.main_menu_rows())
+                # /start — свежее сообщение главного меню, статус только
+                # по кнопке «Статус и статистика».
+                self.show_main_menu(message.chat.id, fresh=True)
 
         @bot.message_handler(commands=["menu"])
         def _menu(message: Any) -> None:
             if self._is_admin(message.from_user.id):
-                self.show_main_menu(message.chat.id)
+                # /menu — НОВОЕ сообщение панели, а не edit утонувшего.
+                self.show_main_menu(message.chat.id, fresh=True)
 
         @bot.message_handler(commands=["status"])
         def _status(message: Any) -> None:
@@ -1062,10 +1172,9 @@ class TelegramPanel(PanelExtraMixin):
                                 "sendtpl:", "refund:")):
             self._panel_message[chat_id] = message_id
             self._panel_screen[chat_id] = data
-        if data == "panel:cancel":
-            self._pending.pop(user_id, None)
-            self._note(chat_id, "Отменено.")
-            self.show_main_menu(chat_id, message_id)
+            self._rendering_for[chat_id] = data
+        if data in ("panel:back", "panel:cancel"):
+            self._nav_back(call)
             return
 
         # Плагины Cardinal: свои callback-и (настройки плагина, кнопки в
@@ -1293,7 +1402,10 @@ class TelegramPanel(PanelExtraMixin):
             f"Локаль FunPay: {self.config.locale}\n"
             f"Задержка запросов: {self.config.requests_delay:g} сек\n"
             f"Вечный онлайн: "
-            f"{'✅ включён' if self.config.module_enabled('always_online') else '⬜ выключен'}"
+            f"{'✅ включён' if self.config.module_enabled('always_online') else '⬜ выключен'}\n"
+            f"{self._offers_mode_line()}\n"
+            "Режим предложений бот сам смотрит на сайте "
+            "(настройки аккаунта → Торговля), ручного тумблера нет."
         )
         rows = [
             [("🔑 Сменить golden_key", "funpay:golden")],

@@ -1093,6 +1093,542 @@ class PanelExtraMixin:
         # Совместимость: раздела «Встроенные модули» больше нет.
         self._show_orders(chat_id, message_id)
 
+
+    # --- демпинг цен (1.9.0, по скриншотам AutoDemping) -------------------------
+    def _demp_lot_title(self, lot_id: str, rule: dict) -> str:
+        cached = {}
+        try:
+            cached = self.engine.lots_cache.get_lot(lot_id) or {}
+        except Exception:  # noqa: BLE001
+            cached = {}
+        return str(cached.get("title") or rule.get("title")
+                   or rule.get("triggers") or f"Лот {lot_id}")
+
+    def _show_demping(self, chat_id: int, message_id: int | None = None,
+                      page: int = 0) -> None:
+        native = self.native
+        cfg = native.settings("price_optimizer")
+        rules = native.price_rules()
+        active = sum(1 for r in rules.values()
+                     if isinstance(r, dict) and r.get("active", True))
+        interval = cfg.get("interval_minutes", 1)
+        interval_label = (f"{interval:g} мин" if isinstance(interval, (int, float))
+                          else f"{interval} мин")
+        items = sorted(rules.items(),
+                       key=lambda kv: (not kv[1].get("active", True),
+                                       self._demp_lot_title(kv[0], kv[1]).casefold()))
+        page_items, page, total = paginate(items, page, per_page=10)
+        rows = [
+            [(f"{'✅' if cfg.get('enabled') else '⬜'} Демпинг",
+              "nat:price_toggle"),
+             ("💱 ₽", "nat:demp_currency")],
+            [(f"⏱ Интервал: {interval_label}", "nat:demp_interval"),
+             (f"🔔 Уведомл.: {'вкл' if cfg.get('notify_admin') else 'выкл'}",
+              "nat:price_notify")],
+            [("Режим: уведомления" + (" ✅" if cfg.get("mode") != "auto" else ""),
+              "nat:price_mode:notify"),
+             ("Режим: автоцены" + (" ✅" if cfg.get("mode") == "auto" else ""),
+              "nat:price_mode:auto")],
+            [("🔄 Обновить (цикл сейчас)", "nat:price_run"),
+             ("ℹ️ Инструкция", "nat:demp_help")],
+        ]
+        for lot_id, rule in page_items:
+            mark = "🟢" if rule.get("active", True) else "🔴"
+            title = self._demp_lot_title(str(lot_id), rule)
+            rows.append([(f"{mark} #{lot_id} · {title[:44]}",
+                          f"nat:demp_rule:{lot_id}")])
+        nav = page_nav_row("nat:demp_page", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("➕ Добавить лот", "nat:demp_add:0"),
+                     ("⚡ Добавить все мои лоты", "nat:demp_mass:all:0")])
+        rows.append([("🎮 Массово по игре/разделу", "nat:demp_mass_pick:0"),
+                     ("🧩 Шаблон по умолчанию", "nat:demp_tpl")])
+        rows.append(self._back_row())
+        mode = ("🔴 автоцены: цены меняются сами"
+                if cfg.get("mode") == "auto"
+                else "только уведомления, цены не трогаются")
+        self._show(
+            chat_id,
+            "📉 <b>Демпинг цен</b>\n"
+            f"⚙️ Валюта: ₽ · ⏱ Интервал: {interval_label}\n"
+            f"🔔 Уведомления: {'вкл' if cfg.get('notify_admin') else 'выкл'} · "
+            f"📦 Лоты: {active}/{len(rules)} активных\n"
+            f"Состояние: {'✅ включён' if cfg.get('enabled') else '⬜ выключен'} · "
+            f"Режим: {mode}\n\n"
+            "Выбери лот для настройки или добавь новый. Мин/макс цены — "
+            "цена покупателя по СБП (оплата по QR).\n"
+            + (f"Правил уже {len(rules)} — вручную вбивать ничего не "
+               "надо, правки только точечно по лоту. Новые лоты "
+               "добавляются массово, ключи и мин. цена заполняются сами."
+               if rules else
+               "Лоты добавляются массово в один тап: ключи и мин. цена "
+               "заполняются автоматически из лота и шаблона."),
+            rows, message_id)
+
+    def _show_demp_rule(self, chat_id: int, lot_id: str,
+                        message_id: int | None = None) -> None:
+        native = self.native
+        rule = native.price_rules().get(str(lot_id))
+        if not isinstance(rule, dict):
+            self._note(chat_id, "❌ Правило уже удалено.")
+            self._show_demping(chat_id, message_id)
+            return
+        title = self._demp_lot_title(str(lot_id), rule)
+        last = (native.state.get("price_last") or {}).get(str(lot_id)) or {}
+        last_line = ""
+        if last.get("price") is not None:
+            last_line = (f"\nПоследняя цель: {float(last['price']):.2f} ₽"
+                         + (f", конкурент {float(last['competitor']):.2f} ₽"
+                            if last.get("competitor") is not None else ""))
+        coef_line = ""
+        sub_id = rule.get("subcategory_id")
+        if not sub_id:
+            try:
+                cached = self.engine.lots_cache.get_lot(lot_id) or {}
+                sub_id = cached.get("subcategory_id")
+            except Exception:  # noqa: BLE001
+                sub_id = None
+        if sub_id:
+            coef = (native.state.get("sbp_coef") or {}).get(str(sub_id)) or {}
+            if coef.get("coef"):
+                coef_line = (f"\nКоэффициент СБП раздела: "
+                             f"{float(coef['coef']):.4f} "
+                             f"(базовая цена = цена покупателя / коэф.)")
+        rows = [
+            [(f"🔍 Ключи: {str(rule.get('triggers') or '—')[:34]}",
+              f"nat:demp_r_edit:{lot_id}:triggers")],
+            [(f"🆔 ID: {lot_id}", f"nat:demp_r_edit:{lot_id}:offer_id"),
+             (f"{'🟢 Активно' if rule.get('active', True) else '🔴 Выключено'}",
+              f"nat:demp_r_toggle:{lot_id}")],
+            [(f"💵 Мин: {rule.get('min_price', 0)} ₽",
+              f"nat:demp_r_edit:{lot_id}:min_price"),
+             (f"💰 Макс: {rule.get('max_price', 99999)} ₽",
+              f"nat:demp_r_edit:{lot_id}:max_price")],
+            [(f"📏 Шаг: {rule.get('price_step', 0.01)}",
+              f"nat:demp_r_edit:{lot_id}:price_step"),
+             (f"🔢 Округл.: {rule.get('rounding', 0.01)}",
+              f"nat:demp_r_edit:{lot_id}:rounding")],
+            [(f"🙈 Без рейтинга: {'нет' if rule.get('skip_no_rating', True) else 'да'}",
+              f"nat:demp_r_norating:{lot_id}"),
+             (f"⭐ Мин. рейтинг: {rule.get('min_rating', 0)}★",
+              f"nat:demp_r_rating:{lot_id}")],
+            [(f"🌙 Обгонять оффлайн: {'да' if rule.get('outbid_offline') else 'нет'}",
+              f"nat:demp_r_offline:{lot_id}")],
+            [("🗑 Удалить правило", f"nat:demp_r_del:{lot_id}")],
+            [("⬅️ Назад", "nat:price")],
+        ]
+        self._show(
+            chat_id,
+            f"📉 <b>Настройки лота #{_esc(lot_id)}</b>\n"
+            f"{_esc(title[:90])}\n"
+            "Мин/макс — цена покупателя по СБП, ниже мин демпинг не уйдёт."
+            f"{coef_line}{last_line}\n\nВыбери параметр ниже.",
+            rows, message_id)
+
+    def _show_demp_add(self, chat_id: int, message_id: int | None = None,
+                       page: int = 0) -> None:
+        native = self.native
+        rules = native.price_rules()
+        lots = []
+        try:
+            lots = [lot for lot in self.engine.cached_lots()
+                    if str(lot.get("id")) not in rules]
+        except Exception:  # noqa: BLE001
+            lots = []
+        lots.sort(key=lambda lot: (not lot.get("active"),
+                                   str(lot.get("title") or "").casefold()))
+        page_items, page, total = paginate(lots, page, per_page=10)
+        rows = []
+        for lot in page_items:
+            mark = "🟢" if lot.get("active") else "🔴"
+            rows.append([(f"{mark} #{lot.get('id')} · "
+                          f"{str(lot.get('title') or '')[:44]}",
+                          f"nat:demp_add_lot:{lot.get('id')}")])
+        nav = page_nav_row("nat:demp_add", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("🆔 Ввести offer id вручную", "nat:demp_add_manual")])
+        rows.append([("⬅️ Назад", "nat:price")])
+        self._show(
+            chat_id,
+            "➕ <b>Добавить лот в демпинг</b>\n\n"
+            + (f"Твоих лотов без правила: {len(lots)}. Выбери лот — "
+               "offer id привяжется сам, дальше введёшь ключевые слова."
+               if lots else
+               "Свободных лотов в кэше нет. Введи offer id вручную или "
+               "пересканируй лоты в «Мои лоты»."),
+            rows, message_id)
+
+
+    def _demp_free_lots(self) -> list[dict]:
+        rules = self.native.price_rules()
+        try:
+            return [lot for lot in self.engine.cached_lots()
+                    if str(lot.get("id")) not in rules]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _show_demp_mass_pick(self, chat_id: int,
+                             message_id: int | None = None,
+                             page: int = 0) -> None:
+        lots = self._demp_free_lots()
+        games: dict[Any, dict] = {}
+        for lot in lots:
+            game = games.setdefault(lot.get("category_id"), {
+                "name": lot.get("category_name") or "Без игры",
+                "count": 0})
+            game["count"] += 1
+        items = sorted(games.items(), key=lambda kv: -kv[1]["count"])
+        page_items, page, total = paginate(items, page, per_page=10)
+        rows = [[(f"🎮 {game['name'][:36]} · лотов без правила: "
+                  f"{game['count']}",
+                  f"nat:demp_mass_game:{cat_id}:0")]
+                for cat_id, game in page_items]
+        nav = page_nav_row("nat:demp_mass_pick", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("⚡ Добавить вообще все мои лоты",
+                      "nat:demp_mass:all:0")])
+        rows.append([("⬅️ Назад", "nat:price")])
+        self._show(
+            chat_id,
+            "🎮 <b>Массовое добавление по игре</b>\n\n"
+            f"Лотов без правила: {len(lots)}. Выбери игру — дальше "
+            "можно добавить всю игру или один раздел. Ключи и мин. цена "
+            "заполнятся автоматически.",
+            rows, message_id)
+
+    def _show_demp_mass_game(self, chat_id: int, category_id: str,
+                             message_id: int | None = None,
+                             page: int = 0) -> None:
+        lots = [lot for lot in self._demp_free_lots()
+                if str(lot.get("category_id")) == str(category_id)]
+        sections: dict[Any, dict] = {}
+        for lot in lots:
+            section = sections.setdefault(lot.get("subcategory_id"), {
+                "name": lot.get("subcategory_name") or "Раздел",
+                "count": 0})
+            section["count"] += 1
+        items = sorted(sections.items(), key=lambda kv: -kv[1]["count"])
+        page_items, page, total = paginate(items, page, per_page=10)
+        rows = [[(f"📂 {section['name'][:36]} · {section['count']}",
+                  f"nat:demp_mass:sec:{sub_id}")]
+                for sub_id, section in page_items]
+        nav = page_nav_row(f"nat:demp_mass_game:{category_id}", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([(f"⚡ Добавить всю игру ({len(lots)})",
+                      f"nat:demp_mass:game:{category_id}")])
+        rows.append([("⬅️ Назад", "nat:demp_mass_pick:0")])
+        name = lots[0].get("category_name") if lots else "Игра"
+        self._show(
+            chat_id,
+            f"🎮 <b>{_esc(name)}</b>\n\nЛотов без правила: {len(lots)}. "
+            "Добавь всю игру или один раздел — вручную ничего вбивать "
+            "не надо.",
+            rows, message_id)
+
+    def _demp_mass_lots(self, scope: str, scope_id: str) -> list[dict]:
+        lots = self._demp_free_lots()
+        if scope == "game":
+            return [lot for lot in lots
+                    if str(lot.get("category_id")) == scope_id]
+        if scope == "sec":
+            return [lot for lot in lots
+                    if str(lot.get("subcategory_id")) == scope_id]
+        return lots
+
+    def _show_demp_mass_confirm(self, chat_id: int, scope: str,
+                                scope_id: str,
+                                message_id: int | None = None) -> None:
+        lots = self._demp_mass_lots(scope, scope_id)
+        cfg = self.native.settings("price_optimizer")
+        self._show(
+            chat_id,
+            "⚡ <b>Массовое добавление в демпинг</b>\n\n"
+            f"Лотов без правила: <b>{len(lots)}</b>.\n"
+            "Для каждого автоматически:\n"
+            "• ключевые слова из названия (номинал + валюта, варианты "
+            "через «|»);\n"
+            f"• мин. цена — текущая СБП-цена минус "
+            f"{cfg.get('tpl_min_percent', 10)}% (шаблон);\n"
+            f"• шаг {cfg.get('tpl_price_step', 0.01)}, рейтинг "
+            f"{cfg.get('tpl_min_rating', 3)}★ и остальные настройки — "
+            "из шаблона по умолчанию.\n"
+            "Существующие правила не трогаются. Цены лотов не меняются: "
+            "режим демпинга остаётся как есть.",
+            [[(f"⚡ Да, добавить {len(lots)}",
+               f"nat:demp_mass_yes:{scope}:{scope_id}"),
+              ("⬅️ Нет", "nat:price")]], message_id)
+
+    def _show_demp_template(self, chat_id: int,
+                            message_id: int | None = None) -> None:
+        cfg = self.native.settings("price_optimizer")
+        rows = [
+            [(f"📏 Шаг: {cfg.get('tpl_price_step', 0.01)}",
+              "nat:demp_tpl_edit:tpl_price_step"),
+             (f"🔢 Округл.: {cfg.get('tpl_rounding', 0.01)}",
+              "nat:demp_tpl_edit:tpl_rounding")],
+            [(f"⭐ Мин. рейтинг: {cfg.get('tpl_min_rating', 3)}★",
+              "nat:demp_tpl_rating"),
+             (f"🙈 Без рейтинга: "
+              f"{'нет' if cfg.get('tpl_skip_no_rating', True) else 'да'}",
+              "nat:demp_tpl_norating")],
+            [(f"🌙 Обгонять оффлайн: "
+              f"{'да' if cfg.get('tpl_outbid_offline') else 'нет'}",
+              "nat:demp_tpl_offline"),
+             (f"💵 Мин. цена: −{cfg.get('tpl_min_percent', 10)}%",
+              "nat:demp_tpl_edit:tpl_min_percent")],
+            [(f"💰 Макс: {cfg.get('tpl_max_price', 99999)} ₽",
+              "nat:demp_tpl_edit:tpl_max_price")],
+            [("⚡ Применить шаблон ко всем правилам",
+              "nat:demp_tpl_apply")],
+            [("⬅️ Назад", "nat:price")],
+        ]
+        self._show(
+            chat_id,
+            "🧩 <b>Шаблон демпинга по умолчанию</b>\n\n"
+            "Задаётся один раз. Новые правила (массово и по одному) "
+            "заполняются из него автоматически: шаг, рейтинг, без "
+            "рейтинга, оффлайн, макс. цена, а мин. цена считается от "
+            "текущей СБП-цены лота минус процент. Ключевые слова "
+            "генерируются из названия лота.\n"
+            "Кнопка ниже применяет шаблон ко всем существующим "
+            "правилам (ключи и мин. цены лотов не трогаются).",
+            rows, message_id)
+
+    def _callback_demping(self, action: str, chat_id: int,
+                          message_id: int | None, user_id: int) -> None:
+        native = self.native
+        if action in ("price", "demp"):
+            self._show_demping(chat_id, message_id)
+        elif action.startswith("demp_page:"):
+            self._show_demping(chat_id, message_id,
+                               int(action.rsplit(":", 1)[1] or 0))
+        elif action == "price_toggle":
+            native.toggle("price_optimizer")
+            self._show_demping(chat_id, message_id)
+        elif action == "price_notify":
+            native.toggle("price_optimizer", "notify_admin")
+            self._show_demping(chat_id, message_id)
+        elif action.startswith("price_mode:"):
+            native.set_setting("price_optimizer", "mode",
+                               action.rsplit(":", 1)[1])
+            self._show_demping(chat_id, message_id)
+        elif action.startswith("price_interval:"):
+            native.set_setting("price_optimizer", "interval_minutes",
+                               float(action.rsplit(":", 1)[1]))
+            self._show_demping(chat_id, message_id)
+        elif action == "demp_interval":
+            cfg = native.settings("price_optimizer")
+            self._pending[user_id] = {"action": "demp_interval", "data": {}}
+            self._screen(
+                chat_id,
+                "⏱ <b>Интервал проверки цен</b>\n\n"
+                f"Сейчас: {cfg.get('interval_minutes', 1)} мин.\n"
+                "Пришли своё время: число минут (например 1, 2, 5) или "
+                "«30 сек». Минимум 30 секунд, применяется сразу, "
+                "без рестарта. /cancel — отмена.",
+                [[("1 мин", "nat:price_interval:1"),
+                  ("5 мин", "nat:price_interval:5"),
+                  ("15 мин", "nat:price_interval:15"),
+                  ("60 мин", "nat:price_interval:60")],
+                 [("⬅️ Отмена", "nat:price")]])
+        elif action == "demp_currency":
+            self._note(chat_id, "💱 Цены демпинга считаются в рублях: "
+                                "мин/макс — цена покупателя по СБП.")
+            self._show_demping(chat_id, message_id)
+        elif action == "price_run":
+            if not native.settings("price_optimizer").get("enabled"):
+                self._note(chat_id, "ℹ️ Демпинг выключен — сначала включи "
+                                    "тумблер, потом цикл.")
+            else:
+                self._note(chat_id, "📉 Цикл демпинга запущен в фоне.")
+                threading.Thread(target=native.price_cycle,
+                                 daemon=True).start()
+            self._show_demping(chat_id, message_id)
+        elif action == "demp_help":
+            self._show(
+                chat_id,
+                "ℹ️ <b>Как работает демпинг</b>\n\n"
+                "1. Лоты добавляются массово (все/по игре/по разделу) или по одному — offer id, ключевые слова и мин. цена заполняются автоматически из лота и шаблона. Вручную вбивать по каждому не надо.\n"
+                "2. Ключевые слова через «|»: бот ищет в разделе лоты "
+                "конкурентов с таким описанием.\n"
+                "3. Мин/макс — цена покупателя по СБП (оплата по QR), "
+                "а не базовая цена лота. Ниже мин демпинг не опустит, "
+                "выше макс не поднимет, даже если конкурентов нет.\n"
+                "4. Шаг — на сколько подрезаем самого дешёвого "
+                "подходящего конкурента.\n"
+                "5. Мин. рейтинг: демпим только продавцов не ниже него; "
+                "«без рейтинга» — демпить ли тех, у кого рейтинга нет; "
+                "«обгонять оффлайн» — учитывать ли оффлайн-конкурентов.\n"
+                "6. Проверка — по интервалу, который ты задал сам. "
+                "В режиме уведомлений цены не трогаются, автоцены "
+                "включаются отдельным режимом.",
+                [[("⬅️ Назад", "nat:price")]], message_id)
+        elif action.startswith("demp_mass_pick:"):
+            self._show_demp_mass_pick(
+                chat_id, message_id, int(action.rsplit(":", 1)[1] or 0))
+        elif action.startswith("demp_mass_game:"):
+            _, _, cat_id, page = action.split(":", 3)
+            self._show_demp_mass_game(chat_id, cat_id, message_id,
+                                      int(page or 0))
+        elif action.startswith("demp_mass_yes:"):
+            _parts = action.split(":")
+            scope, scope_id = _parts[1], _parts[2] if len(_parts) > 2 else "0"
+            lots = self._demp_mass_lots(scope, scope_id)
+
+            def run() -> None:
+                def progress(done: int, total: int, added: int) -> None:
+                    self._note(chat_id, f"⚡ Демпинг: обработано "
+                                        f"{done}/{total}, добавлено "
+                                        f"{added}…")
+                stats = native.mass_add_rules(lots, progress=progress)
+                self._note(chat_id, f"✅ Добавлено правил: "
+                                    f"{stats['added']}, пропущено "
+                                    f"(уже были): {stats['skipped']}.")
+                self._show_demping(chat_id)
+            self._note(chat_id, f"⚡ Добавляю {len(lots)} лотов в "
+                                "демпинг, всё заполняется само…")
+            threading.Thread(target=run, daemon=True).start()
+            self._show_demping(chat_id, message_id)
+        elif action.startswith("demp_mass:"):
+            _parts = action.split(":")
+            scope, scope_id = _parts[1], _parts[2] if len(_parts) > 2 else "0"
+            self._show_demp_mass_confirm(chat_id, scope, scope_id,
+                                         message_id)
+        elif action == "demp_tpl":
+            self._show_demp_template(chat_id, message_id)
+        elif action == "demp_tpl_apply":
+            count = native.apply_template_to_rules()
+            self._note(chat_id, f"🧩 Шаблон применён к правилам: {count}.")
+            self._show_demp_template(chat_id, message_id)
+        elif action == "demp_tpl_rating":
+            cfg = native.settings("price_optimizer")
+            native.set_setting("price_optimizer", "tpl_min_rating",
+                               (int(cfg.get("tpl_min_rating") or 0) + 1) % 6)
+            self._show_demp_template(chat_id, message_id)
+        elif action == "demp_tpl_norating":
+            native.toggle("price_optimizer", "tpl_skip_no_rating")
+            self._show_demp_template(chat_id, message_id)
+        elif action == "demp_tpl_offline":
+            native.toggle("price_optimizer", "tpl_outbid_offline")
+            self._show_demp_template(chat_id, message_id)
+        elif action.startswith("demp_tpl_edit:"):
+            field = action.rsplit(":", 1)[1]
+            labels = {
+                "tpl_price_step": "📏 Шаг шаблона",
+                "tpl_rounding": "🔢 Округление шаблона",
+                "tpl_min_percent": "💵 Процент мин. цены",
+                "tpl_max_price": "💰 Макс. цена шаблона (СБП)",
+            }
+            cfg = native.settings("price_optimizer")
+            self._pending[user_id] = {"action": "demp_tpl_field",
+                                      "data": {"field": field}}
+            hint = ("Пришли процент: мин. цена нового правила = текущая "
+                    "СБП-цена лота минус этот процент."
+                    if field == "tpl_min_percent"
+                    else "Пришли число.")
+            self._screen(chat_id,
+                         f"{labels.get(field, field)}\n"
+                         f"Сейчас: <code>{_esc(cfg.get(field, ''))}</code>"
+                         f"\n\n{hint} /cancel — отмена.")
+        elif action.startswith("demp_add:"):
+            self._show_demp_add(chat_id, message_id,
+                                int(action.rsplit(":", 1)[1] or 0))
+        elif action.startswith("demp_add_lot:"):
+            lot_id = action.rsplit(":", 1)[1]
+            cached = {}
+            try:
+                cached = self.engine.lots_cache.get_lot(lot_id) or {}
+            except Exception:  # noqa: BLE001
+                cached = {}
+            # Автозаполнение: ключи из названия, мин. цена из текущей
+            # СБП-цены минус процент шаблона, остальное из шаблона.
+            stats = native.mass_add_rules([cached] if cached else
+                                          [{"id": lot_id}])
+            self._note(chat_id, f"⚡ Лот #{lot_id} добавлен, всё "
+                                "заполнено автоматически. Правки — "
+                                "точечно ниже.")
+            self._show_demp_rule(chat_id, lot_id, message_id)
+        elif action == "demp_add_manual":
+            self._pending[user_id] = {"action": "demp_add_manual", "data": {}}
+            self._screen(chat_id, "🆔 Пришли offer id лота (число из "
+                                  "ссылки лота). /cancel — отмена.")
+        elif action.startswith("demp_rule:"):
+            self._show_demp_rule(chat_id, action.rsplit(":", 1)[1],
+                                 message_id)
+        elif action.startswith("demp_r_toggle:"):
+            lot_id = action.rsplit(":", 1)[1]
+            rule = native.price_rules().get(lot_id) or {}
+            native.update_price_rule(lot_id,
+                                     active=not rule.get("active", True))
+            self._show_demp_rule(chat_id, lot_id, message_id)
+        elif action.startswith("demp_r_norating:"):
+            lot_id = action.rsplit(":", 1)[1]
+            rule = native.price_rules().get(lot_id) or {}
+            native.update_price_rule(
+                lot_id, skip_no_rating=not rule.get("skip_no_rating", True))
+            self._show_demp_rule(chat_id, lot_id, message_id)
+        elif action.startswith("demp_r_offline:"):
+            lot_id = action.rsplit(":", 1)[1]
+            rule = native.price_rules().get(lot_id) or {}
+            native.update_price_rule(
+                lot_id, outbid_offline=not rule.get("outbid_offline", False))
+            self._show_demp_rule(chat_id, lot_id, message_id)
+        elif action.startswith("demp_r_rating:"):
+            lot_id = action.rsplit(":", 1)[1]
+            rule = native.price_rules().get(lot_id) or {}
+            native.update_price_rule(
+                lot_id, min_rating=(int(rule.get("min_rating") or 0) + 1) % 6)
+            self._show_demp_rule(chat_id, lot_id, message_id)
+        elif action.startswith("demp_r_del_yes:"):
+            lot_id = action.rsplit(":", 1)[1]
+            native.delete_price_rule(lot_id)
+            self._note(chat_id, f"🗑 Правило лота #{lot_id} удалено.")
+            self._show_demping(chat_id, message_id)
+        elif action.startswith("demp_r_del:"):
+            lot_id = action.rsplit(":", 1)[1]
+            self._show(
+                chat_id,
+                f"🗑 Удалить правило демпинга лота #{_esc(lot_id)}?",
+                [[("🗑 Да, удалить", f"nat:demp_r_del_yes:{lot_id}"),
+                  ("⬅️ Нет", f"nat:demp_rule:{lot_id}")]], message_id)
+        elif action.startswith("demp_r_edit:"):
+            _, _, lot_id, field = action.split(":", 3)
+            labels = {
+                "triggers": ("🔍 Ключевые слова",
+                             "Пришли ключевые слова через «|», например: "
+                             "300 gold | 300 золота. Запятая внутри — "
+                             "обязательные части."),
+                "offer_id": ("🆔 Offer id",
+                             "Пришли новый offer id лота (число). Правило "
+                             "переедет на этот лот."),
+                "min_price": ("💵 Мин. цена (СБП)",
+                              "Пришли мин. цену покупателя по СБП в рублях. "
+                              "Ниже неё демпинг цену не опустит."),
+                "max_price": ("💰 Макс. цена (СБП)",
+                              "Пришли макс. цену покупателя по СБП в рублях. "
+                              "Выше неё бот не поднимет, даже без конкурентов."),
+                "price_step": ("📏 Шаг",
+                               "Пришли шаг подрезания в рублях, например 0.01."),
+                "rounding": ("🔢 Округление",
+                             "Пришли округление цены покупателя, например 0.01."),
+            }
+            label, hint = labels.get(field, (field, "Пришли значение."))
+            rule = native.price_rules().get(lot_id) or {}
+            current = lot_id if field == "offer_id" else rule.get(field, "")
+            self._pending[user_id] = {
+                "action": "demp_rule_field",
+                "data": {"lot_id": lot_id, "field": field}}
+            self._screen(
+                chat_id,
+                f"{label}\nСейчас: <code>{_esc(current)}</code>\n\n"
+                f"{hint} /cancel — отмена.")
+        else:
+            self._show_demping(chat_id, message_id)
+
     def _callback_native(self, data: str, chat_id: int,
                          message_id: int | None, user_id: int) -> None:
         native = getattr(self, "native", None)
@@ -1114,7 +1650,9 @@ class PanelExtraMixin:
             self._show(chat_id, text, rows + [[("⬅️ Назад", owner)]],
                        message_id)
 
-        if action == "confirm":
+        if action == "price" or action.startswith(("price_", "demp")):
+            self._callback_demping(action, chat_id, message_id, user_id)
+        elif action == "confirm":
             cfg = native.settings("confirm_reminder")
             screen(
                 "⏰ <b>Напоминание подтвердить заказ</b>\n\n"
@@ -1439,6 +1977,124 @@ class PanelExtraMixin:
             index = next((i for i, item in enumerate(items)
                           if item["command"] == command), 0)
             self._show_seller_command(chat_id, index)
+            return True
+        if action in ("demp_interval", "demp_rule_field", "demp_add_manual",
+                      "demp_tpl_field"):
+            native = getattr(self, "native", None)
+            if native is None:
+                done()
+                return True
+            if action == "demp_tpl_field":
+                field = str(data.get("field") or "")
+                try:
+                    value = float(text.replace(",", ".").replace("%", "")
+                                  .strip())
+                    if value < 0 or (field == "tpl_min_percent"
+                                     and value > 90):
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Нужно число"
+                                          + (" от 0 до 90." if field ==
+                                             "tpl_min_percent" else ".")
+                                          + " Ещё раз или /cancel.")
+                    return True
+                native.set_setting("price_optimizer", field, value)
+                done()
+                self._note(chat_id, "🧩 Шаблон обновлён.")
+                self._show_demp_template(chat_id)
+                return True
+            if action == "demp_interval":
+                raw = text.casefold().replace(",", ".")
+                try:
+                    if "сек" in raw:
+                        minutes = float(re.search(r"[\d.]+", raw).group()) / 60
+                    else:
+                        minutes = float(re.search(r"[\d.]+", raw).group())
+                except (ValueError, AttributeError):
+                    self._screen(chat_id, "Нужно время, например 1, 2, 5 "
+                                          "или «30 сек». Ещё раз или /cancel.")
+                    return True
+                if minutes < 0.5 or minutes > 1440:
+                    self._screen(chat_id, "Интервал от 30 секунд до 1440 "
+                                          "минут. Ещё раз или /cancel.")
+                    return True
+                native.set_setting("price_optimizer", "interval_minutes",
+                                   minutes)
+                done()
+                self._note(chat_id, f"⏱ Интервал проверки цен: "
+                                    f"{minutes:g} мин.")
+                self._show_demping(chat_id)
+                return True
+            if action == "demp_add_manual":
+                if not text.isdigit():
+                    self._screen(chat_id, "Offer id — число. Ещё раз "
+                                          "или /cancel.")
+                    return True
+                cached = {}
+                try:
+                    cached = self.engine.lots_cache.get_lot(text) or {}
+                except Exception:  # noqa: BLE001
+                    cached = {}
+                if cached:
+                    native.mass_add_rules([cached])
+                    done()
+                    self._note(chat_id, "⚡ Лот добавлен, всё заполнено "
+                                        "автоматически.")
+                    self._show_demp_rule(chat_id, text)
+                    return True
+                native.mass_add_rules([{"id": text}])
+                pending["action"] = "demp_rule_field"
+                pending["data"] = {"lot_id": text, "field": "triggers"}
+                self._screen(
+                    chat_id,
+                    f"🔍 Лота #{_esc(text)} нет в кэше, название "
+                    "неизвестно. Пришли ключевые слова через «|». "
+                    "/cancel — настроить позже в правиле.")
+                return True
+            lot_id = str(data.get("lot_id") or "")
+            field = str(data.get("field") or "")
+            if field == "triggers":
+                if not text:
+                    self._screen(chat_id, "Пустые ключевые слова. Ещё раз "
+                                          "или /cancel.")
+                    return True
+                native.update_price_rule(lot_id, triggers=message.text.strip())
+            elif field == "offer_id":
+                if not text.isdigit():
+                    self._screen(chat_id, "Offer id — число. Ещё раз "
+                                          "или /cancel.")
+                    return True
+                rules = native.price_rules()
+                rule = rules.pop(lot_id, None)
+                if rule is None:
+                    done()
+                    self._show_demping(chat_id)
+                    return True
+                cached = {}
+                try:
+                    cached = self.engine.lots_cache.get_lot(text) or {}
+                except Exception:  # noqa: BLE001
+                    cached = {}
+                rule["subcategory_id"] = cached.get("subcategory_id")
+                if cached.get("title"):
+                    rule["title"] = cached["title"]
+                rules[text] = rule
+                native.save_price_rules(rules)
+                lot_id = text
+            else:
+                try:
+                    value = float(text.replace(",", ".").replace("₽", "")
+                                  .strip())
+                    if value < 0:
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Нужно число не меньше нуля. "
+                                          "Ещё раз или /cancel.")
+                    return True
+                native.update_price_rule(lot_id, **{field: value})
+            done()
+            self._note(chat_id, "✅ Сохранено.")
+            self._show_demp_rule(chat_id, lot_id)
             return True
         if action in ("native_text", "native_number"):
             native = getattr(self, "native", None)
@@ -1882,7 +2538,8 @@ class PanelExtraMixin:
         currency = lot.get("currency") or ""
         suffix = f" — {price:g} {currency}".rstrip() \
             if isinstance(price, (int, float)) else ""
-        return (f"{mark} {title}{suffix}", f"lot:info:{lot.get('id')}")
+        return (f"{mark} #{lot.get('id')} · {title}{suffix}",
+                f"lot:info:{lot.get('id')}")
 
     def _show_section(self, chat_id: int, subcategory_id: str, page: int = 0,
                       message_id: int | None = None) -> None:

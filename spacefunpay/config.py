@@ -157,7 +157,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Старые ключи выше синхронизируются для отката.
     "seller_command_items": {},
     # Версия структуры панели/процесса; миграция 1.8.0 применяется один раз.
-    "panel_version": 180,
+    "panel_version": 190,
     # Встроенные модули (бывшие плагины): напоминания, авто-возврат ЧС,
     # SRAS, демпинг. Всё, что трогает деньги/цены, по умолчанию выключено.
     "native": {},
@@ -228,7 +228,7 @@ class Config:
             # Одноразовую миграцию 1.8.0 записываем сразу, чтобы при
             # следующем запуске ручные тумблеры уже не перезатирались.
             try:
-                if int(raw.get("panel_version") or 0) < 180:
+                if int(raw.get("panel_version") or 0) < 190:
                     config.save()
             except (TypeError, ValueError, OSError):
                 pass
@@ -745,6 +745,14 @@ def _migrate(data: dict[str, Any], raw: dict[str, Any]) -> None:
             confirm["enabled"] = True
             confirm["delay_hours"] = 12
         data["panel_version"] = 180
+    # 1.9.0: интервал демпинга задаёт Maxim сам, по умолчанию 1 минута
+    # (60 было нашим старым дефолтом, а не его настройкой).
+    if panel_version < 190:
+        native = data.setdefault("native", {})
+        price = native.setdefault("price_optimizer", {})
+        if isinstance(price, dict) and price.get("interval_minutes") in (60, 60.0):
+            price["interval_minutes"] = 1
+        data["panel_version"] = 190
 
 
 # Ключи, которые нельзя отдавать в экспорте конфига открытым текстом.

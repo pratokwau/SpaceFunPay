@@ -82,7 +82,7 @@ class TestScanProgressKeepsGames(Base):
         self.assertIn("lot:scan_stop", datas)
         self.assertIn("lot:refresh", datas)
         self.assertIn("lot:speed", datas)
-        self.assertIn("menu:main", datas)
+        self.assertIn("panel:back", datas)
         # Новых сообщений тик не плодит.
         self.assertEqual(len(panel.bot.sent), 1)
 
@@ -135,7 +135,7 @@ class TestScanProgressKeepsGames(Base):
         _chat, _mid, _text, markup = panel.bot.edited[-1]
         datas = [d for _t, d in _buttons(markup)]
         self.assertIn("lot:grefresh:108:0", datas)
-        self.assertIn("lot:games:1", datas)  # назад — на ту же страницу игр
+        self.assertIn("panel:back", datas)  # назад по стеку на страницу игр
         panel._handle_callback(self.call("lot:grefresh:108:0"))
         self.assertIn("Game08", panel.bot.edited[-1][2])
 

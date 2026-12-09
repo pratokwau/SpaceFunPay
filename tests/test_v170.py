@@ -143,7 +143,8 @@ class NativeModulesTest(unittest.TestCase):
 
     def test_price_optimizer_notify_mode_does_not_change_price(self):
         self.native.save_price_rules({"111": {
-            "active": True, "triggers": "60 | алмазов", "min_price": 90,
+            "active": True, "triggers": "60 алмазов", "min_price": 90,
+            "subcategory_id": 948,
             "max_price": 99999, "min_rating": 3, "skip_no_rating": True,
             "price_step": 0.01, "rounding": 0.01}})
         self.native.set_setting("price_optimizer", "enabled", True)
@@ -160,6 +161,10 @@ class NativeModulesTest(unittest.TestCase):
                             seller=seller(4)),
         ]
         self.native._public_lots = lambda sub_id: public
+        # Коэффициент СБП раздела = 1.0 (цена покупателя = базовая).
+        self.native.engine.account.calc = lambda *a, **kw: SimpleNamespace(
+            methods=[SimpleNamespace(name="СБП (оплата по QR)",
+                                     price=1000.0, currency="₽")])
         stats = self.native.price_cycle()
         self.assertEqual(stats["changed"], 0)   # режим уведомлений
         self.assertEqual(stats["notified"], 1)
@@ -176,8 +181,13 @@ class NativeModulesTest(unittest.TestCase):
         self.assertEqual(target_price(90.0, rule, 120.0), 95.0)
         self.assertIsNone(target_price(100.0, rule, 99.99))
         self.assertIsNone(target_price(None, rule, 120.0))
-        self.assertTrue(trigger_matches("60 | алмазов", "60 алмазов ML"))
-        self.assertFalse(trigger_matches("60 | алмазов", "50 алмазов"))
+        # 1.9.0: «|» — альтернативы OR по логике Maxim.
+        self.assertTrue(trigger_matches("60 алмазов | 60 diamonds",
+                                        "60 алмазов ML"))
+        self.assertTrue(trigger_matches("60 алмазов | 60 diamonds",
+                                        "60 diamonds"))
+        self.assertFalse(trigger_matches("60 алмазов | 60 diamonds",
+                                         "50 алмазов"))
 
     def test_allow_system_rule_roundtrip(self):
         rule = AutoResponseRule.from_dict({

@@ -21,6 +21,8 @@ import os
 import re
 import sys
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import token as token_module
 import tokenize
 import traceback
@@ -521,6 +523,18 @@ class CardinalCompatRuntime:
         self.current_owner: str | None = None
         self._notification_override: dict[str, Any] | None = None
         self._lock = threading.RLock()
+        # Долгие обработчики плагина (sync_chats, history, создание тем)
+        # не должны занимать потоки Telegram-поллинга: выполняем их в
+        # своём пуле, с очередью на чат — порядок внутри чата сохраняется,
+        # панель и другие чаты не ждут.
+        self._executor = ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="spacefunpay-plugin")
+        self._queues: dict[Any, deque] = {}
+        self._active_queues: set[Any] = set()
+        self._queue_lock = threading.Lock()
+        self._generation = 0
+        self._idle = threading.Condition()
+        self._pending_tasks = 0
         self.telegram = TelegramFacade(self)
         self.cardinal = CardinalFacade(self)
         self._seed_event_handlers()
@@ -555,6 +569,8 @@ class CardinalCompatRuntime:
 
     def reset(self) -> None:
         """Перед перезагрузкой плагинов: снять обработчики и патчи."""
+        with self._queue_lock:
+            self._generation += 1  # queued tasks of old plugins are dropped
         with self._lock:
             self.cbq_handlers = []
             self.msg_handlers = []
@@ -598,21 +614,60 @@ class CardinalCompatRuntime:
 
     @contextmanager
     def _cwd(self):
-        """Плагины пишут storage/plugins/<UUID>/ относительным путём."""
-        try:
-            previous = Path.cwd()
-        except OSError:
-            previous = None
-        try:
-            if self.base_dir.is_dir():
-                os.chdir(self.base_dir)
-            yield
-        finally:
-            if previous is not None:
-                try:
-                    os.chdir(previous)
-                except OSError:
-                    pass
+        """Без os.chdir: он глобален на процесс и при параллельных
+        обработчиках плагина даёт гонки. Процесс живёт в папке установки
+        (app.run делает chdir один раз), а относительные папки плагина
+        (PLUGIN_FOLDER и т.п.) PluginManager делает абсолютными при
+        загрузке."""
+        yield
+
+    # --- асинхронное выполнение обработчиков плагина -------------------
+    def _submit(self, key: Any, fn: Callable[[], None]) -> None:
+        generation = self._generation
+        with self._idle:
+            self._pending_tasks += 1
+        with self._queue_lock:
+            queue = self._queues.setdefault(key, deque())
+            queue.append((generation, fn))
+            if key in self._active_queues:
+                return
+            self._active_queues.add(key)
+        self._executor.submit(self._drain_queue, key)
+
+    def _drain_queue(self, key: Any) -> None:
+        while True:
+            with self._queue_lock:
+                queue = self._queues.get(key)
+                if not queue:
+                    self._active_queues.discard(key)
+                    self._queues.pop(key, None)
+                    return
+                generation, fn = queue.popleft()
+            try:
+                if generation == self._generation:
+                    fn()
+            except Exception:  # noqa: BLE001 - плагин не роняет бота
+                logger.exception("Плагин упал в фоновом обработчике")
+            finally:
+                with self._idle:
+                    self._pending_tasks -= 1
+                    self._idle.notify_all()
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Дождаться фоновых обработчиков плагина (для тестов/остановки)."""
+        with self._idle:
+            return self._idle.wait_for(
+                lambda: self._pending_tasks == 0, timeout=timeout)
+
+    @staticmethod
+    def _chat_key(obj: Any) -> Any:
+        chat = getattr(getattr(obj, "message", None), "chat", None)
+        if chat is not None and getattr(chat, "id", None) is not None:
+            return ("chat", chat.id)
+        chat = getattr(obj, "chat", None)
+        if chat is not None and getattr(chat, "id", None) is not None:
+            return ("chat", chat.id)
+        return ("global",)
 
     # --- диспетчер Telegram ------------------------------------------------------
     def dispatch_callback(self, call: Any) -> bool:
@@ -631,7 +686,9 @@ class CardinalCompatRuntime:
                 pass
             return True
         if data.startswith("tpl_ans:"):
-            return self._send_template_answer(call, data)
+            self._submit(self._chat_key(call),
+                         lambda: self._send_template_answer(call, data))
+            return True
         for handler in list(self.cbq_handlers):
             filt = handler.get("filter")
             try:
@@ -641,12 +698,17 @@ class CardinalCompatRuntime:
                 matched = False
             if not matched:
                 continue
-            try:
-                handler["func"](call)
-            except Exception:
-                logger.exception("Плагин упал в callback %s",
-                                 mask_tokens(data))
-            self._chmod_plugin_secrets()
+            func = handler["func"]
+
+            def run(func=func, call=call, data=data):
+                try:
+                    func(call)
+                except Exception:
+                    logger.exception("Плагин упал в callback %s",
+                                     mask_tokens(data))
+                self._chmod_plugin_secrets()
+
+            self._submit(self._chat_key(call), run)
             return True
         return False
 
@@ -727,11 +789,16 @@ class CardinalCompatRuntime:
                     matched = False
                 if not matched:
                     continue
-            try:
-                handler["func"](message)
-            except Exception:
-                logger.exception("Плагин упал в обработчике сообщения")
-            self._chmod_plugin_secrets()
+            func = handler["func"]
+
+            def run(func=func, message=message):
+                try:
+                    func(message)
+                except Exception:
+                    logger.exception("Плагин упал в обработчике сообщения")
+                self._chmod_plugin_secrets()
+
+            self._submit(self._chat_key(message), run)
             return True
         return False
 
@@ -777,13 +844,30 @@ class CardinalCompatRuntime:
             return
         if kind == "NewMessageEvent":
             event = _ensure_event_stack(event)
+        message = getattr(event, "message", None)
+        chat_id = getattr(message, "chat_id", None)
+        key = ("fpchat", chat_id) if chat_id is not None else ("event", kind)
         for handler in handlers:
             if handler is send_new_msg_notification_handler:
                 continue
-            try:
-                handler(self.cardinal, event)
-            except Exception:
-                logger.exception("Плагин упал в обработчике %s", kind)
+            # NewMessageEvent обрабатываем синхронно: плагин ставит
+            # sync_ignore/правит текст, и движок читает это сразу после
+            # dispatch. Долгую работу Chat Sync сам уводит в свой поток,
+            # панель при этом не блокируется (движок — отдельный поток).
+            if kind == "NewMessageEvent":
+                try:
+                    handler(self.cardinal, event)
+                except Exception:
+                    logger.exception("Плагин упал в обработчике %s", kind)
+                continue
+
+            def run(handler=handler, event=event, kind=kind):
+                try:
+                    handler(self.cardinal, event)
+                except Exception:
+                    logger.exception("Плагин упал в обработчике %s", kind)
+
+            self._submit(key, run)
 
     def dispatch_initial(self) -> None:
         if not self.init_message_handlers:

@@ -141,7 +141,8 @@ class TelegramPanel(PanelExtraMixin):
             from telebot import apihelper
             apihelper.proxy = {"http": proxy, "https": proxy}
             logger.info("Telegram API через прокси")
-        self.bot = telebot.TeleBot(self.config.telegram_token, parse_mode="HTML")
+        self.bot = telebot.TeleBot(self.config.telegram_token, parse_mode="HTML",
+                                   threaded=True, num_threads=8)
         self._register_handlers()
 
     def ensure_bot_profile(self) -> None:
@@ -177,13 +178,22 @@ class TelegramPanel(PanelExtraMixin):
                          exc_info=True)
 
     def start_polling(self) -> None:
-        self.refresh_bot_commands()
-        self.ensure_bot_profile()
+        # Команды/описание — сетевые вызовы, панель их не ждёт.
+        threading.Thread(
+            target=self._refresh_profile_bg,
+            name="spacefunpay-tg-profile", daemon=True).start()
         thread = threading.Thread(
             target=self._poll, name="spacefunpay-telegram", daemon=True
         )
         thread.start()
         logger.info("Telegram-панель запущена")
+
+    def _refresh_profile_bg(self) -> None:
+        try:
+            self.refresh_bot_commands()
+            self.ensure_bot_profile()
+        except Exception:  # noqa: BLE001
+            logger.debug("Не удалось обновить профиль бота", exc_info=True)
 
     def start(self) -> None:
         self.prepare()

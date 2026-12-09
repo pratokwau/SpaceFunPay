@@ -22,6 +22,7 @@ import importlib.util
 import logging
 import os
 import re
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -111,10 +112,40 @@ class PluginManager:
         self.infos: dict[str, PluginInfo] = {}
         self.compat = CardinalCompatRuntime(context)
         self._initial_dispatched: set[str] = set()
+        self._load_lock = threading.Lock()
+        self._loading = False
 
     # --- загрузка ---------------------------------------------------------------
+    @property
+    def loading(self) -> bool:
+        return self._loading
+
+    def load_async(self) -> threading.Thread:
+        """Загрузка плагинов в фоне: сеть плагина (get_me доп-ботов
+        Chat Sync и т.п.) не задерживает панель при старте."""
+        def run() -> None:
+            try:
+                loaded = self.load()
+                if loaded:
+                    logger.info("Плагины: %s", ", ".join(loaded))
+            except Exception:  # noqa: BLE001 - плагин не роняет бота
+                logger.exception("Фоновая загрузка плагинов упала")
+
+        thread = threading.Thread(
+            target=run, name="spacefunpay-plugins-load", daemon=True)
+        thread.start()
+        return thread
+
     def load(self) -> list[str]:
         """Загрузить включённые plugins/*.py. Возвращает имена загруженных."""
+        with self._load_lock:
+            self._loading = True
+            try:
+                return self._load_locked()
+            finally:
+                self._loading = False
+
+    def _load_locked(self) -> list[str]:
         self.plugins = []
         self.infos = {}
         self.compat.reset()
@@ -193,22 +224,11 @@ class PluginManager:
 
     @contextmanager
     def _plugin_cwd(self) -> Iterator[None]:
-        """Плагины Cardinal пишут storage/plugins/<UUID>/ относительным путём."""
-        base = Path(getattr(self.context, "base_dir", ".") or ".")
-        try:
-            previous = Path.cwd()
-        except OSError:
-            previous = None
-        try:
-            if base.is_dir():
-                os.chdir(base)
-            yield
-        finally:
-            if previous is not None:
-                try:
-                    os.chdir(previous)
-                except OSError:
-                    pass
+        """Без os.chdir (глобален, гонки при параллельных обработчиках).
+
+        Процесс живёт в папке установки, а относительные папки плагина
+        делаем абсолютными в _import."""
+        yield
 
     def _import(self, path: Path, info: PluginInfo) -> Any:
         if info.format == "cardinal":
@@ -228,6 +248,13 @@ class PluginManager:
                 spec.loader.exec_module(module)
         finally:
             self.compat.current_owner = None
+        base = Path(getattr(self.context, "base_dir", ".") or ".")
+        for attr in ("PLUGIN_FOLDER", "PLUGIN_DIR", "DATA_FOLDER",
+                     "DATA_DIR"):
+            value = getattr(module, attr, None)
+            if isinstance(value, str) and value and \
+                    not Path(value).is_absolute():
+                setattr(module, attr, str(base / value))
         return module
 
     def _activate_cardinal(self, path: Path, module: Any,

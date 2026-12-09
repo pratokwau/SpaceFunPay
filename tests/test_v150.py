@@ -383,6 +383,7 @@ class TestCardinalCompat(CompatBase):
             return cls(message=message)
 
         self.panel.engine.handler.handle(event("привет"))
+        self.assertTrue(self.manager.compat.wait_idle(5))
         self.assertEqual(module.events_seen[-1], ["привет"])
         self.assertTrue(any("привет" in text
                             for text, _kw in self.notifications))
@@ -502,6 +503,7 @@ class TestChatSyncSandbox(CompatBase):
         self.panel.show_main_menu(111)
         self.panel._handle_callback(self.call(
             f"plugin_settings:{CHAT_SYNC_UUID}:0"))
+        self.assertTrue(self.manager.compat.wait_idle(5))
         text = self.panel.bot.edited[-1][2]
         self.assertIn("Группа для FunPay чатов", text)
         self.assertIn("создать", text)  # инструкция про 4 ботов
@@ -513,9 +515,11 @@ class TestChatSyncSandbox(CompatBase):
                             for d in datas), datas)
         # Добавление бота: кнопка -> приглашение -> токен сообщением.
         self.panel._handle_callback(self.call("sync_plugin.add_bot:0"))
+        self.assertTrue(self.manager.compat.wait_idle(5))
         self.assertTrue(self.manager.compat.states)
         token = "123456789:AAEabcdefghijklmnopqrstuvwxyz0123"
         self.panel._dispatch_plugin_message(self.message(token))
+        self.assertTrue(self.manager.compat.wait_idle(5))
         for _msg, reply_text, _markup, _kw in self.panel.bot.replies:
             self.assertNotIn(token, reply_text)
         cs = module.cs_obj

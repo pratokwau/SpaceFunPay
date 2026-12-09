@@ -124,12 +124,12 @@ class SpaceFunPayApp:
             pass
         assert self.panel is not None
         # Сначала создаём Telegram-бота (плагинам Cardinal он нужен при
-        # инициализации), потом грузим плагины, потом polling и движок.
+        # инициализации) и сразу запускаем панель: загрузка плагинов с
+        # их сетевой инициализацией (доп-боты Chat Sync) идёт в фоне и
+        # не задерживает /menu на секунды.
         self.panel.prepare()
-        loaded = self.plugins.load()
-        if loaded:
-            logger.info("Плагины: %s", ", ".join(loaded))
         self.panel.start_polling()
+        self.plugins.load_async()
 
         if self.config.golden_key:
             ok, message = self.engine.start()

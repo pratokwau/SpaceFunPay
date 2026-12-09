@@ -224,8 +224,16 @@ class Config:
                 raise ValueError(f"Конфиг {path} должен быть JSON-объектом.")
             data = _deep_merge(DEFAULT_CONFIG, raw)
             _migrate(data, raw)
-        else:
-            data = copy.deepcopy(DEFAULT_CONFIG)
+            config = cls(path=path, data=data)
+            # Одноразовую миграцию 1.8.0 записываем сразу, чтобы при
+            # следующем запуске ручные тумблеры уже не перезатирались.
+            try:
+                if int(raw.get("panel_version") or 0) < 180:
+                    config.save()
+            except (TypeError, ValueError, OSError):
+                pass
+            return config
+        data = copy.deepcopy(DEFAULT_CONFIG)
         return cls(path=path, data=data)
 
     def reload(self) -> None:

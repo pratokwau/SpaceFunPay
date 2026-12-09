@@ -127,6 +127,7 @@ class EventHandler:
         self.state = state
         self._notify_raw = notifier
         self.plugins = plugins
+        self.chat_sync: Any = None  # нативная синхронизация чатов (app)
         self.account: Any = None
 
     def notify(self, text: str, **kwargs: Any) -> Any:
@@ -209,6 +210,20 @@ class EventHandler:
     def handle(self, event: Any) -> None:
         kind = type(event).__name__
         try:
+            # Нативная синхронизация чатов: сообщение в тему форума,
+            # эхо своих сообщений из Telegram помечается sync_ignore.
+            native_ignore = False
+            if self.chat_sync is not None and kind == "NewMessageEvent":
+                try:
+                    native_ignore = bool(
+                        self.chat_sync.handle_funpay_message(event.message))
+                except Exception:  # noqa: BLE001 - синк не роняет движок
+                    logger.exception("Синхронизация чатов упала на сообщении")
+            if self.chat_sync is not None and kind == "NewOrderEvent":
+                try:
+                    self.chat_sync.handle_order(event.order)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Синхронизация чатов упала на заказе")
             # Плагины Cardinal первыми: они могут пометить событие
             # sync_ignore (своё сообщение из Telegram-темы) и создать
             # тему чата до наших уведомлений.
@@ -221,7 +236,7 @@ class EventHandler:
                 self.on_order_status(event.order)
             elif kind == "NewMessageEvent":
                 self.on_new_message(event.message,
-                                    sync_ignore=bool(
+                                    sync_ignore=native_ignore or bool(
                                         getattr(event, "sync_ignore", False)))
             elif "Review" in kind:
                 review = (getattr(event, "review", None)
@@ -810,13 +825,16 @@ class FunPayEngine:
         state: StateStore,
         notifier: Notifier,
         plugins: PluginManager | None = None,
+        chat_sync: Any = None,
     ):
         self.config = config
         self.base_dir = Path(base_dir)
         self.state = state
         self.notify = notifier
         self.plugins = plugins
+        self.chat_sync = chat_sync
         self.handler = EventHandler(config, base_dir, state, notifier, plugins)
+        self.handler.chat_sync = chat_sync
         self.account: Any = None
         self.runner: Any = None
         self.running = False

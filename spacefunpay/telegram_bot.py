@@ -92,6 +92,7 @@ class TelegramPanel(PanelExtraMixin):
         updater: BotUpdater | None = None,
         restart_argv: list[str] | None = None,
         on_stop=None,
+        chat_sync: Any = None,
     ):
         self.config = config
         self.base_dir = Path(base_dir)
@@ -99,6 +100,7 @@ class TelegramPanel(PanelExtraMixin):
         self.engine = engine
         self.plugins = plugins
         self.updater = updater or BotUpdater(self.base_dir)
+        self.chat_sync = chat_sync
         # Аргументы исходного запуска для execv-перезапуска после обновления.
         self.restart_argv = restart_argv
         self.on_stop = on_stop
@@ -209,6 +211,13 @@ class TelegramPanel(PanelExtraMixin):
             ("profile", "Баланс FunPay"),
             ("help", "Справка"),
             ("cancel", "Отменить ввод"),
+            ("setup_sync_chat", "Синхронизация чатов: привязать группу"),
+            ("delete_sync_chat", "Синхронизация чатов: отвязать группу"),
+            ("sync_chats", "Синхронизация чатов: создать темы"),
+            ("watch", "В теме: что смотрит покупатель"),
+            ("history", "В теме: последние сообщения чата"),
+            ("full_history", "В теме: полная история чата"),
+            ("templates", "В теме: заготовки ответов"),
         ]
         if self.plugins is not None:
             for plugin_commands in self.plugins.compat.plugin_commands.values():
@@ -250,9 +259,16 @@ class TelegramPanel(PanelExtraMixin):
         if self.bot is None:
             logger.info("Уведомление (Telegram ещё не запущен): %s", text)
             return
-        # Готовый плагин синхронизации чатов: сообщение покупателя и так
-        # падает в тему синк-группы, уведомление о заказе уходит туда же
-        # его логикой — дублей в личке админа нет.
+        # Нативная синхронизация чатов: сообщение покупателя и так падает
+        # в тему синк-группы, уведомление о заказе уходит туда же —
+        # дублей в личке админа нет.
+        if self.chat_sync is not None and self.chat_sync.ready \
+                and funpay_chat_id is not None:
+            if kind == "new_message":
+                return
+            if kind == "new_order" and self.chat_sync.notify_to_topic(
+                    text, funpay_chat_id, order_id=order_id):
+                return
         if self.plugins is not None and self.plugins.compat.notification_bridge(
                 text, kind=kind, funpay_chat_id=funpay_chat_id,
                 order_id=order_id):
@@ -493,7 +509,8 @@ class TelegramPanel(PanelExtraMixin):
             [(tr(lang, "lots"), "menu:lots"), (tr(lang, "raise"), "menu:raise")],
             [(tr(lang, "templates"), "menu:templates"), (tr(lang, "modules"), "menu:modules")],
             [(tr(lang, "funpay"), "menu:funpay"), (tr(lang, "notify"), "menu:notify")],
-            [(tr(lang, "users"), "menu:users"), (tr(lang, "blacklist"), "menu:blacklist")],
+            [(tr(lang, "chatsync"), "menu:chatsync"), (tr(lang, "blacklist"), "menu:blacklist")],
+            [(tr(lang, "users"), "menu:users")],
             [(tr(lang, "plugins"), "menu:plugins"), (tr(lang, "settings"), "menu:settings")],
             [(tr(lang, "system"), "menu:system"), (tr(lang, "update"), "menu:update")],
         ]
@@ -502,6 +519,19 @@ class TelegramPanel(PanelExtraMixin):
         self._panel_screen[chat_id] = "menu:main"
         self._show(chat_id, tr(self.config.language, "menu_title"),
                    self.main_menu_rows(), message_id)
+
+    def _dispatch_chat_sync_message(self, message: Any) -> bool:
+        """Сообщение синк-группы нативному модулю (только админы)."""
+        if self.chat_sync is None:
+            return False
+        user = getattr(message, "from_user", None)
+        if user is None or getattr(user, "is_bot", False):
+            return False
+        if not self._is_admin(getattr(user, "id", None)):
+            return False
+        if not self.chat_sync.is_sync_message(message):
+            return False
+        return self.chat_sync.handle_telegram_message(message)
 
     def _dispatch_plugin_message(self, message: Any) -> bool:
         """Сообщение обработчикам плагинов Cardinal (только админы панели).
@@ -634,6 +664,8 @@ class TelegramPanel(PanelExtraMixin):
         def _photo(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
                 return
+            if self._dispatch_chat_sync_message(message):
+                return
             if self._dispatch_plugin_message(message):
                 return
             try:
@@ -661,11 +693,14 @@ class TelegramPanel(PanelExtraMixin):
         @bot.message_handler(content_types=["sticker"])
         def _sticker(message: Any) -> None:
             if self._is_admin(message.from_user.id):
-                self._dispatch_plugin_message(message)
+                if not self._dispatch_chat_sync_message(message):
+                    self._dispatch_plugin_message(message)
 
         @bot.message_handler(content_types=["document"])
         def _document(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
+                return
+            if self._dispatch_chat_sync_message(message):
                 return
             # Документ в синк-теме плагина — картинка покупателю, а не
             # файл для панели; плагин сам решает по своему фильтру.
@@ -683,6 +718,11 @@ class TelegramPanel(PanelExtraMixin):
         @bot.message_handler(content_types=["text"])
         def _text(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
+                return
+            # Нативная синхронизация чатов: команды группы и ответы в
+            # темах. Панельный ввод в личке важнее, в группе его нет.
+            if message.from_user.id not in self._pending and \
+                    self._dispatch_chat_sync_message(message):
                 return
             # Плагины Cardinal: команды в синк-группе, ввод токена бота
             # плагина (его состояние), ответы в темах. Если панель ждёт
@@ -912,6 +952,11 @@ class TelegramPanel(PanelExtraMixin):
     # ------------------------------------------------------------------ кнопки
     def _handle_callback(self, call: Any) -> None:
         data = call.data or ""
+        # Кнопки нативной синхронизации в группе (подтверждения,
+        # заготовки) — не панельное сообщение, обрабатывает модуль.
+        if data.startswith("sync:") and self.chat_sync is not None:
+            self.chat_sync.handle_callback(call)
+            return
         chat_id = call.message.chat.id
         message_id = call.message.message_id
         user_id = call.from_user.id
@@ -1075,6 +1120,10 @@ class TelegramPanel(PanelExtraMixin):
             self._callback_update(data, chat_id, message_id, user_id)
         elif data == "menu:plugins":
             self._show_plugins(chat_id, message_id)
+        elif data == "menu:chatsync":
+            self._show_chat_sync(chat_id, message_id)
+        elif data.startswith("csync:"):
+            self._callback_chat_sync(data, chat_id, message_id, user_id)
         elif data == "menu:templates":
             self._show_templates(chat_id, message_id)
         elif data.startswith("tpl:"):

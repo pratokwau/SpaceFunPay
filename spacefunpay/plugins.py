@@ -181,6 +181,14 @@ class PluginManager:
                 continue
             info = PluginInfo(stem=path.stem, enabled=path.stem not in disabled)
             self._fill_metadata_from_source(source, info)
+            if info.uuid == "745ed27e-3196-47c3-9483-e382c09fd2d8" \
+                    and not info.enabled:
+                # Chat Sync теперь встроен в SpaceFunPay: файл сохранён,
+                # но не загружается, чтобы не было дублей в темах.
+                info.error = ("заменён встроенной «Синхронизацией чатов» "
+                              "SpaceFunPay (/menu → 💬 Синхронизация "
+                              "чатов). Файл сохранён, но не загружается, "
+                              "чтобы не было дублей сообщений.")
             self.infos[path.stem] = info
             if info.uuid:
                 if info.uuid in seen_uuids:

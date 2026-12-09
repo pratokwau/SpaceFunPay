@@ -18,6 +18,7 @@ from pathlib import Path
 
 from . import __version__
 from .cardinal_compat import ShortExternalLogFilter, TokenMaskingFilter
+from .chat_sync import OLD_PLUGIN_UUID, ChatSyncService
 from .config import Config
 from .engine import FunPayEngine
 from .plugins import PluginContext, PluginManager
@@ -68,13 +69,21 @@ class SpaceFunPayApp:
         plugin_context = PluginContext(
             config=self.config, notify_telegram=notifier,
             base_dir=self.base_dir)
+        # Нативная синхронизация чатов: данные старого плагина Chat Sync
+        # подхватываются при загрузке, сам плагин отключается ниже, чтобы
+        # не было дублей сообщений.
+        self.chat_sync = ChatSyncService(self.base_dir, self.config)
+        self.chat_sync.load()
+        self._disable_old_chat_sync_plugin()
         self.plugins = PluginManager(
             self.base_dir / "plugins", plugin_context,
             disabled=lambda: [str(x) for x in
                               self.config.section("plugins").get("disabled") or []])
         self.engine = FunPayEngine(
-            self.config, self.base_dir, self.state, notifier, self.plugins
+            self.config, self.base_dir, self.state, notifier, self.plugins,
+            chat_sync=self.chat_sync,
         )
+        self.chat_sync.engine = self.engine
         plugin_context.engine = self.engine
         self.updater = BotUpdater(self.base_dir)
         # Аргументы повторного запуска после обновления из Telegram:
@@ -88,9 +97,43 @@ class SpaceFunPayApp:
         self.panel = TelegramPanel(
             self.config, self.base_dir, self.state, self.engine, self.plugins,
             updater=self.updater, restart_argv=self.restart_argv,
-            on_stop=self.request_stop,
+            on_stop=self.request_stop, chat_sync=self.chat_sync,
         )
+        self.chat_sync._main_bot_getter = lambda: self.panel.bot
         plugin_context.panel = self.panel
+
+    def _disable_old_chat_sync_plugin(self) -> None:
+        """Старый compat-плагин Chat Sync больше не загружается.
+
+        Его функционал теперь встроен (раздел «Синхронизация чатов»),
+        данные уже перенесены в storage/chat_sync. Файл плагина не
+        удаляем — только помечаем отключённым в конфиге, чтобы не было
+        дублей сообщений в темах.
+        """
+        plugins_dir = self.base_dir / "plugins"
+        if not plugins_dir.is_dir():
+            return
+        disabled = [str(x) for x in
+                    self.config.section("plugins").get("disabled") or []]
+        changed = False
+        for path in sorted(plugins_dir.glob("*.py")):
+            try:
+                source = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if OLD_PLUGIN_UUID in source and path.stem not in disabled:
+                disabled.append(path.stem)
+                changed = True
+                logger.info(
+                    "Старый плагин Chat Sync (%s) отключён: синхронизация "
+                    "чатов теперь встроена в SpaceFunPay", path.name)
+        if changed:
+            self.config.section("plugins")["disabled"] = disabled
+            try:
+                self.config.save()
+            except OSError:
+                logger.warning("Не удалось сохранить отключение старого "
+                               "плагина Chat Sync в конфиг")
 
     def request_stop(self) -> None:
         """Остановка из Telegram-панели: корректное завершение процесса.
@@ -129,6 +172,8 @@ class SpaceFunPayApp:
         # не задерживает /menu на секунды.
         self.panel.prepare()
         self.panel.start_polling()
+        # Доп-боты синхронизации инициализируются по сети в фоне.
+        self.chat_sync.start_background()
         self.plugins.load_async()
 
         if self.config.golden_key:

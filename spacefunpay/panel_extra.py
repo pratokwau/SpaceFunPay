@@ -19,6 +19,7 @@ from typing import Any
 
 from . import __version__, system_info as sysinfo, templates
 from .i18n import tr
+from .chat_sync import SETTING_TITLES as CHAT_SYNC_SETTING_TITLES
 from .lots import format_eta
 
 logger = logging.getLogger("spacefunpay.telegram")
@@ -883,6 +884,150 @@ class PanelExtraMixin:
             self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
             self._show_plugins(chat_id, message_id)
 
+
+    # --- синхронизация чатов (нативная) -----------------------------------------
+    def _show_chat_sync(self, chat_id: int, message_id: int | None = None,
+                        checked: list | None = None) -> None:
+        sync = getattr(self, "chat_sync", None)
+        if sync is None:
+            self._show(chat_id, "💬 Синхронизация чатов недоступна.",
+                       [self._back_row()], message_id)
+            return
+        status = sync.status()
+        lines = ["💬 <b>Синхронизация чатов</b>", ""]
+        if not status["enabled"]:
+            lines.append("Состояние: ⬜ выключена")
+        elif status["group_id"] is None:
+            lines.append("Состояние: ⏳ группа ещё не привязана")
+        elif status["ready"]:
+            lines.append("Состояние: ✅ работает")
+        else:
+            lines.append("Состояние: ⚠️ группа привязана, бот ещё запускается")
+        lines.append("Группа: " + (
+            f"<code>{status['group_id']}</code>"
+            if status["group_id"] is not None else "не привязана"))
+        lines.append(f"Тем чатов: {status['threads']}")
+        lines.append(
+            f"Дополнительные боты: {status['bots_ready']} из "
+            f"{status['bots']} готово (основного бота достаточно, "
+            "дополнительные ускоряют отправку в группу)")
+        sync_state = status.get("sync") or {}
+        if sync_state.get("state") == "running":
+            lines.append(
+                f"🔎 Идёт синхронизация: {sync_state.get('done', 0)} из "
+                f"{sync_state.get('total', 0)}, тем создано "
+                f"{sync_state.get('created', 0)}")
+        if checked:
+            lines.append("")
+            lines.append("<b>Проверка ботов:</b>")
+            for entry in checked:
+                lines.append(
+                    f"{'🤖' if entry['main'] else '🧩'} "
+                    f"{_esc(entry['label'])} — {_esc(entry['hint'])}")
+        if status["group_id"] is None:
+            lines += ["", "Как включить:",
+                      "1. Создайте Telegram-группу и включите «Темы».",
+                      "2. Добавьте этого бота и дополнительных (если есть) "
+                      "администраторами с правом управления темами.",
+                      "3. В группе выполните /setup_sync_chat, затем "
+                      "/sync_chats."]
+        rows = []
+        for index, sync_bot in enumerate(sync.bots):
+            rows.append([(f"🧩 {sync_bot.label}", "csync:noop"),
+                         ("🗑️", f"csync:bot_del:{index}")])
+        rows.append([("➕ Добавить бота токеном", "csync:bot_add"),
+                     ("🔎 Проверить ботов", "csync:check")])
+        rows.append([("⚙️ Настройки", "csync:settings"),
+                     ("🔄 Синхронизировать чаты", "csync:sync_all")])
+        rows.append([("⬜ Выключить" if status["enabled"]
+                      else "✅ Включить", "csync:toggle_enabled")])
+        if status["group_id"] is not None:
+            rows.append([("🔌 Отвязать группу", "csync:unbind")])
+        rows.append(self._back_row())
+        self._show(chat_id, "\n".join(lines), rows, message_id)
+
+    def _show_chat_sync_settings(self, chat_id: int,
+                                 message_id: int | None = None) -> None:
+        sync = self.chat_sync
+        rows = []
+        for name, title in CHAT_SYNC_SETTING_TITLES.items():
+            mark = "🟢" if sync.settings.get(name) else "🔴"
+            rows.append([(f"{mark} {title}", f"csync:setting:{name}")])
+        rows.append([("⬅️ Назад", "menu:chatsync")])
+        self._show(chat_id, "💬 <b>Синхронизация чатов — настройки</b>",
+                   rows, message_id)
+
+    def _callback_chat_sync(self, data: str, chat_id: int,
+                            message_id: int, user_id: int) -> None:
+        sync = getattr(self, "chat_sync", None)
+        if sync is None:
+            self._show_chat_sync(chat_id, message_id)
+            return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "noop":
+            return
+        if action == "settings":
+            self._show_chat_sync_settings(chat_id, message_id)
+        elif action == "setting" and len(parts) > 2:
+            name = parts[2]
+            if name in CHAT_SYNC_SETTING_TITLES:
+                value = sync.toggle_setting(name)
+                self._toast(chat_id, "🟢 Включено" if value else "🔴 Выключено")
+            self._show_chat_sync_settings(chat_id, message_id)
+        elif action == "toggle_enabled":
+            sync.set_enabled(not sync.enabled)
+            self._show_chat_sync(chat_id, message_id)
+        elif action == "bot_add":
+            self._pending[user_id] = {"action": "sync_add_bot", "data": {}}
+            self._screen(
+                chat_id,
+                "Пришлите токен дополнительного Telegram-бота из "
+                "@BotFather. Он будет помогать отправлять сообщения в "
+                "группу синхронизации. После ввода сообщение с токеном "
+                "лучше удалить. /cancel — отмена.")
+        elif action == "bot_del" and len(parts) > 2 and parts[2].isdigit():
+            index = int(parts[2])
+            label = sync.bots[index].label if index < len(sync.bots) else "?"
+            self._show(
+                chat_id, f"Удалить дополнительного бота {_esc(label)}?",
+                [[("🗑 Да, удалить", f"csync:bot_del_yes:{index}"),
+                  ("⬅️ Нет", "menu:chatsync")]], message_id)
+        elif action == "bot_del_yes" and len(parts) > 2 and parts[2].isdigit():
+            ok, text = sync.remove_bot(int(parts[2]))
+            self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(text))
+            self._show_chat_sync(chat_id, message_id)
+        elif action == "check":
+            def _work() -> None:
+                checked = sync.check_bots()
+                if self._on_panel_screen(chat_id, "menu:chatsync", "csync:"):
+                    self._show_chat_sync(chat_id, checked=checked)
+            threading.Thread(target=_work, daemon=True).start()
+            self._note(chat_id, "🔎 Проверяю ботов и права в группе…")
+            self._show_chat_sync(chat_id, message_id)
+        elif action == "sync_all":
+            if sync.group_id is None:
+                self._note(chat_id, "❌ Сначала привяжите группу: "
+                                    "/setup_sync_chat в группе с темами.")
+            elif sync.sync_all():
+                self._note(chat_id, "🔎 Синхронизация чатов запущена в фоне.")
+            else:
+                self._note(chat_id, "🔎 Синхронизация уже идёт.")
+            self._show_chat_sync(chat_id, message_id)
+        elif action == "unbind":
+            self._show(
+                chat_id,
+                "🔌 Отвязать группу синхронизации? Пары «тема — FunPay-чат» "
+                "сбросятся, темы в группе останутся.",
+                [[("🔌 Да, отвязать", "csync:unbind_yes"),
+                  ("⬅️ Нет", "menu:chatsync")]], message_id)
+        elif action == "unbind_yes":
+            sync.unbind_group()
+            self._note(chat_id, "✅ Группа синхронизации отвязана.")
+            self._show_chat_sync(chat_id, message_id)
+        else:
+            self._show_chat_sync(chat_id, message_id)
+
     # --- документы и текстовый ввод новых разделов ------------------------------------------------------
     def _handle_document(self, message: Any) -> bool:
         """Обработка присланного документа. True — документ обработан."""
@@ -998,6 +1143,20 @@ class PanelExtraMixin:
             self._note(
                 chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
             self._show_templates(chat_id)
+            return True
+        if action == "sync_add_bot":
+            sync = getattr(self, "chat_sync", None)
+            if sync is None:
+                done()
+                return True
+            def _add() -> None:
+                ok, text = sync.add_bot(message.text or "")
+                self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(text))
+                self._show_chat_sync(chat_id)
+            done()
+            threading.Thread(target=_add, daemon=True).start()
+            self._note(chat_id, "🔎 Проверяю бота по токену…")
+            self._show_chat_sync(chat_id)
             return True
         if action == "add_admin":
             if not text.isdigit():

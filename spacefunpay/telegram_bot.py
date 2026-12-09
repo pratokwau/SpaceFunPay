@@ -508,7 +508,11 @@ class TelegramPanel(PanelExtraMixin):
     def status_text(self) -> str:
         stats = self.state.stats
         rules = self._delivery_rules()
-        stock_total = sum(self._stock(r).count() for r in rules)
+        # Бесконечные правила (выдача без файла, $photo) в сумму склада
+        # не входят: у них остаток ∞, а не число единиц в файле.
+        stock_total = sum(self._stock(r).count() for r in rules
+                          if not r.infinite and r.goods_file)
+        infinite_total = sum(1 for r in rules if r.infinite)
         modules = "\n".join(
             f"{'✅' if self.config.module_enabled(name) else '⬜'} {title}"
             for name, title in MODULE_TITLES.items()
@@ -527,6 +531,8 @@ class TelegramPanel(PanelExtraMixin):
             f"выдач {stats.get('deliveries', 0)}, сообщений {stats.get('messages', 0)}, "
             f"поднятий {stats.get('raises', 0)}\n"
             f"Правил автовыдачи: {len(rules)}, товара на складах: {stock_total}"
+            + (f", бесконечных правил (∞): {infinite_total}"
+               if infinite_total else "")
         )
 
     def main_menu_rows(self) -> list[list[tuple[str, str]]]:
@@ -543,6 +549,14 @@ class TelegramPanel(PanelExtraMixin):
             [(tr(lang, "plugins"), "menu:plugins"), (tr(lang, "settings"), "menu:settings")],
             [(tr(lang, "system"), "menu:system"), (tr(lang, "update"), "menu:update")],
         ]
+
+    def show_status(self, chat_id: int,
+                    message_id: int | None = None) -> None:
+        """Экран статуса: edit текущего панельного сообщения, кнопка назад."""
+        self._panel_screen[chat_id] = "menu:status"
+        self._show(chat_id, self.status_text(),
+                   [[("🔁 Обновить", "menu:status")],
+                    [("⬅️ Назад", "menu:main")]], message_id)
 
     def show_main_menu(self, chat_id: int, message_id: int | None = None) -> None:
         self._panel_screen[chat_id] = "menu:main"
@@ -644,7 +658,7 @@ class TelegramPanel(PanelExtraMixin):
         @bot.message_handler(commands=["status"])
         def _status(message: Any) -> None:
             if self._is_admin(message.from_user.id):
-                self._show(message.chat.id, self.status_text(), self.main_menu_rows())
+                self.show_status(message.chat.id)
 
         @bot.message_handler(commands=["cancel"])
         def _cancel(message: Any) -> None:
@@ -713,7 +727,22 @@ class TelegramPanel(PanelExtraMixin):
                 self._handle_callback(call)
             except Exception:
                 logger.exception("Ошибка обработки кнопки %s", call.data)
-                bot.answer_callback_query(call.id, "Ошибка, смотрите логи")
+                # Пользователь не должен остаться без экрана: ошибка
+                # показывается в том же панельном сообщении с кнопкой назад.
+                try:
+                    message = getattr(call, "message", None)
+                    chat_id = message.chat.id
+                    self._show(chat_id,
+                               "❌ <b>Ошибка</b>\n\nНе удалось открыть раздел, "
+                               "подробности в логах (Система и логи).",
+                               [[("⬅️ Назад", "menu:main")]],
+                               getattr(message, "message_id", None))
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    bot.answer_callback_query(call.id, "Ошибка, смотрите логи")
+                except Exception:  # noqa: BLE001
+                    pass
             else:
                 try:
                     bot.answer_callback_query(call.id)
@@ -1140,7 +1169,7 @@ class TelegramPanel(PanelExtraMixin):
         if data == "menu:main":
             self.show_main_menu(chat_id, message_id)
         elif data == "menu:status":
-            self._show(chat_id, self.status_text(), self.main_menu_rows(), message_id)
+            self.show_status(chat_id, message_id)
         elif data == "menu:modules":
             rows = [[(f"{'✅' if self.config.module_enabled(name) else '⬜'} {title}",
                       f"mod:{name}")] for name, title in MODULE_TITLES.items()]

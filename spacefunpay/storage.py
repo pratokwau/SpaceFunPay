@@ -25,12 +25,17 @@ class GoodsStock:
         self._lock = threading.RLock()
 
     def _read_lines(self) -> list[str]:
-        if not self.path.exists():
+        # Правило без файла (бесконечная выдача, $photo) даёт путь-папку
+        # (base_dir): склада нет, остаток 0, а не IsADirectoryError.
+        if not self.path.is_file():
             return []
         lines = self.path.read_text(encoding="utf-8").splitlines()
         return [line.strip() for line in lines if line.strip()]
 
     def _write_lines(self, lines: list[str]) -> None:
+        if self.path.is_dir():
+            raise ValueError("у правила автовыдачи нет файла склада "
+                             "(бесконечная выдача без файла)")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")

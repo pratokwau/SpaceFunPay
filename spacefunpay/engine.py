@@ -875,8 +875,11 @@ class FunPayEngine:
         self._threads.append(session_thread)
 
         if self.plugins:
-            self.plugins.emit("on_start")
-            self.plugins.dispatch_initial()
+            try:
+                self.plugins.emit("on_start")
+                self.plugins.dispatch_initial()
+            except Exception:  # noqa: BLE001 - плагин не роняет старт
+                logger.exception("Плагин упал при старте движка")
         logger.info("SpaceFunPay подключён к FunPay как %s", self.username)
         return True, message
 

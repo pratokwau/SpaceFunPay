@@ -490,6 +490,13 @@ class TestChatSyncSandbox(CompatBase):
         self.assertTrue(
             (self.base / "storage/plugins" / CHAT_SYNC_UUID).is_dir())
 
+    def test_dispatch_initial_does_not_crash(self):
+        # Регрессия 1.5.2: dispatch_initial ронял старт движка
+        # (TypeError на мутации __class__), бот уходил в crash-loop.
+        self.install_chat_sync()
+        self.manager.dispatch_initial()
+        self.manager.compat.dispatch_initial()
+
     def test_settings_screen_and_add_bot_flow(self):
         module = self.install_chat_sync()
         self.panel.show_main_menu(111)

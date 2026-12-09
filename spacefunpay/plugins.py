@@ -164,7 +164,10 @@ class PluginManager:
             logger.info("Плагин загружен: %s (%s)", path.stem,
                         "Cardinal" if info.format == "cardinal"
                         else ", ".join(info.hooks))
-        self.compat.refresh_bot_commands()
+        try:
+            self.compat.refresh_bot_commands()
+        except Exception:  # noqa: BLE001 - плагин не роняет бота
+            logger.exception("Не удалось обновить команды плагинов Cardinal")
         self._maybe_dispatch_initial()
         return [name for name, _ in self.plugins]
 
@@ -250,7 +253,10 @@ class PluginManager:
         if not fresh:
             return
         self._initial_dispatched.update(fresh)
-        self.compat.dispatch_initial()
+        try:
+            self.compat.dispatch_initial()
+        except Exception:  # noqa: BLE001 - плагин не роняет бота
+            logger.exception("Плагин Cardinal упал в dispatch_initial")
 
     def dispatch_initial(self) -> None:
         """Движок подключился: InitialChatEvent плагинам Cardinal (один раз)."""
@@ -261,14 +267,21 @@ class PluginManager:
         if not fresh:
             return
         self._initial_dispatched.update(fresh)
-        self.compat.dispatch_initial()
+        try:
+            self.compat.dispatch_initial()
+        except Exception:  # noqa: BLE001 - плагин не роняет бота
+            logger.exception("Плагин Cardinal упал в dispatch_initial")
 
     def dispatch_cardinal_event(self, event: Any) -> None:
         if any(self.infos.get(stem) is not None
                and self.infos[stem].format == "cardinal"
                for stem, _ in self.plugins):
-            with self._plugin_cwd():
-                self.compat.dispatch_event(event)
+            try:
+                with self._plugin_cwd():
+                    self.compat.dispatch_event(event)
+            except Exception:  # noqa: BLE001 - плагин не роняет бота
+                logger.exception("Плагин Cardinal упал на событии %s",
+                                 type(event).__name__)
 
     # --- метаданные ---------------------------------------------------------------
     def _fill_metadata(self, module: Any, info: PluginInfo) -> None:

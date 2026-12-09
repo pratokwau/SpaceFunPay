@@ -37,6 +37,14 @@ from .system_info import redact
 
 logger = logging.getLogger("spacefunpay.cardinal_compat")
 
+
+class InitialChatEvent:
+    """Событие старта для init-обработчиков плагинов Cardinal.
+
+    Свой класс с нужным именем: мутировать __class__ у чужих объектов
+    (SimpleNamespace, события FunPayAPI со slots) нельзя — TypeError.
+    """
+
 BOT_TOKEN_RE = re.compile(r"\b\d{5,}:[A-Za-z0-9_\-]{10,}\b")
 _AD_MARKERS = (
     "sidor0912", "sidor_donate", "funpaycardinal", "funpay_cardinal",
@@ -662,8 +670,12 @@ class CardinalCompatRuntime:
 
     # --- события FunPay ------------------------------------------------------------
     def dispatch_event(self, event: Any) -> None:
-        with self._cwd():
-            self._dispatch_event(event)
+        try:
+            with self._cwd():
+                self._dispatch_event(event)
+        except Exception:  # noqa: BLE001 - плагин не должен ронять бота
+            logger.exception("Compat плагинов Cardinal упал на событии %s",
+                             type(event).__name__)
 
     def _dispatch_event(self, event: Any) -> None:
         kind = type(event).__name__
@@ -676,7 +688,7 @@ class CardinalCompatRuntime:
         else:
             return
         if kind == "NewMessageEvent":
-            _ensure_event_stack(event)
+            event = _ensure_event_stack(event)
         for handler in handlers:
             if handler is send_new_msg_notification_handler:
                 continue
@@ -688,9 +700,10 @@ class CardinalCompatRuntime:
     def dispatch_initial(self) -> None:
         if not self.init_message_handlers:
             return
-        event = pytypes.SimpleNamespace()
-        event.__class__ = type("InitialChatEvent", (), {})
-        self.dispatch_event(event)
+        try:
+            self.dispatch_event(InitialChatEvent())
+        except Exception:  # noqa: BLE001 - старт бота важнее плагина
+            logger.exception("Плагин Cardinal упал в dispatch_initial")
 
     # --- мост уведомлений ------------------------------------------------------------
     def sync_plugin_state(self) -> tuple[bool, Any, Any]:
@@ -751,25 +764,56 @@ class CardinalCompatRuntime:
                 pass
 
 
-def _ensure_event_stack(event: Any) -> None:
-    """У события должен быть stack (плагины ходят по e.stack.get_stack())."""
+def _ensure_event_stack(event: Any) -> Any:
+    """У события должен быть stack (плагины ходят по e.stack.get_stack()).
+
+    Возвращает событие, которое надо отдать плагинам: само событие, если
+    stack удалось поставить, или лёгкую копию с тем же именем класса,
+    если событие FunPayAPI заморожено (slots/immutable) и атрибуты
+    ему не присвоить. Класс чужого объекта не мутируем.
+    """
     stack = getattr(event, "stack", None)
     if stack is not None and callable(getattr(stack, "get_stack", None)):
-        return
+        return event
     message = getattr(event, "message", None)
     stack_id = f"{getattr(message, 'chat_id', '')}:{getattr(message, 'id', id(event))}"
+    holder: dict[str, Any] = {"event": event}
 
     class _Stack:
         def get_stack(self):
-            return [event]
+            return [holder["event"]]
 
         def id(self):
             return stack_id
 
     try:
         event.stack = _Stack()
+        return event
     except Exception:  # noqa: BLE001 - событие может быть заморожено
         pass
+    wrapped = type(type(event).__name__, (), {})()
+    names: set[str] = set()
+    for klass in type(event).__mro__:
+        slots = getattr(klass, "__slots__", None)
+        if isinstance(slots, str):
+            names.add(slots)
+        elif slots:
+            names.update(slots)
+    try:
+        names.update(vars(event))
+    except TypeError:
+        pass
+    names.update(("message", "order", "chat_id", "chat_name"))
+    for name in names:
+        if name == "stack":
+            continue
+        try:
+            setattr(wrapped, name, getattr(event, name))
+        except Exception:  # noqa: BLE001
+            continue
+    wrapped.stack = _Stack()
+    holder["event"] = wrapped
+    return wrapped
 
 
 # --------------------------------------------------------------------------

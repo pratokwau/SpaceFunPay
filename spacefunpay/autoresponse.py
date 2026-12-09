@@ -24,6 +24,7 @@ class AutoResponseRule:
     only_first: bool = False    # только на первое сообщение чата
     notify: bool = True         # уведомлять админа о срабатывании команды
     notification_text: str = "" # свой текст уведомления (пусто = стандартный)
+    allow_system: bool = False  # срабатывать на системные сообщения FunPay
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "AutoResponseRule":
@@ -37,6 +38,7 @@ class AutoResponseRule:
             only_first=bool(data.get("only_first", False)),
             notify=bool(data.get("notify", True)),
             notification_text=str(data.get("notification_text") or ""),
+            allow_system=bool(data.get("allow_system", False)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -49,6 +51,7 @@ class AutoResponseRule:
             "only_first": self.only_first,
             "notify": self.notify,
             "notification_text": self.notification_text,
+            "allow_system": self.allow_system,
         }
 
     def matches(self, text: str | None) -> bool:

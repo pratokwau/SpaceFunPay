@@ -21,6 +21,7 @@ from .cardinal_compat import ShortExternalLogFilter, TokenMaskingFilter
 from .chat_sync import OLD_PLUGIN_UUID, ChatSyncService
 from .config import Config
 from .engine import FunPayEngine
+from .native_modules import NativeModules
 from .plugins import PluginContext, PluginManager
 from .storage import StateStore
 from .telegram_bot import TelegramPanel
@@ -85,6 +86,11 @@ class SpaceFunPayApp:
             chat_sync=self.chat_sync,
         )
         self.chat_sync.engine = self.engine
+        # Встроенные модули (бывшие плагины): напоминания, авто-возврат,
+        # SRAS, демпинг. События им отдаёт движок, настройки — панель.
+        self.native = NativeModules(self.base_dir, self.config, notifier)
+        self.native.engine = self.engine
+        self.engine.handler.native = self.native
         plugin_context.engine = self.engine
         self.updater = BotUpdater(self.base_dir)
         # Аргументы повторного запуска после обновления из Telegram:
@@ -99,6 +105,7 @@ class SpaceFunPayApp:
             self.config, self.base_dir, self.state, self.engine, self.plugins,
             updater=self.updater, restart_argv=self.restart_argv,
             on_stop=self.request_stop, chat_sync=self.chat_sync,
+            native=self.native,
         )
         self.chat_sync._main_bot_getter = lambda: self.panel.bot
         plugin_context.panel = self.panel
@@ -189,6 +196,7 @@ class SpaceFunPayApp:
         self.panel.start_polling()
         # Доп-боты синхронизации инициализируются по сети в фоне.
         self.chat_sync.start_background()
+        self.native.start()
         self.plugins.load_async()
 
         if self.config.golden_key:
@@ -223,7 +231,8 @@ class SpaceFunPayApp:
 
     def shutdown(self) -> None:
         """Остановка всех подсистем без ожидания долгих потоков."""
-        for stop in (self.engine.stop, self.chat_sync.shutdown,
+        for stop in (self.engine.stop, self.native.shutdown,
+                     self.chat_sync.shutdown,
                      self.plugins.shutdown, self.panel.stop):
             try:
                 stop()

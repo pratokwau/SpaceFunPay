@@ -671,7 +671,11 @@ class PanelExtraMixin:
 
     def _show_stats(self, chat_id: int, message_id: int | None = None) -> None:
         self._show(chat_id, self._stats_text(),
-                   [[("🔁 Обновить", "menu:stats")], self._back_row()], message_id)
+                   [[("🔁 Обновить", "menu:stats"),
+                     ("📊 Полная статистика FunPay", "nat:stats")],
+                    [("🕰 Старые заказы", "nat:old"),
+                     ("⭐ Ограничения SRAS", "nat:sras_show")],
+                    self._back_row()], message_id)
 
     # --- система и логи ---------------------------------------------------------------------------
     def _show_system(self, chat_id: int, message_id: int | None = None) -> None:
@@ -1046,6 +1050,193 @@ class PanelExtraMixin:
             self._show_chat_sync(chat_id, message_id)
         else:
             self._show_chat_sync(chat_id, message_id)
+
+    # --- встроенные модули (бывшие плагины) ------------------------------------------------------
+    def _show_native(self, chat_id: int, message_id: int | None = None) -> None:
+        native = getattr(self, "native", None)
+        if native is None:
+            self._show(chat_id, "🧩 Встроенные модули недоступны.",
+                       [self._back_row()], message_id)
+            return
+        confirm = native.settings("confirm_reminder")
+        review = native.settings("review_reminder")
+        refund = native.settings("auto_refund")
+        sras = native.settings("sras")
+        price = native.settings("price_optimizer")
+        rules = native.price_rules()
+        active_rules = sum(1 for r in rules.values()
+                           if isinstance(r, dict) and r.get("active", True))
+        on = lambda v: "✅" if v else "⬜"  # noqa: E731
+        lines = [
+            "🧩 <b>Встроенные модули</b>",
+            "Бывшие плагины, теперь внутри SpaceFunPay. Всё, что трогает "
+            "деньги и цены, включается только вручную.",
+            "",
+            f"{on(confirm.get('enabled'))} Напоминание подтвердить заказ "
+            f"(через {confirm.get('delay_hours')} ч, в очереди "
+            f"{len(native.state['confirm_queue'])})",
+            f"{on(review.get('enabled'))} Повторные напоминания об отзыве "
+            f"({review.get('attempts')} раз, каждые "
+            f"{review.get('interval_hours')} ч)",
+            f"{on(refund.get('enabled') and refund.get('blacklist_refund'))} "
+            "Авто-возврат заказа покупателя из ЧС"
+            + (f" (потолок {refund.get('blacklist_max_amount'):g})"
+               if refund.get("blacklist_max_amount") else " (потолок не задан)"),
+            f"{on(refund.get('add_blacklist_max_stars'))} ЧС за отзыв "
+            f"≤ {refund.get('add_blacklist_max_stars') or '—'}★",
+            f"{on(sras.get('notify'))} Уведомления об ограничениях рейтинга SRAS",
+            f"{on(price.get('enabled'))} Демпинг цен: правил {len(rules)} "
+            f"(активных {active_rules}), режим "
+            + ("🔴 автоцены" if price.get("mode") == "auto"
+               else "только уведомления")
+            + f", интервал {price.get('interval_minutes')} мин",
+        ]
+        rows = [
+            [("⏰ Напоминание подтвердить", "nat:confirm"),
+             ("⭐ Напоминания об отзыве", "nat:review")],
+            [("♻️ Авто-возврат / ЧС", "nat:refund"),
+             ("📉 Демпинг цен", "nat:price")],
+            [("⭐ Ограничения SRAS", "nat:sras"),
+             ("🕰 Старые заказы", "nat:old")],
+            [("📊 Полная статистика", "nat:stats")],
+            self._back_row(),
+        ]
+        self._show(chat_id, "\n".join(lines), rows, message_id)
+
+    def _callback_native(self, data: str, chat_id: int,
+                         message_id: int | None, user_id: int) -> None:
+        native = getattr(self, "native", None)
+        if native is None:
+            self._show_native(chat_id, message_id)
+            return
+        action = data.split(":", 1)[1] if ":" in data else ""
+        on = lambda v: "✅ Включено" if v else "⬜ Выключено"  # noqa: E731
+
+        def screen(text: str, rows: list) -> None:
+            self._show(chat_id, text, rows + [[("⬅️ К модулям",
+                                                "menu:native")]],
+                       message_id)
+
+        if action == "confirm":
+            cfg = native.settings("confirm_reminder")
+            screen(
+                "⏰ <b>Напоминание подтвердить заказ</b>\n\n"
+                f"Состояние: {on(cfg.get('enabled'))}\n"
+                f"Задержка после оплаты: {cfg.get('delay_hours')} ч\n"
+                f"В очереди заказов: {len(native.state['confirm_queue'])}\n\n"
+                "Если заказ к сроку не подтверждён, покупателю уйдёт "
+                "напоминание со ссылкой на заказ (один раз).",
+                [[("Вкл/выкл", "nat:confirm_toggle")],
+                 [("12 ч", "nat:confirm_delay:12"),
+                  ("24 ч", "nat:confirm_delay:24"),
+                  ("48 ч", "nat:confirm_delay:48")]])
+        elif action == "confirm_toggle":
+            native.toggle("confirm_reminder")
+            self._callback_native("nat:confirm", chat_id, message_id, user_id)
+        elif action.startswith("confirm_delay:"):
+            native.set_setting("confirm_reminder", "delay_hours",
+                               int(action.rsplit(":", 1)[1]))
+            self._callback_native("nat:confirm", chat_id, message_id, user_id)
+        elif action == "review":
+            cfg = native.settings("review_reminder")
+            screen(
+                "⭐ <b>Повторные напоминания об отзыве</b>\n\n"
+                f"Состояние: {on(cfg.get('enabled'))}\n"
+                f"Повторов: {cfg.get('attempts')}, интервал "
+                f"{cfg.get('interval_hours')} ч\n\n"
+                "Первая просьба об отзыве — модуль «спасибо + отзыв после "
+                "подтверждения» в ⚙️ Модулях. Здесь только повторы, если "
+                "отзыва так и нет.",
+                [[("Вкл/выкл", "nat:review_toggle")],
+                 [("1 повтор", "nat:review_attempts:1"),
+                  ("2 повтора", "nat:review_attempts:2"),
+                  ("3 повтора", "nat:review_attempts:3")]])
+        elif action == "review_toggle":
+            native.toggle("review_reminder")
+            self._callback_native("nat:review", chat_id, message_id, user_id)
+        elif action.startswith("review_attempts:"):
+            native.set_setting("review_reminder", "attempts",
+                               int(action.rsplit(":", 1)[1]))
+            self._callback_native("nat:review", chat_id, message_id, user_id)
+        elif action == "refund":
+            cfg = native.settings("auto_refund")
+            screen(
+                "♻️ <b>Авто-возврат и ЧС за отзыв</b>\n\n"
+                f"Модуль: {on(cfg.get('enabled'))}\n"
+                f"Возврат заказа из ЧС: {on(cfg.get('blacklist_refund'))}, "
+                f"потолок суммы: {cfg.get('blacklist_max_amount') or 'не задан'}\n"
+                f"ЧС за отзыв ≤ {cfg.get('add_blacklist_max_stars') or '—'}★\n\n"
+                "⚠️ Возврат за плохой отзыв автоматически не делается — "
+                "кнопка возврата есть в уведомлении об отзыве.",
+                [[("Модуль вкл/выкл", "nat:refund_toggle")],
+                 [("Возврат из ЧС вкл/выкл", "nat:refund_bl_toggle")],
+                 [("ЧС за ≤3★", "nat:refund_stars:3"),
+                  ("ЧС за ≤4★", "nat:refund_stars:4"),
+                  ("ЧС за отзыв выкл", "nat:refund_stars:0")]])
+        elif action == "refund_toggle":
+            native.toggle("auto_refund")
+            self._callback_native("nat:refund", chat_id, message_id, user_id)
+        elif action == "refund_bl_toggle":
+            native.toggle("auto_refund", "blacklist_refund")
+            self._callback_native("nat:refund", chat_id, message_id, user_id)
+        elif action.startswith("refund_stars:"):
+            native.set_setting("auto_refund", "add_blacklist_max_stars",
+                               int(action.rsplit(":", 1)[1]))
+            self._callback_native("nat:refund", chat_id, message_id, user_id)
+        elif action == "price":
+            cfg = native.settings("price_optimizer")
+            rules = native.price_rules()
+            screen(
+                "📉 <b>Демпинг / оптимизатор цен</b>\n\n"
+                f"Состояние: {on(cfg.get('enabled'))}\n"
+                f"Режим: {'🔴 автоцены (цены меняются сами)' if cfg.get('mode') == 'auto' else 'только уведомления, цены не трогаются'}\n"
+                f"Правил по лотам: {len(rules)}, интервал "
+                f"{cfg.get('interval_minutes')} мин\n\n"
+                "Правило лота: ключевые слова конкурентов, мин/макс цена, "
+                "шаг подрезания, мин. рейтинг конкурента. Цена никогда не "
+                "уходит ниже мин. цены правила.",
+                [[("Вкл/выкл", "nat:price_toggle")],
+                 [("Режим: уведомления", "nat:price_mode:notify"),
+                  ("Режим: автоцены", "nat:price_mode:auto")],
+                 [("▶️ Цикл сейчас", "nat:price_run")]])
+        elif action == "price_toggle":
+            native.toggle("price_optimizer")
+            self._callback_native("nat:price", chat_id, message_id, user_id)
+        elif action.startswith("price_mode:"):
+            native.set_setting("price_optimizer", "mode",
+                               action.rsplit(":", 1)[1])
+            self._callback_native("nat:price", chat_id, message_id, user_id)
+        elif action == "price_run":
+            self._note(chat_id, "📉 Цикл демпинга запущен в фоне.")
+            threading.Thread(target=native.price_cycle, daemon=True).start()
+            self._callback_native("nat:price", chat_id, message_id, user_id)
+        elif action == "sras":
+            cfg = native.settings("sras")
+            screen(
+                "⭐ <b>Ограничения рейтинга (SRAS)</b>\n\n"
+                f"Уведомления об изменениях: {on(cfg.get('notify'))}\n\n"
+                "Команда /sras_info показывает текущие ограничения.",
+                [[("Уведомления вкл/выкл", "nat:sras_toggle")],
+                 [("Показать сейчас", "nat:sras_show")]])
+        elif action == "sras_toggle":
+            native.toggle("sras", "notify")
+            self._callback_native("nat:sras", chat_id, message_id, user_id)
+        elif action in ("sras_show", "old", "stats"):
+            self._show(chat_id, "⏳ Загружаю с FunPay…",
+                       [[("⬅️ К модулям", "menu:native")]], message_id)
+
+            def _work() -> None:
+                if action == "sras_show":
+                    text = native.sras_text()
+                elif action == "old":
+                    text = native.old_orders_text()
+                else:
+                    text = native.full_stats_text()
+                self._show(chat_id, text,
+                           [[("⬅️ К модулям", "menu:native")]], message_id)
+            threading.Thread(target=_work, daemon=True).start()
+        else:
+            self._show_native(chat_id, message_id)
 
     # --- документы и текстовый ввод новых разделов ------------------------------------------------------
     def _handle_document(self, message: Any) -> bool:

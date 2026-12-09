@@ -128,6 +128,7 @@ class EventHandler:
         self._notify_raw = notifier
         self.plugins = plugins
         self.chat_sync: Any = None  # нативная синхронизация чатов (app)
+        self.native: Any = None     # встроенные модули (app)
         self.account: Any = None
 
     def notify(self, text: str, **kwargs: Any) -> Any:
@@ -253,6 +254,11 @@ class EventHandler:
         order = self._full_order(order_shortcut)
         if self.plugins:
             self.plugins.emit("on_new_order", order)
+        if self.native is not None:
+            try:
+                self.native.on_new_order(order)
+            except Exception:  # noqa: BLE001
+                logger.exception("Встроенные модули упали на новом заказе")
 
         status = _enum_name(getattr(order, "status", None))
         title = order_title(order)
@@ -424,9 +430,13 @@ class EventHandler:
         if not text:
             return False
         commands = self.config.seller_done_commands()
+        extra_templates = {
+            str(k).casefold(): str(v) for k, v in
+            (self.config.data.get("seller_command_templates") or {}).items()
+            if str(v).strip()}
         exact = bool(self.config.section("seller_commands").get("exact", True))
         lowered = text.casefold()
-        matched = lowered in commands
+        matched = lowered in commands or lowered in extra_templates
         if not matched and not exact:
             matched = any(lowered == cmd or lowered.startswith(cmd + " ")
                           or lowered.startswith(cmd + "\n")
@@ -439,7 +449,8 @@ class EventHandler:
         message_id = getattr(message, "id", None)
         if message_id is not None and self.state.is_seller_command_seen(message_id):
             return True  # дубль события: второй раз не шлём
-        text_template = self.config.template("order_done")
+        text_template = extra_templates.get(lowered) or \
+            self.config.template("order_done")
         if not text_template or text_template.strip().casefold() == lowered:
             return False  # антипетля: шаблон не равен команде
         chat_name = str(getattr(message, "chat_name", "") or "")
@@ -544,6 +555,11 @@ class EventHandler:
         self.state.bump("reviews")
         if self.plugins:
             self.plugins.emit("on_review", review)
+        if self.native is not None:
+            try:
+                self.native.on_review(review)
+            except Exception:  # noqa: BLE001
+                logger.exception("Встроенные модули упали на отзыве")
         username = (getattr(review, "buyer_username", None)
                     or getattr(review, "author", None)
                     or getattr(review, "chat_name", None)
@@ -560,7 +576,7 @@ class EventHandler:
                 + f"\nПокупатель: {html.escape(str(username or '?'))}"
                 + (f"\nОценка: {html.escape(str(rating))}" if rating != "" else "")
                 + (f"\n{html.escape(str(text))}" if text else ""),
-                kind="review")
+                kind="review", order_id=order_id or None)
         if not self.config.module_enabled("review_reply"):
             return
         if self.blacklist_blocks(str(username),
@@ -683,6 +699,11 @@ class EventHandler:
             status=_enum_name(getattr(order, "status", None)))
         if self.plugins:
             self.plugins.emit("on_order_status", order)
+        if self.native is not None:
+            try:
+                self.native.on_order_status(order)
+            except Exception:  # noqa: BLE001
+                logger.exception("Встроенные модули упали на статусе заказа")
         status = _enum_name(getattr(order, "status", None))
         if status == "CLOSED":
             self._maybe_order_confirm_reply(order)
@@ -703,6 +724,34 @@ class EventHandler:
         )
 
     # --- сообщения -------------------------------------------------------------
+    def _maybe_system_autoresponse(self, message: Any) -> None:
+        """Автоответ на системное сообщение (правила с allow_system)."""
+        if not self.config.module_enabled("auto_response"):
+            return
+        text = getattr(message, "text", None) or ""
+        chat_id = getattr(message, "chat_id", None)
+        if not text or chat_id is None:
+            return
+        rules = [r for r in self.autoresponse_rules() if r.allow_system]
+        rule = find_answer_rule(rules, text)
+        if rule is None:
+            return
+        cooldown = rule.cooldown_seconds or 60
+        if self.state.cooldown_left(chat_id, cooldown) > 0:
+            return
+        values = {
+            "username": getattr(message, "chat_name", "") or "",
+            "chat_id": chat_id,
+            "seller": str(getattr(self.account, "username", "") or ""),
+            "message_text": text,
+        }
+        try:
+            self.send_to_buyer(chat_id, templates.render(rule.response, values))
+            self.state.mark_cooldown(chat_id)
+            logger.info("Автоответ на системное сообщение в чат %s", chat_id)
+        except Exception:
+            logger.exception("Автоответ на системное сообщение не ушёл")
+
     def on_new_message(self, message: Any, sync_ignore: bool = False) -> None:
         # Команда продавца (/готово) — до пропуска своих сообщений.
         # Работает и из Telegram-темы синк-плагина (sync_ignore её не глушит).
@@ -725,7 +774,10 @@ class EventHandler:
             self._on_feedback_message(message)
             return
         if author_id == 0 or (msg_type and msg_type != "NON_SYSTEM"):
-            return  # системные сообщения FunPay (оплата и т.п.)
+            # Системные сообщения FunPay: обычные автоответы не срабатывают,
+            # но правила с allow_system — да (например, сообщение о возврате).
+            self._maybe_system_autoresponse(message)
+            return
 
         self.state.bump("messages")
         if self.plugins:

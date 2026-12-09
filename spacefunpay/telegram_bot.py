@@ -93,6 +93,7 @@ class TelegramPanel(PanelExtraMixin):
         restart_argv: list[str] | None = None,
         on_stop=None,
         chat_sync: Any = None,
+        native: Any = None,
     ):
         self.config = config
         self.base_dir = Path(base_dir)
@@ -101,6 +102,7 @@ class TelegramPanel(PanelExtraMixin):
         self.plugins = plugins
         self.updater = updater or BotUpdater(self.base_dir)
         self.chat_sync = chat_sync
+        self.native = native
         # Аргументы исходного запуска для execv-перезапуска после обновления.
         self.restart_argv = restart_argv
         self.on_stop = on_stop
@@ -218,6 +220,8 @@ class TelegramPanel(PanelExtraMixin):
             ("history", "В теме: последние сообщения чата"),
             ("full_history", "В теме: полная история чата"),
             ("templates", "В теме: заготовки ответов"),
+            ("old_orders", "Старые неподтверждённые заказы"),
+            ("sras_info", "Ограничения рейтинга SRAS"),
         ]
         if self.plugins is not None:
             for plugin_commands in self.plugins.compat.plugin_commands.values():
@@ -519,7 +523,8 @@ class TelegramPanel(PanelExtraMixin):
             [(tr(lang, "templates"), "menu:templates"), (tr(lang, "modules"), "menu:modules")],
             [(tr(lang, "funpay"), "menu:funpay"), (tr(lang, "notify"), "menu:notify")],
             [(tr(lang, "chatsync"), "menu:chatsync"), (tr(lang, "blacklist"), "menu:blacklist")],
-            [(tr(lang, "users"), "menu:users")],
+            [(tr(lang, "users"), "menu:users"),
+             (tr(lang, "native"), "menu:native")],
             [(tr(lang, "plugins"), "menu:plugins"), (tr(lang, "settings"), "menu:settings")],
             [(tr(lang, "system"), "menu:system"), (tr(lang, "update"), "menu:update")],
         ]
@@ -659,6 +664,7 @@ class TelegramPanel(PanelExtraMixin):
             "check_updates", "upload_plugin", "golden_key",
             "upload_chat_img", "upload_offer_img", "del_logs",
             "create_backup", "get_backup", "upload_backup", "test_lot",
+            "old_orders", "sras_info",
         ])
         def _extra_commands(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
@@ -783,6 +789,18 @@ class TelegramPanel(PanelExtraMixin):
                     chat_id,
                     f"👤 <b>{_esc(self.engine.username or 'FunPay не подключён')}</b>\n"
                     f"💰 Баланс: {_esc(balance)}")
+            threading.Thread(target=_work, daemon=True).start()
+        elif command in ("old_orders", "sras_info"):
+            native = getattr(self, "native", None)
+            if native is None:
+                self._screen(chat_id, "🧩 Встроенные модули недоступны.")
+                return
+            self._screen(chat_id, "⏳ Загружаю с FunPay…")
+
+            def _work() -> None:
+                text = native.old_orders_text() if command == "old_orders" \
+                    else native.sras_text()
+                self._screen(chat_id, text)
             threading.Thread(target=_work, daemon=True).start()
         elif command == "logs":
             self._callback_system("sys:logs_file", chat_id, None, user_id)
@@ -1141,6 +1159,10 @@ class TelegramPanel(PanelExtraMixin):
             self._show_chat_sync(chat_id, message_id)
         elif data.startswith("csync:"):
             self._callback_chat_sync(data, chat_id, message_id, user_id)
+        elif data == "menu:native":
+            self._show_native(chat_id, message_id)
+        elif data.startswith("nat:"):
+            self._callback_native(data, chat_id, message_id, user_id)
         elif data == "menu:templates":
             self._show_templates(chat_id, message_id)
         elif data.startswith("tpl:"):

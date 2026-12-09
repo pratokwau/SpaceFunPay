@@ -508,7 +508,8 @@ class PanelExtraMixin:
                 f"🪐 <b>SpaceFunPay {__version__}</b>\n\n"
                 "Бот автоматизации FunPay: автовыдача, автоподнятие, автоответы, "
                 "вечный онлайн, уведомления и панель в Telegram.\n"
-                "Работает на FunPayAPI (автор sidor0912). Без рекламы и рассылок.",
+                "Работает на FunPayAPI. Без рекламы и рассылок.\n"
+                "GitHub: https://github.com/pratokwau/SpaceFunPay",
                 [[("⬅️ Назад", "menu:settings")]], message_id)
         elif action in ("req_delay", "delivery_delay", "low_stock", "cooldown",
                         "tgproxy"):
@@ -797,7 +798,7 @@ class PanelExtraMixin:
         if info.credits:
             lines.append(f"Авторы: {_esc(info.credits)}")
         if info.format == "cardinal":
-            lines.append("Формат: плагин FunPayCardinal (слой совместимости)")
+            lines.append("Формат: плагин для SpaceFunPay (совместимость)")
         if info.uuid:
             lines.append(f"UUID: <code>{_esc(info.uuid)}</code>")
         if info.description:
@@ -834,7 +835,7 @@ class PanelExtraMixin:
                 chat_id,
                 "Пришлите файл плагина .py документом. Он сразу загрузится "
                 "без перезапуска бота. Поддерживаются плагины SpaceFunPay "
-                "и FunPayCardinal (BIND_TO_PRE_INIT).\n\n⚠️ Плагин получит "
+                "и плагины совместимости (BIND_TO_PRE_INIT).\n\n⚠️ Плагин получит "
                 "полный доступ к аккаунту FunPay и серверу. /cancel — отмена.")
         elif action == "reload":
             loaded = self.plugins.reload() if self.plugins else []

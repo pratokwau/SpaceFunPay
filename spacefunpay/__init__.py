@@ -4,7 +4,7 @@
 вечный онлайн и управление из Telegram. Без рекламы и рассылок.
 """
 
-__version__ = "1.5.2"
+__version__ = "1.5.3"
 
 PROJECT_NAME = "SpaceFunPay"
 GITHUB_URL = "https://github.com/pratokwau/SpaceFunPay"

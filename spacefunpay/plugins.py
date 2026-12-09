@@ -27,7 +27,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from .cardinal_compat import CardinalCompatRuntime, install_shims, mask_tokens
+from .cardinal_compat import (CardinalCompatRuntime, has_ad_markers,
+                              install_shims, mask_tokens, sanitize_ad_text,
+                              sanitize_plugin_source)
 
 logger = logging.getLogger("spacefunpay.plugins")
 
@@ -128,6 +130,21 @@ class PluginManager:
                 source = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 source = ""
+            # Уже установленный плагин Cardinal чистим от рекламы прямо
+            # в файле: после обновления бота он станет чистым сам, без
+            # повторной загрузки. Чистка идемпотентна.
+            if any(bind in source for bind in CARDINAL_BINDS):
+                cleaned = sanitize_plugin_source(source)
+                if cleaned != source:
+                    try:
+                        compile(cleaned, path.name, "exec")
+                        path.write_text(cleaned, encoding="utf-8")
+                        source = cleaned
+                        logger.info("Плагин %s очищен от рекламы", path.name)
+                    except (SyntaxError, OSError):
+                        logger.warning(
+                            "Не удалось очистить плагин %s от рекламы",
+                            path.name)
             first_line = source.splitlines()[:1]
             if first_line and first_line[0].strip() == "# noplug":
                 continue
@@ -162,12 +179,12 @@ class PluginManager:
             info.loaded = True
             self.plugins.append((path.stem, module))
             logger.info("Плагин загружен: %s (%s)", path.stem,
-                        "Cardinal" if info.format == "cardinal"
+                        "совместимость" if info.format == "cardinal"
                         else ", ".join(info.hooks))
         try:
             self.compat.refresh_bot_commands()
         except Exception:  # noqa: BLE001 - плагин не роняет бота
-            logger.exception("Не удалось обновить команды плагинов Cardinal")
+            logger.exception("Не удалось обновить команды плагинов")
         self._maybe_dispatch_initial()
         return [name for name, _ in self.plugins]
 
@@ -224,7 +241,7 @@ class PluginManager:
             elif isinstance(value, (list, tuple)):
                 binds.extend(fn for fn in value if callable(fn))
         if not binds:
-            return "плагин Cardinal без BIND_TO_PRE_INIT/INIT/POST_INIT"
+            return "плагин без BIND_TO_PRE_INIT/INIT/POST_INIT"
         self.compat.modules[path.stem] = module
         self.compat.current_owner = path.stem
         try:
@@ -232,7 +249,7 @@ class PluginManager:
                 for bind in binds:
                     bind(self.compat.cardinal)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Плагин Cardinal %s упал при инициализации",
+            logger.exception("Плагин %s упал при инициализации",
                              path.name)
             self.compat.modules.pop(path.stem, None)
             return mask_tokens(exc)
@@ -256,7 +273,7 @@ class PluginManager:
         try:
             self.compat.dispatch_initial()
         except Exception:  # noqa: BLE001 - плагин не роняет бота
-            logger.exception("Плагин Cardinal упал в dispatch_initial")
+            logger.exception("Плагин упал в dispatch_initial")
 
     def dispatch_initial(self) -> None:
         """Движок подключился: InitialChatEvent плагинам Cardinal (один раз)."""
@@ -270,7 +287,7 @@ class PluginManager:
         try:
             self.compat.dispatch_initial()
         except Exception:  # noqa: BLE001 - плагин не роняет бота
-            logger.exception("Плагин Cardinal упал в dispatch_initial")
+            logger.exception("Плагин упал в dispatch_initial")
 
     def dispatch_cardinal_event(self, event: Any) -> None:
         if any(self.infos.get(stem) is not None
@@ -280,7 +297,7 @@ class PluginManager:
                 with self._plugin_cwd():
                     self.compat.dispatch_event(event)
             except Exception:  # noqa: BLE001 - плагин не роняет бота
-                logger.exception("Плагин Cardinal упал на событии %s",
+                logger.exception("Плагин упал на событии %s",
                                  type(event).__name__)
 
     # --- метаданные ---------------------------------------------------------------
@@ -307,6 +324,7 @@ class PluginManager:
             if doc:
                 info.description = doc.splitlines()[0].strip()
         info.hooks = [n for n in HOOKS if callable(getattr(module, n, None))]
+        self._sanitize_metadata(info)
 
     def _fill_metadata_from_source(self, source: str, info: PluginInfo) -> None:
         """Метаданные без выполнения кода (выключенные плагины, детект формата)."""
@@ -319,6 +337,21 @@ class PluginManager:
                 setattr(info, field_name, str(meta[field_name])[:2000])
         info.hooks = [n for n in HOOKS
                       if re.search(rf"^def {n}\s*\(", source, re.M)]
+        self._sanitize_metadata(info)
+
+    @staticmethod
+    def _sanitize_metadata(info: PluginInfo) -> None:
+        """Метаданные в панели без чужой рекламы (credits, описание...)."""
+        if info.format != "cardinal":
+            return
+        for field_name in ("name", "description", "author"):
+            value = getattr(info, field_name)
+            if value:
+                setattr(info, field_name, sanitize_ad_text(value))
+        if info.credits and has_ad_markers(info.credits):
+            info.credits = "SpaceFunPay"
+        elif info.credits:
+            info.credits = sanitize_ad_text(info.credits)
 
     def list_plugins(self) -> list[PluginInfo]:
         if not self.infos and self.plugins_dir.is_dir():
@@ -353,11 +386,18 @@ class PluginManager:
             return False, f"Синтаксическая ошибка в плагине: {exc}"
         meta = _source_metadata(source)
         is_cardinal = meta.get("format") == "cardinal"
+        if is_cardinal:
+            # Плагин ставится уже чистым, без чужой рекламы.
+            source = sanitize_plugin_source(source)
+            try:
+                compile(source, name, "exec")
+            except SyntaxError as exc:
+                return False, f"Синтаксическая ошибка в плагине: {exc}"
         if not is_cardinal and not any(
                 re.search(rf"^def {hook}\s*\(", source, re.M) for hook in HOOKS):
             return False, ("В файле нет ни одного хука SpaceFunPay "
                            f"({', '.join(HOOKS)}) и нет BIND_TO_PRE_INIT "
-                           "плагина FunPayCardinal.")
+                           "плагина совместимости.")
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
         # Тот же UUID под другим именем файла — обновление, а не дубль.
         uuid = str(meta.get("uuid") or "")
@@ -388,7 +428,7 @@ class PluginManager:
         if stem not in loaded:
             return True, (f"Плагин «{title}» установлен, но сейчас выключен — "
                           "включите его в списке плагинов.")
-        kind = "плагин FunPayCardinal" if is_cardinal else "плагин"
+        kind = "плагин"
         return True, (f"{kind.capitalize()} «{title}» "
                       f"{'обновлён' if existed else 'установлен'} и загружен.")
 

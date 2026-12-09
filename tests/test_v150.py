@@ -342,7 +342,7 @@ class TestCardinalCompat(CompatBase):
         self.panel._handle_callback(self.call("menu:plugins"))
         self.panel._handle_callback(self.call("plg:info:mini_cardinal"))
         edited_text = self.panel.bot.edited[-1][2]
-        self.assertIn("FunPayCardinal", edited_text)
+        self.assertIn("SpaceFunPay (совместимость)", edited_text)
         markup = self.panel.bot.edited[-1][3]
         datas = [b.callback_data for row in markup.keyboard for b in row]
         settings_data = [d for d in datas

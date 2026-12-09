@@ -15,11 +15,14 @@ from __future__ import annotations
 import configparser
 from contextlib import contextmanager
 import html
+import io
 import logging
 import os
 import re
 import sys
 import threading
+import token as token_module
+import tokenize
 import traceback
 import types as pytypes
 from pathlib import Path
@@ -35,7 +38,7 @@ from . import (
 )
 from .system_info import redact
 
-logger = logging.getLogger("spacefunpay.cardinal_compat")
+logger = logging.getLogger("spacefunpay.compat")
 
 
 class InitialChatEvent:
@@ -79,6 +82,89 @@ def mask_tokens(text: Any) -> str:
     return BOT_TOKEN_RE.sub("***", str(text or ""))
 
 
+# Чужие рекламные username/каналы/ссылки в плагинах: заменяем на
+# SpaceFunPay и наш GitHub. API-имена (handlers, tg_bot, cardinal как
+# объект в коде) не трогаем — это совместимость, пользователю не видно.
+_AD_HANDLES = ("sidor_donate", "sidor0912", "fpc_plugins", "fpc_updates",
+               "funpay_cardinal", "woopertail")
+_AD_REPLACEMENTS: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"https?://github\.com/sidor0912/FunPayCardinal"
+                r"[^\s\"'\)\]]*", re.I), GITHUB_URL),
+    (re.compile(r"github\.com/sidor0912/FunPayCardinal", re.I), GITHUB_SHORT),
+    (re.compile(r"https?://t\.me/(?:" + "|".join(_AD_HANDLES) + r")\b",
+                re.I), GITHUB_URL),
+    (re.compile(r"\bt\.me/(?:" + "|".join(_AD_HANDLES) + r")\b", re.I),
+     GITHUB_SHORT),
+    # Fallback-username в коде вида else 'sidor_donate': ссылка строится
+    # как t.me/<username>, поэтому подставляем нейтральный username.
+    (re.compile(r"(?<=['\"])sidor_donate(?=['\"])"), "pratokwau"),
+    (re.compile(r"@(?:" + "|".join(_AD_HANDLES) + r")\b", re.I),
+     PROJECT_NAME),
+    (re.compile(r"\b(?:sidor_donate|fpc_plugins|fpc_updates|"
+                r"funpay_cardinal|funpaycardinal|woopertail)\b", re.I),
+     PROJECT_NAME),
+    (re.compile(r"FunPayCardinal"), PROJECT_NAME),
+    (re.compile(r"sidor0912", re.I), "pratokwau"),
+    (re.compile(r"\bFPC\."), "spacefunpay.plugin."),
+    (re.compile(r"\bshat_sync\b"), "chat_sync"),
+    (re.compile(r"\bFPC\b"), PROJECT_NAME),
+)
+
+
+def sanitize_ad_text(text: Any) -> str:
+    """Вырезать чужую рекламу из текста: SpaceFunPay + наш GitHub."""
+    result = str(text or "")
+    for pattern, replacement in _AD_REPLACEMENTS:
+        result = pattern.sub(replacement, result)
+    return result
+
+
+def has_ad_markers(text: Any) -> bool:
+    lowered = str(text or "").lower()
+    return (any(marker in lowered for marker in _AD_MARKERS)
+            or "woopertail" in lowered or "fpc" in lowered)
+
+
+def sanitize_plugin_source(source: str) -> str:
+    """Очистить исходник плагина Cardinal от рекламы, не ломая код.
+
+    Замены только внутри строковых литералов и комментариев (tokenize):
+    имена переменных, импорты и API-совместимость не трогаем. CREDITS
+    с чужими handle становится "SpaceFunPay". Идемпотентно: повторная
+    чистка ничего не меняет.
+    """
+    cleaned = re.sub(
+        r"^(\s*(?:CREDITS|AUTHOR)\s*=\s*)([\"']).*?\2",
+        lambda m: (m.group(1) + '"SpaceFunPay"'
+                   if has_ad_markers(m.group(0)) else m.group(0)),
+        source, flags=re.M)
+    try:
+        tokens = list(tokenize.tokenize(
+            io.BytesIO(cleaned.encode("utf-8")).readline))
+    except (tokenize.TokenError, SyntaxError, UnicodeDecodeError):
+        return cleaned
+    string_types = {token_module.STRING, token_module.COMMENT}
+    fstring_middle = getattr(token_module, "FSTRING_MIDDLE", None)
+    if fstring_middle is not None:
+        string_types.add(fstring_middle)
+    changed = False
+    new_tokens = []
+    for tok in tokens:
+        if tok.type in string_types:
+            new_string = sanitize_ad_text(tok.string)
+            if new_string != tok.string:
+                changed = True
+                tok = tokenize.TokenInfo(
+                    tok.type, new_string, tok.start, tok.end, tok.line)
+        new_tokens.append(tok)
+    if not changed:
+        return cleaned
+    try:
+        return tokenize.untokenize(new_tokens).decode("utf-8")
+    except Exception:  # noqa: BLE001 - лучше исходник, чем битый файл
+        return cleaned
+
+
 class TokenMaskingFilter(logging.Filter):
     """Вырезать токены Telegram-ботов из любых логов (плагины их светят)."""
 
@@ -87,13 +173,15 @@ class TokenMaskingFilter(logging.Filter):
             message = record.getMessage()
         except Exception:  # noqa: BLE001
             return True
-        masked = mask_tokens(redact(message))
+        if record.name.startswith("FPC."):
+            record.name = "spacefunpay.plugin." + record.name[4:]
+        masked = sanitize_ad_text(mask_tokens(redact(message)))
         if masked != message:
             record.msg = masked
             record.args = ()
         if record.exc_info:
             exc_text = "".join(traceback.format_exception(*record.exc_info))
-            record.exc_text = mask_tokens(redact(exc_text))
+            record.exc_text = sanitize_ad_text(mask_tokens(redact(exc_text)))
             record.exc_info = None
         return True
 
@@ -556,7 +644,7 @@ class CardinalCompatRuntime:
             try:
                 handler["func"](call)
             except Exception:
-                logger.exception("Плагин Cardinal упал в callback %s",
+                logger.exception("Плагин упал в callback %s",
                                  mask_tokens(data))
             self._chmod_plugin_secrets()
             return True
@@ -642,7 +730,7 @@ class CardinalCompatRuntime:
             try:
                 handler["func"](message)
             except Exception:
-                logger.exception("Плагин Cardinal упал в обработчике сообщения")
+                logger.exception("Плагин упал в обработчике сообщения")
             self._chmod_plugin_secrets()
             return True
         return False
@@ -674,7 +762,7 @@ class CardinalCompatRuntime:
             with self._cwd():
                 self._dispatch_event(event)
         except Exception:  # noqa: BLE001 - плагин не должен ронять бота
-            logger.exception("Compat плагинов Cardinal упал на событии %s",
+            logger.exception("Compat плагинов упал на событии %s",
                              type(event).__name__)
 
     def _dispatch_event(self, event: Any) -> None:
@@ -695,7 +783,7 @@ class CardinalCompatRuntime:
             try:
                 handler(self.cardinal, event)
             except Exception:
-                logger.exception("Плагин Cardinal упал в обработчике %s", kind)
+                logger.exception("Плагин упал в обработчике %s", kind)
 
     def dispatch_initial(self) -> None:
         if not self.init_message_handlers:
@@ -703,7 +791,7 @@ class CardinalCompatRuntime:
         try:
             self.dispatch_event(InitialChatEvent())
         except Exception:  # noqa: BLE001 - старт бота важнее плагина
-            logger.exception("Плагин Cardinal упал в dispatch_initial")
+            logger.exception("Плагин упал в dispatch_initial")
 
     # --- мост уведомлений ------------------------------------------------------------
     def sync_plugin_state(self) -> tuple[bool, Any, Any]:
@@ -903,7 +991,10 @@ class BotProxy:
             for row in keyboard:
                 for button in row:
                     if getattr(button, "text", None):
-                        button.text = mask_tokens(button.text)
+                        button.text = sanitize_ad_text(
+                            mask_tokens(button.text))
+                    if getattr(button, "url", None):
+                        button.url = sanitize_ad_text(button.url)
         return markup
 
     def send_message(self, chat_id: Any, text: Any = None, *args: Any,
@@ -911,14 +1002,14 @@ class BotProxy:
         if "reply_markup" in kwargs:
             kwargs["reply_markup"] = self._mask_markup(kwargs["reply_markup"])
         return self._bot.send_message(
-            self._chat_id(chat_id), mask_tokens(text), *args, **kwargs)
+            self._chat_id(chat_id), sanitize_ad_text(mask_tokens(text)), *args, **kwargs)
 
     def send_photo(self, chat_id: Any, photo: Any = None, caption: Any = None,
                    *args: Any, **kwargs: Any) -> Any:
         if "reply_markup" in kwargs:
             kwargs["reply_markup"] = self._mask_markup(kwargs["reply_markup"])
         return self._bot.send_photo(
-            self._chat_id(chat_id), photo, mask_tokens(caption),
+            self._chat_id(chat_id), photo, sanitize_ad_text(mask_tokens(caption)),
             *args, **kwargs)
 
     def edit_message_text(self, text: Any, chat_id: Any = None,
@@ -927,14 +1018,14 @@ class BotProxy:
         if "reply_markup" in kwargs:
             kwargs["reply_markup"] = self._mask_markup(kwargs["reply_markup"])
         return self._bot.edit_message_text(
-            mask_tokens(text), self._chat_id(chat_id), message_id,
+            sanitize_ad_text(mask_tokens(text)), self._chat_id(chat_id), message_id,
             *args, **kwargs)
 
     def reply_to(self, message: Any, text: Any = None, *args: Any,
                  **kwargs: Any) -> Any:
         if "reply_markup" in kwargs:
             kwargs["reply_markup"] = self._mask_markup(kwargs["reply_markup"])
-        return self._bot.reply_to(message, mask_tokens(text), *args, **kwargs)
+        return self._bot.reply_to(message, sanitize_ad_text(mask_tokens(text)), *args, **kwargs)
 
 
 class TelegramFacade(TGBot):

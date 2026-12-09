@@ -426,6 +426,10 @@ class TestRaise(BaseCase):
         account.categories = [self.category()]
         account.my_lots_by_sub = {42: [SimpleNamespace(id=1)]}
         engine = self.engine_with_account(account)
+        engine.lots_cache.upsert_lots([{
+            "id": 1, "title": "Лот", "active": False, "category_id": 10,
+            "category_name": "Steam", "subcategory_id": 42,
+            "subcategory_name": "Ключи"}])
         self.assertEqual(engine.raise_due_categories(now=1000.0), ["Steam"])
         self.assertEqual(account.raise_calls, [10])
         # Сразу повторно не поднимаем: FunPay дал wait.
@@ -441,6 +445,11 @@ class TestRaise(BaseCase):
         error.wait_time = 7200
         account.raise_error = error
         engine = self.engine_with_account(account)
+        engine.lots_cache.upsert_lots([{
+            "id": 1, "title": "Лот", "active": False, "category_id": 10,
+            "category_name": "Steam", "subcategory_id": 42,
+            "subcategory_name": "Ключи"}])
+
         self.assertEqual(engine.raise_due_categories(now=0.0), [])
         self.assertEqual(engine.raise_due_categories(now=100.0), [])
         self.assertEqual(account.raise_calls, [10])

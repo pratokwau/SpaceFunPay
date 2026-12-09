@@ -43,11 +43,13 @@ MODULE_TITLES = {
     "greeting": "👋 Приветствие",
     "restore_lots": "♻️ Восстановление лотов",
     "deactivate_empty": "⏸ Деактивация при пустом складе",
-    "thank_you": "🙏 Благодарность после выдачи",
+    "thank_you": "🙏 Благодарность после автовыдачи",
+    "seller_done_command": "✅ Команда /готово в чате",
+    "after_payment_message": "💳 Своё сообщение после оплаты (обычно выкл)",
     "review_reply": "⭐ Автоответ на отзыв",
     "blacklist": "🚫 Чёрный список",
     "low_stock": "📉 Предупреждение о низком остатке",
-    "order_confirm_reply": "✅ Ответ на подтверждение заказа",
+    "order_confirm_reply": "🙏 Спасибо+отзыв после подтверждения",
     "multi_delivery": "📦 Мультивыдача по количеству",
 }
 
@@ -925,28 +927,47 @@ class TelegramPanel(PanelExtraMixin):
         rules = self._delivery_rules()
 
         if action == "add_lot":
-            if not self.engine.running:
+            page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            if not self.engine.running and not self.engine.cached_lots():
                 self.bot.send_message(
                     chat_id, "Сначала подключите FunPay: /menu → 🔑 FunPay.")
                 return
-            self.bot.send_message(chat_id, "⏳ Загружаю ваши лоты с FunPay…")
+            self.bot.send_message(chat_id, "⏳ Загружаю ваши лоты…")
 
             def _work() -> None:
                 try:
-                    lots = self.engine.my_lots()
+                    # Кэш скана (включая деактивированные 🔴) + профиль.
+                    lots = self.engine.my_lots_for_picker()
                 except Exception as exc:
                     self.bot.send_message(chat_id, f"❌ Не удалось получить лоты: {_esc(exc)}")
                     return
                 if not lots:
-                    self.bot.send_message(chat_id, "Лотов на аккаунте не нашлось.")
+                    self.bot.send_message(
+                        chat_id,
+                        "Лотов пока не нашлось. Откройте /menu → 🏷 Мои лоты — "
+                        "бот просканирует все игры (деактивированные лоты в "
+                        "профиле FunPay не видны), затем вернитесь сюда.")
                     return
-                self._lots_cache[user_id] = lots[:30]
+                self._lots_cache[user_id] = lots
+                page_items, page_now, total = paginate(lots, page)
+                offset = page_now * 8
                 rows = []
-                for i, lot in enumerate(self._lots_cache[user_id]):
+                for i, lot in enumerate(page_items):
                     title = str(getattr(lot, "description", "") or f"Лот {getattr(lot, 'id', i)}")
-                    rows.append([(title[:60], f"del:pick:{i}")])
+                    mark = "🟢" if getattr(lot, "active", False) else "🔴"
+                    game = getattr(getattr(lot, "subcategory", None), "category", None)
+                    game_name = getattr(game, "name", "") if game else ""
+                    label = f"{mark} {title[:45]}" + (f" · {game_name[:20]}" if game_name else "")
+                    rows.append([(label, f"del:pick:{offset + i}")])
+                nav = page_nav_row("del:add_lot", page_now, total)
+                if nav:
+                    rows.append(nav)
                 rows.append([("⬅️ Назад", "menu:delivery")])
-                self._show(chat_id, "Выберите лот для автовыдачи:", rows)
+                self._show(
+                    chat_id,
+                    f"Выберите лот для автовыдачи ({len(lots)}):\n"
+                    "🟢 активен, 🔴 деактивирован (правило можно создать и на него).",
+                    rows)
 
             threading.Thread(target=_work, daemon=True).start()
             return

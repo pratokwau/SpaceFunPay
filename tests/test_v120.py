@@ -313,8 +313,14 @@ class TestEngineV120(Base):
         account = FakeAccount()
         account.categories = [self.category(), self.category(11, "Origin", 43)]
         engine = self.engine(account)
+        # Категории с лотами берутся из кэша скана, а не обходом trade-страниц.
+        engine.lots_cache.upsert_lots([{
+            "id": 1, "title": "Лот", "active": False, "category_id": 10,
+            "category_name": "Steam", "subcategory_id": 42,
+            "subcategory_name": "Ключи"}])
         self.assertEqual(engine.raise_due_categories(now=1000), ["Steam"])
         calls = account.my_sub_calls
+        self.assertEqual(calls, 0)  # поднятие вообще не сканирует trade
         # Повторная проверка не дёргает trade-страницы: кэш.
         self.assertEqual(engine.raise_due_categories(now=1001), [])
         self.assertEqual(account.my_sub_calls, calls)

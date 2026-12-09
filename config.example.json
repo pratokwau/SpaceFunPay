@@ -23,6 +23,8 @@
     "deactivate_empty": true,
     "thank_you": false,
     "order_confirm_reply": false,
+    "seller_done_command": true,
+    "after_payment_message": false,
     "multi_delivery": true,
     "review_reply": false,
     "blacklist": true,
@@ -37,42 +39,14 @@
     "stagger_seconds": 10
   },
   "delivery": {
-    "rules": [
-      {
-        "name": "Пример: ключи Steam",
-        "enabled": false,
-        "lot_id": null,
-        "subcategory_id": null,
-        "description_contains": "Steam",
-        "description_exact": null,
-        "goods_file": "goods/steam_keys.txt",
-        "template": "Здравствуйте, $username! Спасибо за покупку.\nВаш товар по заказу #$order_id:\n$goods",
-        "delay_seconds": null,
-        "low_stock_threshold": null,
-        "multi_delivery": null,
-        "auto_restore": null,
-        "auto_deactivate": null,
-        "infinite": false
-      }
-    ],
+    "rules": [],
     "out_of_stock_template": "Здравствуйте, $username! Товар по заказу #$order_id временно закончился. Продавец уже получил уведомление и скоро всё решит.",
     "delay_seconds": 0,
     "low_stock_threshold": 3
   },
   "auto_response": {
     "greeting_text": "Здравствуйте, $username! Чем могу помочь?",
-    "rules": [
-      {
-        "trigger": "привет|здравствуйте",
-        "mode": "exact",
-        "response": "Здравствуйте, $username! Чем могу помочь?",
-        "enabled": true,
-        "cooldown_seconds": 0,
-        "only_first": false,
-        "notify": true,
-        "notification_text": ""
-      }
-    ],
+    "rules": [],
     "cooldown_seconds": 0,
     "only_first_message": false
   },
@@ -81,6 +55,9 @@
     "out_of_stock": "Здравствуйте, $username! Товар по заказу #$order_id временно закончился. Продавец уже получил уведомление и скоро всё решит.",
     "thank_you": "Спасибо за покупку, $username! Если товар подошёл, буду благодарен за отзыв по заказу #$order_id ⭐",
     "review_reply": "Спасибо за отзыв, $username! Рады, что всё понравилось ⭐",
+    "order_done": "✅ ▸ Заказ успешно выполнен! Пожалуйста, проверьте наличие товара в игре, затем зайдите в раздел «Покупки», выберите заказ в списке и нажмите кнопку «Подтвердить выполнение заказа», чтобы завершить процесс\n➡️ ▸ Войдите в игру, чтобы проверить купленные предметы. Если они не доставлены, перезапустите игру и проверьте ещё раз",
+    "order_confirm": "🙏 ▸ Спасибо за заказ, $username!\n💫 ▸ Буду очень благодарен, если оставите отзыв к нашему заказу. Это поможет мне в работе и будет полезно будущим покупателям",
+    "after_payment": "⚡️ ▸ Спасибо за оплату, $username! Пришлите, пожалуйста, данные для доната: ID и сервер (пример: 174273 (6392))",
     "delivery": "Здравствуйте, $username! Спасибо за покупку.\nВаш товар по заказу #$order_id:\n$goods\nЕсли что-то не работает — напишите сюда, помогу."
   },
   "blacklist": {
@@ -94,6 +71,13 @@
   },
   "reply_templates": [],
   "review_reply": {},
+  "seller_commands": {
+    "commands": "/готово",
+    "exact": true
+  },
+  "lots_scan": {
+    "delay_seconds": 6
+  },
   "watermark": "",
   "greeting": {
     "cooldown_days": 2,

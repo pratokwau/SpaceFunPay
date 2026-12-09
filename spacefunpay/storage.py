@@ -307,6 +307,31 @@ class StateStore:
                 del seen[:-5000]
                 self._save_locked()
 
+    # --- команды продавца / сообщение после оплаты (один раз) -----------------------
+    def _seen_in(self, key: str, value: object) -> bool:
+        with self._lock:
+            return str(value) in self._data.get(key, [])
+
+    def _mark_seen(self, key: str, value: object) -> None:
+        with self._lock:
+            items = self._data.setdefault(key, [])
+            if str(value) not in items:
+                items.append(str(value))
+                del items[:-5000]
+                self._save_locked()
+
+    def is_seller_command_seen(self, message_id: object) -> bool:
+        return self._seen_in("seller_command_messages", message_id)
+
+    def mark_seller_command_seen(self, message_id: object) -> None:
+        self._mark_seen("seller_command_messages", message_id)
+
+    def is_paid_message_sent(self, order_id: object) -> bool:
+        return self._seen_in("paid_message_orders", order_id)
+
+    def mark_paid_message_sent(self, order_id: object) -> None:
+        self._mark_seen("paid_message_orders", order_id)
+
     # --- аптайм --------------------------------------------------------------------------
     def mark_started(self, ts: float | None = None) -> float:
         with self._lock:

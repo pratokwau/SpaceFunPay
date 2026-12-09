@@ -53,8 +53,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "greeting": False,
         "restore_lots": True,
         "deactivate_empty": True,
-        "thank_you": False,      # благодарность покупателю после выдачи
-        "order_confirm_reply": False,  # ответ при подтверждении заказа (CLOSED)
+        "thank_you": False,      # благодарность покупателю после автовыдачи
+        "order_confirm_reply": False,  # спасибо+отзыв при подтверждении (CLOSED)
+        "seller_done_command": True,   # команда продавца /готово в чате FunPay
+        "after_payment_message": False,  # своё сообщение после оплаты (обычно
+        # выключено: сообщение после оплаты уже настроено в самом лоте FunPay)
         "multi_delivery": True,  # выдавать по количеству единиц в заказе
         "review_reply": False,   # автоответ на отзыв покупателя
         "blacklist": True,       # чёрный список: не отвечать и не выдавать
@@ -101,6 +104,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "за отзыв по заказу #$order_id ⭐"
         ),
         "review_reply": "Спасибо за отзыв, $username! Рады, что всё понравилось ⭐",
+        # Продавец написал /готово в чат -> бот шлёт этот текст покупателю.
+        "order_done": (
+            "✅ ▸ Заказ успешно выполнен! Пожалуйста, проверьте наличие товара "
+            "в игре, затем зайдите в раздел «Покупки», выберите заказ в списке "
+            "и нажмите кнопку «Подтвердить выполнение заказа», чтобы завершить "
+            "процесс\n"
+            "➡️ ▸ Войдите в игру, чтобы проверить купленные предметы. Если они "
+            "не доставлены, перезапустите игру и проверьте ещё раз"
+        ),
+        # Покупатель подтвердил заказ (CLOSED) -> спасибо + просьба об отзыве.
+        "order_confirm": (
+            "🙏 ▸ Спасибо за заказ, $username!\n"
+            "💫 ▸ Буду очень благодарен, если оставите отзыв к нашему заказу. "
+            "Это поможет мне в работе и будет полезно будущим покупателям"
+        ),
+        # Только если включён модуль after_payment_message (по умолчанию выкл:
+        # сообщение после оплаты обычно уже задано в самом лоте на FunPay).
+        "after_payment": (
+            "⚡️ ▸ Спасибо за оплату, $username! Пришлите, пожалуйста, данные "
+            "для доната: ID и сервер (пример: 174273 (6392))"
+        ),
         "delivery": (
             "Здравствуйте, $username! Спасибо за покупку.\n"
             "Ваш товар по заказу #$order_id:\n$goods\n"
@@ -122,6 +146,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reply_templates": [],
     # Ответы на отзывы по оценке: {"1": {"enabled": bool, "text": "..."}, ...}
     "review_reply": {},
+    # Команды продавца в чате FunPay (через запятую): написал /готово —
+    # бот отправил шаблон order_done. exact=True — только точное совпадение.
+    "seller_commands": {"commands": "/готово", "exact": True},
+    # Фоновый скан своих лотов по всем играм (включая деактивированные).
+    "lots_scan": {"delay_seconds": 6},
     # Подпись в начале исходящих сообщений покупателям ("" — без подписи).
     "watermark": "",
     "greeting": {
@@ -315,6 +344,18 @@ class Config:
             if name == "out_of_stock":
                 self.section("delivery")["out_of_stock_template"] = text
             self.save()
+
+    def seller_done_commands(self) -> list[str]:
+        """Команды продавца («/готово» и т.п.), нормализованные к нижнему регистру."""
+        raw = self.section("seller_commands").get("commands") or ""
+        if isinstance(raw, (list, tuple)):
+            raw = ",".join(str(x) for x in raw)
+        commands = []
+        for part in str(raw).replace(";", ",").replace("\n", ",").split(","):
+            command = part.strip().casefold()
+            if command and command not in commands:
+                commands.append(command)
+        return commands or ["/готово"]
 
     # --- админы панели -------------------------------------------------------------
     def add_admin(self, user_id: int) -> tuple[bool, str]:

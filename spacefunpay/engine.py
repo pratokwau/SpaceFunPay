@@ -20,6 +20,8 @@ from . import __version__, templates
 from .autoresponse import AutoResponseRule, build_reply, find_rule as find_answer_rule
 from .config import Config
 from .delivery import DeliveryRule, DeliveryService, order_title
+from .lots import (LotsCache, LotsScanner, catalog_entries, lot_namespace,
+                   lot_to_dict, order_entries)
 from .plugins import PluginContext, PluginManager
 from .storage import StateStore
 
@@ -260,6 +262,7 @@ class EventHandler:
 
         if status and status != "PAID":
             return  # выдаём только оплаченные заказы
+        self._maybe_after_payment(order)
         if not self.config.module_enabled("auto_delivery"):
             return
         delay = self._delivery_delay(order)
@@ -333,6 +336,111 @@ class EventHandler:
         elif result.status == "no_rule":
             logger.info("Заказ %s: нет правила автовыдачи", getattr(order, "id", "?"))
 
+
+    def _maybe_after_payment(self, order: Any) -> None:
+        """Своё сообщение после оплаты. По умолчанию ВЫКЛЮЧЕНО: у продавца
+        оно обычно уже настроено в самом лоте на FunPay, дублировать нельзя."""
+        if not self.config.module_enabled("after_payment_message"):
+            return
+        order_id = getattr(order, "id", None)
+        chat_id = getattr(order, "chat_id", None)
+        if chat_id is None or self.account is None:
+            return
+        if order_id is not None and self.state.is_paid_message_sent(order_id):
+            return
+        text_template = self.config.template("after_payment")
+        if not text_template:
+            return
+        try:
+            self.send_to_buyer(chat_id, templates.render(text_template, {
+                "username": getattr(order, "buyer_username", "") or "",
+                "buyer_id": getattr(order, "buyer_id", "") or "",
+                "order_id": order_id or "",
+                "lot_name": order_title(order),
+                "price": getattr(order, "price", getattr(order, "sum", "")),
+                "currency": getattr(order, "currency", "") or "",
+                "chat_id": chat_id,
+                "seller": str(getattr(self.account, "username", "") or ""),
+            }))
+            if order_id is not None:
+                self.state.mark_paid_message_sent(order_id)
+        except Exception:
+            logger.exception("Сообщение после оплаты по заказу %s не ушло",
+                             order_id)
+
+    def _is_seller_message(self, message: Any) -> bool:
+        author_id = getattr(message, "author_id", None)
+        my_id = getattr(self.account, "id", None)
+        if author_id is not None and my_id is not None:
+            try:
+                return int(author_id) == int(my_id)
+            except (TypeError, ValueError):
+                pass
+        author = str(getattr(message, "author", "") or "").casefold()
+        me = str(getattr(self.account, "username", "") or "").casefold()
+        return bool(author and me and author == me)
+
+    def _maybe_seller_done_command(self, message: Any) -> bool:
+        """Продавец написал /готово в чат -> шаблон «Заказ выполнен» туда же.
+
+        Только свои сообщения, точное совпадение команды (если не выключено
+        в настройках), защита от петли (by_bot и сам шаблон не триггерят)
+        и от дублей по id сообщения. True — команда обработана.
+        """
+        if not self.config.module_enabled("seller_done_command"):
+            return False
+        if getattr(message, "by_bot", False):
+            return False
+        if not self._is_seller_message(message):
+            return False
+        text = str(getattr(message, "text", "") or "").strip()
+        if not text:
+            return False
+        commands = self.config.seller_done_commands()
+        exact = bool(self.config.section("seller_commands").get("exact", True))
+        lowered = text.casefold()
+        matched = lowered in commands
+        if not matched and not exact:
+            matched = any(lowered == cmd or lowered.startswith(cmd + " ")
+                          or lowered.startswith(cmd + "\n")
+                          for cmd in commands)
+        if not matched:
+            return False
+        chat_id = getattr(message, "chat_id", None)
+        if chat_id is None or self.account is None:
+            return False
+        message_id = getattr(message, "id", None)
+        if message_id is not None and self.state.is_seller_command_seen(message_id):
+            return True  # дубль события: второй раз не шлём
+        text_template = self.config.template("order_done")
+        if not text_template or text_template.strip().casefold() == lowered:
+            return False  # антипетля: шаблон не равен команде
+        chat_name = str(getattr(message, "chat_name", "") or "")
+        me = str(getattr(self.account, "username", "") or "")
+        username = chat_name if chat_name.casefold() != me.casefold() else ""
+        try:
+            self.send_to_buyer(chat_id, templates.render(text_template, {
+                "username": username,
+                "chat_id": chat_id,
+                "chat_name": username,
+                "seller": me,
+                "message_text": text,
+            }))
+        except Exception:
+            logger.exception("Шаблон «Заказ выполнен» не отправился в чат %s",
+                             chat_id)
+            return True
+        if message_id is not None:
+            self.state.mark_seller_command_seen(message_id)
+        logger.info("Команда продавца %r в чате %s: шаблон отправлен",
+                    text, chat_id)
+        if self.config.notification_enabled("command"):
+            self.notify(
+                f"✅ Команда «{html.escape(text)}» в чате с "
+                f"{html.escape(username or 'покупателем')}: сообщение "
+                "«Заказ выполнен» отправлено.",
+                funpay_chat_id=chat_id, kind="command")
+        return True
 
     def _maybe_thank_you(self, order: Any) -> None:
         if not self.config.module_enabled("thank_you"):
@@ -514,7 +622,10 @@ class EventHandler:
             return
         if order_id is not None and self.state.is_order_confirmed(order_id):
             return
-        text_template = self.config.template("thank_you")
+        # Отдельный шаблон «спасибо + отзыв»; thank_you — только фолбэк,
+        # если order_confirm стёрли, чтобы не было дубля с автовыдачей.
+        text_template = (self.config.template("order_confirm")
+                         or self.config.template("thank_you"))
         if not text_template:
             return
         if self.blacklist_blocks(
@@ -566,10 +677,13 @@ class EventHandler:
 
     # --- сообщения -------------------------------------------------------------
     def on_new_message(self, message: Any) -> None:
+        # Команда продавца (/готово) — до пропуска своих сообщений.
+        if self._maybe_seller_done_command(message):
+            return
         author_id = getattr(message, "author_id", None)
         my_id = getattr(self.account, "id", None)
         if author_id is not None and my_id is not None and int(author_id) == int(my_id):
-            return  # свои сообщения не обрабатываем
+            return  # остальные свои сообщения не обрабатываем
         if getattr(message, "by_bot", False):
             return
         msg_type = _enum_name(getattr(message, "type", None))
@@ -700,6 +814,11 @@ class FunPayEngine:
         self._raise_backoff_until: float = 0.0
         self._raise_failures: int = 0
         self._sleep = time.sleep
+        # Кэш своих лотов (включая деактивированные) и фоновый скан игр.
+        self.lots_cache = LotsCache(self.base_dir / "storage" / "lots_cache.json")
+        self._scan_thread: threading.Thread | None = None
+        self._scan_stop = threading.Event()
+        self._scan_lock = threading.Lock()
 
     @property
     def username(self) -> str:
@@ -747,6 +866,7 @@ class FunPayEngine:
         При перезапуске создаётся новый Account+Runner.
         """
         self._stop.set()
+        self._scan_stop.set()
         self.running = False
         if self.runner is not None:
             try:
@@ -842,71 +962,57 @@ class FunPayEngine:
 
     def refresh_lots_cache(self, now: float | None = None,
                            force: bool = False) -> dict[int, bool]:
-        """Какие категории содержат мои лоты. Кэш на cache_ttl_seconds.
+        """Какие категории содержат мои лоты — для поднятия.
 
-        Раньше каждая проверка поднятия обходила все подкатегории всех
-        категорий и дёргала trade-страницы — FunPay отвечал 429. Теперь:
-        сначала пробуем один запрос профиля со своими лотами; если API его
-        не отдаёт, старый обход делается не чаще раза в TTL, а результат
-        кэшируется. При 429 — глобальный бэкофф, кэш не сбрасывается.
+        Источники: персистентный кэш скана лотов (включая деактивированные)
+        и один запрос профиля (активные), не чаще TTL. Полный обход
+        trade-страниц отсюда НЕ запускается: раньше именно он долбил
+        lots/*/trade и ловил 429. Скан всех игр — отдельная фоновая задача
+        из раздела «Мои лоты» с паузами и бэкоффом.
         """
         now = time.time() if now is None else now
         ttl = int(self.config.section("raise").get("cache_ttl_seconds") or 21600)
         if (not force and self._category_has_lots
                 and now - self._lots_cache_at < ttl):
             return self._category_has_lots
-        if self.account is None:
-            return self._category_has_lots
-        categories = list(getattr(self.account, "categories", []) or [])
-        for category in categories:
-            self._category_names[int(category.id)] = str(
-                getattr(category, "name", category.id))
-        # Карта подкатегория -> категория из каталога (без trade-страниц).
-        sub_to_category: dict[int, int] = {}
+        categories = list(getattr(self.account, "categories", []) or []) \
+            if self.account is not None else []
         for category in categories:
             try:
-                for sub in category.get_subcategories():
-                    if _enum_name(getattr(sub, "type", None)) == "CURRENCY":
-                        continue
-                    sub_to_category[int(sub.id)] = int(category.id)
-            except Exception:
+                self._category_names[int(category.id)] = str(
+                    getattr(category, "name", category.id))
+            except (TypeError, ValueError):
                 continue
-        has_lots: dict[int, bool] = {int(c.id): False for c in categories}
-        try:
-            lots = self.my_lots()
-        except Exception as exc:  # noqa: BLE001
-            if self._is_rate_limit(exc):
-                self._note_rate_limit(now)
-                return self._category_has_lots
-            lots = None
-        if lots is not None:
-            for lot in lots:
-                subcategory = getattr(lot, "subcategory", None)
-                category = getattr(subcategory, "category", None)
-                category_id = getattr(category, "id", None)
-                if category_id is None and subcategory is not None:
-                    category_id = sub_to_category.get(int(subcategory.id))
-                if category_id is not None:
-                    has_lots[int(category_id)] = True
-                    if getattr(category, "name", None):
-                        self._category_names[int(category_id)] = str(category.name)
-            self._category_has_lots = has_lots
-            self._lots_cache_at = now
-            return has_lots
-        # Фолбэк: старый обход подкатегорий, но результат кэшируется на TTL,
-        # а при 429 останавливаемся и уходим в бэкофф, не долбя дальше.
-        for sub_id, category_id in sub_to_category.items():
-            if has_lots.get(category_id):
-                continue
+        has_lots: dict[int, bool] = {int(c.id): False for c in categories
+                                     if str(getattr(c, "id", "")).isdigit()}
+        # Кэш скана: игры, где лоты уже найдены (в т.ч. деактивированные).
+        for category_id, name in self.lots_cache.categories_with_lots().items():
+            has_lots[category_id] = True
+            self._category_names.setdefault(category_id, name)
+        if self.account is not None:
             try:
-                lots = self.account.get_my_subcategory_lots(sub_id)
+                profile_lots = self.my_lots()
             except Exception as exc:  # noqa: BLE001
                 if self._is_rate_limit(exc):
                     self._note_rate_limit(now)
-                    return self._category_has_lots
-                continue
-            if lots:
-                has_lots[category_id] = True
+                else:
+                    logger.debug("Профиль лотов не прочитался: %s", exc)
+                profile_lots = None
+            if profile_lots:
+                entries = []
+                for lot in profile_lots:
+                    try:
+                        entry = lot_to_dict(lot, source="profile", now=now)
+                    except Exception:
+                        continue
+                    entries.append(entry)
+                    if entry.get("category_id") is not None:
+                        has_lots[int(entry["category_id"])] = True
+                        if entry.get("category_name"):
+                            self._category_names[int(entry["category_id"])] = \
+                                entry["category_name"]
+                if entries:
+                    self.lots_cache.upsert_lots(entries)
         self._category_has_lots = has_lots
         self._lots_cache_at = now
         return has_lots
@@ -1006,11 +1112,161 @@ class FunPayEngine:
         return None
 
     def my_lots(self) -> list[Any]:
-        """Лоты продавца для выбора в Telegram-панели."""
+        """Активные лоты из профиля (деактивированных тут нет — см. кэш)."""
         if self.account is None:
             return []
         profile = self.account.get_user(int(self.account.id))
         return list(profile.get_lots())
+
+    def cached_games(self) -> list[dict[str, Any]]:
+        return self.lots_cache.games()
+
+    def cached_lots(self) -> list[dict[str, Any]]:
+        return self.lots_cache.all_lots()
+
+    def my_lots_for_picker(self) -> list[Any]:
+        """Лоты для правила автовыдачи: кэш скана (включая деактивированные)
+        + активные из профиля. Объекты с атрибутами, как лоты FunPayAPI."""
+        merged: dict[str, dict[str, Any]] = {
+            str(e["id"]): e for e in self.lots_cache.all_lots()}
+        if self.account is not None:
+            try:
+                entries = [lot_to_dict(lot, source="profile")
+                           for lot in self.my_lots()]
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Профиль для выбора лота не прочитался: %s", exc)
+                entries = []
+            if entries:
+                self.lots_cache.upsert_lots(entries)
+                for entry in entries:
+                    merged[str(entry["id"])] = {
+                        **merged.get(str(entry["id"]), {}), **entry}
+        lots = [lot_namespace(e) for e in merged.values()]
+        return sorted(lots, key=lambda lot: (
+            not lot.active, str(lot.subcategory.category.name or ""),
+            str(lot.description or "")))
+
+    # --- фоновый скан всех игр ---------------------------------------------------
+    @property
+    def lots_scan_running(self) -> bool:
+        return bool(self._scan_thread and self._scan_thread.is_alive())
+
+    def lots_scan_status(self) -> dict[str, Any]:
+        status = self.lots_cache.scan_state
+        if status.get("state") == "running" and not self.lots_scan_running:
+            status = {**status, "state": "stopped",
+                      "message": "Скан был прерван (перезапуск), можно продолжить."}
+        status["running"] = self.lots_scan_running
+        status["cached_lots"] = len(self.lots_cache.all_lots())
+        status["checked_total"] = len(self.lots_cache.checked())
+        return status
+
+    def _sales_priority(self) -> tuple[set[int], set[int]]:
+        """Подкатегории/игры из недавних продаж — сканировать первыми."""
+        sub_ids: set[int] = set()
+        cat_ids: set[int] = set()
+        if self.account is None:
+            return sub_ids, cat_ids
+        orders: list[Any] = []
+        subcategories: dict[str, Any] = {}
+        try:
+            result = self.account.get_sales()
+            if isinstance(result, tuple):
+                if len(result) > 1 and result[1]:
+                    orders = list(result[1])
+                if len(result) > 3 and isinstance(result[3], dict):
+                    subcategories = result[3]
+            elif result:
+                orders = list(result)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_sales для приоритета скана не удался: %s", exc)
+            try:
+                result = self.account.get_sells()
+                orders = list(result[1]) if isinstance(result, tuple) \
+                    and len(result) > 1 else list(result or [])
+            except Exception:
+                orders = []
+        for sub in subcategories.values():
+            if getattr(sub, "id", None) is not None:
+                sub_ids.add(int(sub.id))
+            category = getattr(sub, "category", None)
+            if category is not None and getattr(category, "id", None) is not None:
+                cat_ids.add(int(category.id))
+        for order in orders:
+            sub = getattr(order, "subcategory", None)
+            if sub is not None and getattr(sub, "id", None) is not None:
+                sub_ids.add(int(sub.id))
+                category = getattr(sub, "category", None)
+                if category is not None and getattr(category, "id", None) is not None:
+                    cat_ids.add(int(category.id))
+        return sub_ids, cat_ids
+
+    def start_lots_scan(self, progress: Callable[[dict[str, Any]], None] | None = None,
+                        only_category_id: int | None = None,
+                        force: bool = False) -> tuple[bool, str]:
+        """Запустить фоновый скан. only_category_id — быстро обновить одну игру."""
+        if self.account is None:
+            return False, "FunPay не подключён."
+        with self._scan_lock:
+            if self.lots_scan_running:
+                return False, "Скан лотов уже идёт."
+            self._scan_stop = threading.Event()
+            stop_event = self._scan_stop
+
+            def _work() -> None:
+                try:
+                    self._run_lots_scan(progress, only_category_id, force,
+                                        stop_event)
+                except Exception:
+                    logger.exception("Скан лотов упал")
+                    self.lots_cache.set_scan_state(
+                        state="stopped", message="Скан упал, можно продолжить.")
+
+            self._scan_thread = threading.Thread(
+                target=_work, name="spacefunpay-lots-scan", daemon=True)
+            self._scan_thread.start()
+        return True, "Скан запущен."
+
+    def _run_lots_scan(self, progress, only_category_id, force, stop_event):
+        account = self.account
+        entries = catalog_entries(account)
+        if only_category_id is not None:
+            entries = [e for e in entries
+                       if e["category_id"] == int(only_category_id)]
+            ordered = order_entries(entries, self.lots_cache)
+            resume_since = None
+        else:
+            sales_subs, sales_cats = self._sales_priority()
+            previous = self.lots_cache.scan_state
+            resume_since = None
+            if (not force and previous.get("state") in ("stopped", "running")
+                    and previous.get("started_at")):
+                # Возобновление прерванного скана: проверенное в нём пропускаем.
+                resume_since = float(previous["started_at"])
+            ordered = order_entries(entries, self.lots_cache, sales_subs,
+                                    sales_cats, resume_since=resume_since)
+        try:
+            raw_delay = self.config.section("lots_scan").get("delay_seconds")
+            delay = float(6 if raw_delay is None else raw_delay)
+        except (TypeError, ValueError):
+            delay = 6.0
+        scanner = LotsScanner(
+            account, self.lots_cache, delay_seconds=delay,
+            is_rate_limit=self._is_rate_limit, progress=progress,
+            stop_event=stop_event)
+        status = scanner.run(ordered)
+        # Поднятие сразу подхватит найденные категории.
+        self._lots_cache_at = 0.0
+        logger.info("Скан лотов: %s, проверено %s, лотов в кэше %s",
+                    status.get("state"), scanner.checked_count,
+                    len(self.lots_cache.all_lots()))
+        return status
+
+    def stop_lots_scan(self) -> bool:
+        if not self.lots_scan_running:
+            return False
+        self._scan_stop.set()
+        return True
 
     # --- лоты, баланс, возвраты, чаты (для панели) --------------------------------
     def lot_fields(self, lot_id: int) -> Any:
@@ -1026,6 +1282,7 @@ class FunPayEngine:
         fields = self.lot_fields(lot_id)
         fields.active = bool(active)
         self._save_lot_fields(fields)
+        self.lots_cache.update_lot(lot_id, active=bool(active))
 
     def set_lot_price(self, lot_id: int, price: float) -> None:
         fields = self.lot_fields(lot_id)
@@ -1033,6 +1290,7 @@ class FunPayEngine:
             raise RuntimeError("FunPayAPI не отдаёт цену лота для редактирования.")
         fields.price = float(price)
         self._save_lot_fields(fields)
+        self.lots_cache.update_lot(lot_id, price=float(price))
 
     def set_lot_amount(self, lot_id: int, amount: int) -> None:
         fields = self.lot_fields(lot_id)
@@ -1040,6 +1298,7 @@ class FunPayEngine:
             raise RuntimeError("FunPayAPI не отдаёт количество лота для редактирования.")
         fields.amount = int(amount)
         self._save_lot_fields(fields)
+        self.lots_cache.update_lot(lot_id, amount=int(amount))
 
     def balance_text(self) -> str:
         """Баланс аккаунта текстом или пустая строка, если API не отдаёт."""

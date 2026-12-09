@@ -30,6 +30,7 @@ class OldTopicsBase(unittest.TestCase):
             self.base, self.config, engine=self.engine,
             main_bot_getter=lambda: self.main_bot,
             bot_factory=lambda token: FakeBot("sync_bot", 2))
+        self.sync.batch_delay = 0.05
         self.sync.load()
         self.sync.set_group(-100123)
 

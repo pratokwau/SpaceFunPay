@@ -46,6 +46,8 @@ class DeliveryRule:
     auto_restore: bool | None = None        # восстановление лота (None = глобально)
     auto_deactivate: bool | None = None     # деактивация при пустом складе (None = глобально)
     infinite: bool = False                  # выдача без файла: только текст, остаток ∞
+    photo_id: int | None = None             # фото FunPay (photo<номер>): уходит
+    # покупателю при выдаче, как $photo=<id> в шаблоне
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "DeliveryRule":
@@ -75,6 +77,7 @@ class DeliveryRule:
             auto_deactivate=(None if data.get("auto_deactivate") is None
                              else bool(data.get("auto_deactivate"))),
             infinite=bool(data.get("infinite", False)),
+            photo_id=_int_or_none(data.get("photo_id")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -93,6 +96,7 @@ class DeliveryRule:
             "auto_restore": self.auto_restore,
             "auto_deactivate": self.auto_deactivate,
             "infinite": self.infinite,
+            "photo_id": self.photo_id,
         }
 
     def matches(self, order: Any) -> bool:
@@ -181,6 +185,13 @@ class DeliveryService:
             "seller": seller,
         }
 
+    def _with_photo(self, rule: DeliveryRule, text: str) -> str:
+        """Фото правила — покупателю при выдаче (как $photo=<id>)."""
+        if rule.photo_id and f"$photo={rule.photo_id}" not in text:
+            return f"{text}\n$photo={rule.photo_id}" if text.strip() \
+                else f"$photo={rule.photo_id}"
+        return text
+
     def deliver(
         self,
         order: Any,
@@ -202,7 +213,8 @@ class DeliveryService:
         stock = self.stock_for(rule)
         if rule.infinite:
             goods = []
-            text = templates.render(rule.template, self.template_values(order, goods, seller))
+            text = self._with_photo(rule, templates.render(
+                rule.template, self.template_values(order, goods, seller)))
             try:
                 send_message(order.chat_id, text)
             except Exception:
@@ -231,7 +243,8 @@ class DeliveryService:
             return DeliveryResult(status="out_of_stock", rule=rule,
                                   message_text=text, remaining=stock.count())
 
-        text = templates.render(rule.template, self.template_values(order, goods, seller))
+        text = self._with_photo(rule, templates.render(
+            rule.template, self.template_values(order, goods, seller)))
         try:
             send_message(order.chat_id, text)
         except Exception:

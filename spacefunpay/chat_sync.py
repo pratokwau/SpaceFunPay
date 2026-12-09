@@ -30,19 +30,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import GITHUB_SHORT, GITHUB_URL, PROJECT_NAME, templates
+from . import (
+    GITHUB_SHORT,
+    GITHUB_URL,
+    MAIN_BOT_DESCRIPTION,
+    MAIN_BOT_SHORT_DESCRIPTION,
+    PROJECT_NAME,
+    templates,
+)
 
 logger = logging.getLogger("spacefunpay.chat_sync")
 
 OLD_PLUGIN_UUID = "745ed27e-3196-47c3-9483-e382c09fd2d8"
 SPECIAL_SYMBOL = "⁢"  # невидимый маркер заготовок/эха старого плагина
 
-SYNC_BOT_SHORT_DESCRIPTION = (
-    f"🪐 {PROJECT_NAME} · синхронизация чатов FunPay · {GITHUB_SHORT}")
-SYNC_BOT_DESCRIPTION = (
-    f"🪐 {PROJECT_NAME} — синхронизация чатов FunPay с Telegram.\n"
-    "Бот синхронизации чатов.\n\n"
-    f"GitHub: {GITHUB_URL}")
+# У доп-ботов синхронизации то же описание, что у головного бота:
+# название проекта + GitHub, short и полное совпадают дословно.
+SYNC_BOT_SHORT_DESCRIPTION = MAIN_BOT_SHORT_DESCRIPTION
+SYNC_BOT_DESCRIPTION = MAIN_BOT_DESCRIPTION
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
@@ -53,7 +58,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "mono": False,            # моноширинный шрифт сообщений
     "buyer_viewing": True,    # «покупатель смотрит»
     "edit_topic": True,       # название/иконка темы по статистике
-    "templates": False,       # клавиатура заготовок в темах
     "self_notify": True,      # уведомление о своих сообщениях
     "tag_admins_on_reply": False,  # @ админам при сообщении покупателя
 }
@@ -65,12 +69,11 @@ SETTING_TITLES = {
     "mono": "Моноширинный шрифт",
     "edit_topic": "Изменять название и иконку темы",
     "buyer_viewing": "«Покупатель смотрит»",
-    "templates": "Заготовки ответов (клавиатура)",
     "self_notify": "Уведомление при сообщении от меня",
     "tag_admins_on_reply": "@ админам при сообщении покупателя",
 }
 
-TOPIC_COMMANDS = ("watch", "history", "full_history", "templates", "link")
+TOPIC_COMMANDS = ("watch", "history", "full_history", "link")
 GROUP_COMMANDS = ("setup_sync_chat", "delete_sync_chat", "sync_chats")
 
 _TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
@@ -185,6 +188,11 @@ class ChatSyncService:
         self.sync_status: dict[str, Any] = {"state": "idle"}
         self._bots_ready = threading.Event()
         self._sleep = time.sleep
+        # Батчинг исходящих из темы: несколько сообщений подряд за пару
+        # секунд уходят покупателю одним сообщением FunPay (части через
+        # пустую строку), подтверждение в теме показывает итог.
+        self.batch_delay = 2.5
+        self._batches: dict[str, dict[str, Any]] = {}
 
     # --- жизненный цикл -----------------------------------------------------
     @staticmethod
@@ -346,7 +354,10 @@ class ChatSyncService:
 
     @staticmethod
     def _ensure_bot_descriptions(bot: Any) -> None:
-        """Описания доп-ботов: название проекта + ссылка на GitHub."""
+        """Описания доп-ботов — те же, что у головного бота.
+
+        Ставятся при инициализации каждого доп-бота (старт/обновление),
+        только если текущие отличаются."""
         try:
             current = ""
             getter = getattr(bot, "get_my_short_description", None)
@@ -486,30 +497,9 @@ class ChatSyncService:
                                    method, type(exc).__name__)
         raise last_error or RuntimeError("Отправка в группу не удалась.")
 
-    def _templates_markup(self) -> Any:
-        if not self.settings.get("templates"):
-            return None
-        templates_list = [str(t) for t in
-                          self.config.data.get("reply_templates") or []]
-        if not templates_list:
-            return None
-        try:
-            from telebot import types
-
-            markup = types.ReplyKeyboardMarkup(
-                resize_keyboard=True, row_width=1)
-            for index, text in enumerate(templates_list, start=1):
-                markup.add(types.KeyboardButton(
-                    f"{SPECIAL_SYMBOL}{index}){SPECIAL_SYMBOL} {text}"[:120]))
-            return markup
-        except Exception:  # noqa: BLE001
-            return None
-
     def _send_to_topic(self, thread_id: int, text: str,
                        disable_notification: bool = False,
                        reply_markup: Any = None) -> Any:
-        if reply_markup is None:
-            reply_markup = self._templates_markup()
         return self._call_group(
             "send_message", self.group_id, text[:4096],
             message_thread_id=thread_id, reply_markup=reply_markup,
@@ -586,7 +576,7 @@ class ChatSyncService:
                     f"<a href='https://funpay.com/orders/?seller="
                     f"{_esc(name)}'>Покупки</a>\n\n"
                     "Ответ в этой теме уйдёт покупателю в FunPay. "
-                    "Команды: /watch, /history, /full_history, /templates")
+                    "Команды: /watch, /history, /full_history")
                 self._send_to_topic(thread_id, intro)
             except Exception:  # noqa: BLE001
                 logger.debug("Приветствие темы чата %s не ушло", key,
@@ -1023,6 +1013,11 @@ class ChatSyncService:
     def shutdown(self) -> None:
         """Быстрая остановка: пул не держит процесс при SIGTERM."""
         self._sync_stop.set()
+        # Неотправленные батчи из тем не теряем: шлём сразу, синхронно.
+        with self._lock:
+            keys = list(self._batches)
+        for key in keys:
+            self._flush_batch_now(key)
         for pool in (self._pool, self._outgoing_pool):
             try:
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -1312,22 +1307,8 @@ class ChatSyncService:
         elif data == "sync:setup_no" and message is not None:
             self._edit_group_message(message, "Отменено.")
         elif data.startswith("sync:tpl:"):
-            parts = data.split(":")
-            if len(parts) == 4 and parts[3].isdigit():
-                funpay_chat_id, index = parts[2], int(parts[3])
-                templates_list = [str(t) for t in
-                                  self.config.data.get("reply_templates")
-                                  or []]
-                if 0 <= index < len(templates_list):
-                    text = templates.render(templates_list[index], {
-                        "username": self._chat_names.get(funpay_chat_id, ""),
-                        "chat_id": funpay_chat_id,
-                        "seller": getattr(self.engine, "username", ""),
-                    })
-                    self._submit_outgoing(
-                        funpay_chat_id,
-                        lambda: self._send_text_to_buyer(
-                            funpay_chat_id, text, message))
+            # «Заготовки ответов» убраны: старая кнопка ничего не шлёт.
+            pass
         return True
 
     def _edit_group_message(self, message: Any, text: str) -> None:
@@ -1373,9 +1354,11 @@ class ChatSyncService:
                     "seller": getattr(self.engine, "username", ""),
                     "message_text": stripped,
                 })
-                self._send_text_to_buyer(funpay_chat_id, rendered, message)
+                # Заготовка — часть батча: встанет вместо команды.
+                self._queue_text_to_buyer(funpay_chat_id, rendered, message)
                 return
         if stripped.startswith("/"):
+            self._flush_batch_now(funpay_chat_id)
             command = stripped.split()[0].lstrip("/").split("@")[0] \
                 .casefold()
             if command in TOPIC_COMMANDS:
@@ -1386,7 +1369,7 @@ class ChatSyncService:
                 self._reply(message, "❌ Неизвестная команда, покупателю "
                                      "она не отправлена. Команды темы: "
                                      "/watch, /history, /full_history, "
-                                     "/templates, /link и команды продавца "
+                                     "/link и команды продавца "
                                      "из /menu → 💬 Автоответы")
             return
         # Заготовка с reply-клавиатуры: «<невидимый>N)<невидимый> текст».
@@ -1399,19 +1382,22 @@ class ChatSyncService:
                 self._reply(message, "❌ Заготовка не распознана, "
                                      "покупателю ничего не отправлено.")
                 return
-            self._send_text_to_buyer(funpay_chat_id, parsed, message)
+            self._queue_text_to_buyer(funpay_chat_id, parsed, message)
             return
         photo = getattr(message, "photo", None)
         document = getattr(message, "document", None)
         sticker = getattr(message, "sticker", None)
         if photo or document or sticker:
+            # Фото/стикер идут отдельно; накопленный текст и подпись —
+            # одним сообщением перед картинкой, порядок сохранён.
             caption = str(getattr(message, "caption", "") or "")
             if caption:
-                self._send_text_to_buyer(funpay_chat_id, caption, message)
+                self._queue_text_to_buyer(funpay_chat_id, caption, message)
+            self._flush_batch_now(funpay_chat_id)
             self._send_image_to_buyer(message, funpay_chat_id)
             return
         if stripped:
-            self._send_text_to_buyer(funpay_chat_id, text, message)
+            self._queue_text_to_buyer(funpay_chat_id, text, message)
             return
         logger.warning("Синхронизация чатов: сообщение в теме чата %s не "
                        "отправлено — неподдерживаемый тип содержимого",
@@ -1434,8 +1420,56 @@ class ChatSyncService:
         rest = match.group(2).strip()
         return rest if rest and not rest.endswith("…") else None
 
+    def _queue_text_to_buyer(self, funpay_chat_id: Any, text: str,
+                             message: Any = None) -> None:
+        """Текст из темы в батч чата: дебаунс batch_delay секунд, потом
+        все части одним сообщением FunPay через пустую строку."""
+        key = str(funpay_chat_id)
+        with self._lock:
+            batch = self._batches.setdefault(key, {"parts": []})
+            batch["parts"].append((str(text), message))
+            timer = batch.get("timer")
+            if timer is not None:
+                timer.cancel()
+            timer = threading.Timer(self.batch_delay,
+                                    self._flush_batch, args=(key,))
+            timer.daemon = True
+            batch["timer"] = timer
+            timer.start()
+
+    def _pop_batch(self, key: str) -> tuple[str, Any] | None:
+        with self._lock:
+            batch = self._batches.pop(key, None)
+        if not batch or not batch.get("parts"):
+            return None
+        timer = batch.get("timer")
+        if timer is not None:
+            timer.cancel()
+        parts = batch["parts"]
+        combined = "\n\n".join(part for part, _ in parts)
+        return combined, parts[-1][1]
+
+    def _flush_batch(self, key: str) -> None:
+        popped = self._pop_batch(key)
+        if popped is None:
+            return
+        combined, message = popped
+        self._submit_outgoing(
+            key, lambda: self._send_text_to_buyer(
+                key, combined, message, confirm=True))
+
+    def _flush_batch_now(self, key: Any) -> None:
+        """Сразу отправить накопленный батч (перед фото/командой темы,
+        чтобы порядок сообщений покупателю не перемешался)."""
+        popped = self._pop_batch(str(key))
+        if popped is None:
+            return
+        combined, message = popped
+        self._send_text_to_buyer(str(key), combined, message, confirm=True)
+
     def _send_text_to_buyer(self, funpay_chat_id: Any, text: str,
-                            message: Any = None) -> bool:
+                            message: Any = None,
+                            confirm: bool = False) -> bool:
         handler = getattr(self.engine, "handler", None)
         if handler is None:
             logger.warning("Синхронизация чатов: сообщение в FunPay-чат %s "
@@ -1463,6 +1497,14 @@ class ChatSyncService:
         logger.info("Синхронизация чатов: сообщение из темы отправлено "
                     "покупателю в FunPay-чат %s (%s симв.)",
                     funpay_chat_id, len(str(text or "")))
+        if confirm and message is not None:
+            # Подтверждение в теме: видно, что именно ушло покупателю
+            # (команда-заготовка сама не уходит, уходит её текст).
+            shown = str(text or "")
+            if len(shown) > 3000:
+                shown = shown[:3000] + "…"
+            self._reply(message, "✅ Отправлено покупателю:\n\n"
+                                 f"{_esc(shown)}")
         return True
 
     def _send_image_to_buyer(self, message: Any,
@@ -1538,27 +1580,6 @@ class ChatSyncService:
             self._reply(message, text or
                         f"<b>Пользователь <code>{_esc(chat_name or funpay_chat_id)}"
                         "</code> ничего не смотрит.</b>")
-            return
-        if command == "templates":
-            templates_list = [str(t) for t in
-                              self.config.data.get("reply_templates") or []]
-            if not templates_list:
-                self._reply(message, "Заготовок пока нет: /menu → 💬 "
-                                     "Автоответы → 📝 Заготовки ответов.")
-                return
-            markup = None
-            try:
-                from telebot import types
-
-                markup = types.InlineKeyboardMarkup()
-                for index, text in enumerate(templates_list):
-                    markup.row(types.InlineKeyboardButton(
-                        f"📝 {text[:50]}",
-                        callback_data=f"sync:tpl:{funpay_chat_id}:{index}"))
-            except Exception:  # noqa: BLE001
-                markup = None
-            self._reply(message, "📝 Выберите заготовку — отправлю "
-                                 "покупателю:", markup)
             return
         # history / full_history
         limit = 25 if command == "history" else 200

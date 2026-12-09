@@ -21,6 +21,8 @@ from . import __version__, system_info as sysinfo, templates
 from .i18n import tr
 from .chat_sync import SETTING_TITLES as CHAT_SYNC_SETTING_TITLES
 from .lots import format_eta
+from .schedules import ACTIONS as SCHEDULE_ACTIONS
+from .schedules import Scheduler, format_spec, parse_schedule_input
 
 logger = logging.getLogger("spacefunpay.telegram")
 
@@ -294,34 +296,196 @@ class PanelExtraMixin:
                 self._show_blacklist(chat_id, message_id)
 
     # --- настройки и конфиг ---------------------------------------------------------------
+    def _scheduler(self) -> Scheduler:
+        native = getattr(self, "native", None)
+        if native is not None and getattr(native, "scheduler", None):
+            return native.scheduler
+        return Scheduler(self.config)
+
     def _show_settings(self, chat_id: int, message_id: int | None = None) -> None:
-        """Только общие настройки панели; функции настраиваются у себя."""
+        """«Настройки и система» одним разделом (1.9.2): общие настройки,
+        расписание фоновых действий, логи и управление процессом."""
         proxy = self.config.telegram_proxy
-        text = (
-            "🛠 <b>Настройки</b>\n\n"
-            f"Язык панели: {'русский' if self._lang() == 'ru' else 'English'}\n"
-            f"Прокси Telegram: {_esc(proxy or 'нет')}\n"
+        commit = ""
+        try:
+            current = self.updater.current_commit()
+            commit = current.describe() if current else ""
+        except Exception:
+            commit = ""
+        info = sysinfo.system_info(self.base_dir, __version__, commit)
+        lines = [
+            "🛠 <b>Настройки и система</b>", "",
+            f"Язык панели: {'русский' if self._lang() == 'ru' else 'English'}",
+            f"Прокси Telegram: {_esc(proxy or 'нет')}",
             f"Подпись сообщений покупателям: "
-            f"{_esc(self.config.data.get('watermark') or 'нет')}\n\n"
-            "Настройки каждой функции (приветствие, автовыдача, команды, "
-            "заказы и т.д.) живут в её собственном разделе главного меню."
-        )
+            f"{_esc(self.config.data.get('watermark') or 'нет')}",
+            "",
+            f"SpaceFunPay {info['version']}"
+            + (f" · коммит <code>{_esc(info['commit'])}</code>"
+               if info["commit"] else ""),
+            f"FunPay: {'🟢 ' + _esc(self.engine.username) if self.engine.running else '🔴 не подключён'}",
+            f"Аптайм процесса: {sysinfo.format_uptime(info['process_uptime_seconds'])}",
+            f"Python {info['python']} · PID {info['pid']}",
+        ]
+        if info.get("process_rss"):
+            lines.append(f"Память бота: {info['process_rss']}")
+        if info.get("memory"):
+            lines.append(f"Память сервера: {info['memory']}")
+        if info.get("disk"):
+            lines.append(f"Диск: {info['disk']}")
+        if info.get("load_average"):
+            lines.append(f"Нагрузка (1/5/15 мин): {info['load_average']}")
+        lines += ["",
+                  "Настройки каждой функции (приветствие, автовыдача, "
+                  "команды, заказы и т.д.) живут в её собственном "
+                  "разделе главного меню."]
         rows = [
+            [("⏰ Время", "set:time")],
             [("🌐 Язык панели", "set:lang"),
              ("🧦 Прокси Telegram", "set:tgproxy")],
             [("✍️ Подпись сообщений", "set:watermark")],
             [("⬇️ Экспорт конфига", "set:export"),
              ("⬆️ Импорт конфига", "set:import")],
             [("🗄 Бэкап", "set:backup"), ("ℹ️ О боте", "set:about")],
+            [("📜 Последние логи", "sys:logs"),
+             ("📄 Лог файлом", "sys:logs_file")],
+            [("♻️ Перезапустить бота", "sys:restart_confirm"),
+             ("⏹ Остановить бота", "sys:stop_confirm")],
             self._back_row(),
         ]
-        self._show(chat_id, text, rows, message_id)
+        self._show(chat_id, "\n".join(lines), rows, message_id)
+
+    # --- ⏰ Время: расписания фоновых действий ---------------------------------
+    def _show_time(self, chat_id: int,
+                   message_id: int | None = None) -> None:
+        scheduler = self._scheduler()
+        lines = ["⏰ <b>Время</b>", "",
+                 "Расписания всех периодических действий бота. "
+                 "Нажми действие, чтобы настроить: интервал "
+                 "(«каждые 12 часов») или время суток («23:59», "
+                 "московское). Применяется сразу, без рестарта.", ""]
+        rows = []
+        for key, action in SCHEDULE_ACTIONS.items():
+            spec = scheduler.get_spec(key)
+            lines.append(f"{action['title']}: {format_spec(spec)}"
+                         f" · следующий запуск: "
+                         f"{scheduler.next_run_label(key)}")
+            rows.append([(f"{action['title']} — {format_spec(spec)}",
+                          f"set:time:{key}")])
+        rows.append(self._back_row())
+        self._show(chat_id, "\n".join(lines), rows, message_id)
+
+    def _show_time_action(self, chat_id: int, key: str,
+                          message_id: int | None = None) -> None:
+        action = SCHEDULE_ACTIONS.get(key)
+        if action is None:
+            self._show_time(chat_id, message_id)
+            return
+        scheduler = self._scheduler()
+        spec = scheduler.get_spec(key)
+        note = ""
+        if key == "sbp_rates":
+            note = ("\nТа же настройка, что интервал проверки ставок "
+                    "СБП в разделе «📉 Демпинг цен»: изменишь здесь — "
+                    "там сразу то же значение, и наоборот.\n")
+        elif key == "demping":
+            note = ("\nТа же настройка, что интервал проверки цен в "
+                    "разделе «📉 Демпинг цен».\n")
+        elif key == "raise":
+            note = ("\nТа же настройка, что интервал проверки в "
+                    "разделе «⬆️ Поднятие лотов».\n")
+        elif key == "lots_scan":
+            note = ("\nПолный скан всех игр обновляет кэш своих лотов "
+                    "(как ручная сверка в «Мои лоты»). Скан долгий, "
+                    "интервал — не чаще раза в час.\n")
+        elif key == "backup":
+            note = ("\nБэкап придёт файлом в личку админу.\n")
+        rows = [
+            [("⏱ Интервал…", f"set:time_interval:{key}"),
+             ("🕐 Время суток…", f"set:time_daily:{key}")],
+        ]
+        presets = {
+            "lots_scan": [("Каждые 12 часов", 12 * 3600),
+                          ("Каждые 24 часа", 24 * 3600)],
+            "backup": [("Каждые 24 часа", 24 * 3600),
+                       ("Ежедневно в 23:59", None)],
+            "sbp_rates": [("Каждые 15 минут", 900),
+                          ("Каждый час", 3600)],
+            "demping": [("Каждую минуту", 60), ("Каждые 5 минут", 300)],
+            "raise": [("Каждые 5 минут", 300), ("Каждые 15 минут", 900)],
+            "trade_mode": [("Каждые 5 минут", 300),
+                           ("Каждые 15 минут", 900)],
+            "sras": [("Каждые 15 минут", 900), ("Каждый час", 3600)],
+        }.get(key, [])
+        preset_row = []
+        for label, seconds in presets:
+            if seconds is None:
+                preset_row.append((label, f"set:time_daily_preset:{key}"))
+            else:
+                preset_row.append((label, f"set:time_preset:{key}:{seconds}"))
+        if preset_row:
+            rows.append(preset_row)
+        if action["optional"]:
+            rows.append([("⬜ Выключить расписание", f"set:time_off:{key}")])
+        rows.append(self._back_row())
+        self._show(
+            chat_id,
+            f"⏰ <b>{action['title']}</b>\n\n"
+            f"Сейчас: {format_spec(spec)}\n"
+            f"Следующий запуск: {scheduler.next_run_label(key)}\n"
+            f"{note}\n"
+            "Интервал: «каждые 12 часов», «каждые 5 минут». "
+            "Время суток: «23:59» (можно несколько через запятую, "
+            "московское время).",
+            rows, message_id)
 
     def _callback_settings(self, data: str, chat_id: int, message_id: int,
                            user_id: int) -> None:
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else ""
-        if action == "lang":
+        if action == "time":
+            if len(parts) > 2 and parts[2] in SCHEDULE_ACTIONS:
+                self._show_time_action(chat_id, parts[2], message_id)
+            else:
+                self._show_time(chat_id, message_id)
+        elif action in ("time_interval", "time_daily") and len(parts) > 2:
+            key = parts[2]
+            title = SCHEDULE_ACTIONS.get(key, {}).get("title", key)
+            self._pending[user_id] = {
+                "action": "schedule_input", "data": {"key": key}}
+            if action == "time_interval":
+                prompt = (f"⏱ <b>{title}: интервал</b>\n\n"
+                          "Пришли интервал: «каждые 12 часов», "
+                          "«каждые 5 минут», «30 секунд». "
+                          "/cancel — отмена.")
+            else:
+                prompt = (f"🕐 <b>{title}: время суток</b>\n\n"
+                          "Пришли время по Москве: «23:59» или "
+                          "несколько через запятую «12:00, 23:59». "
+                          "/cancel — отмена.")
+            self._screen(chat_id, prompt,
+                         [[("⬅️ Отмена", f"set:time:{key}")]])
+        elif action == "time_preset" and len(parts) > 3:
+            key = parts[2]
+            self._scheduler().set_spec(
+                key, {"mode": "interval", "seconds": float(parts[3])})
+            self._note(chat_id, "⏰ Расписание сохранено.")
+            self._show_time_action(chat_id, key, message_id)
+        elif action == "time_daily_preset" and len(parts) > 2:
+            key = parts[2]
+            self._scheduler().set_spec(
+                key, {"mode": "daily", "times": ["23:59"]})
+            self._note(chat_id, "⏰ Расписание сохранено.")
+            self._show_time_action(chat_id, key, message_id)
+        elif action == "time_off" and len(parts) > 2:
+            key = parts[2]
+            try:
+                self._scheduler().set_spec(key, {"mode": "off"})
+                self._note(chat_id, "⏰ Расписание выключено.")
+            except ValueError as exc:
+                self._note(chat_id, f"❌ {_esc(exc)}")
+            self._show_time_action(chat_id, key, message_id)
+        elif action == "lang":
             self._show(chat_id, "🌐 Язык панели / Panel language",
                        [[("🇷🇺 Русский", "set:lang_ru"), ("🇬🇧 English", "set:lang_en")],
                         [("🇺🇦 Українська", "set:lang_uk")],
@@ -568,13 +732,52 @@ class PanelExtraMixin:
             "Сообщение после оплаты обычно уже настроено в самом лоте на "
             "FunPay и отправляется самим FunPay — бот его не дублирует. "
             "После подтверждения заказа (покупателем или поддержкой) бот "
-            "пишет «спасибо + отзыв», а если заказ не подтверждён — через "
-            "12 часов напоминает со ссылкой на заказ.",
+            "пишет «спасибо + отзыв», а если заказ не подтверждён — "
+            "напоминает со ссылкой на заказ. Текст и время каждого "
+            "сообщения настраиваются на его экране.",
             rows, message_id)
+
+    def _order_delay_label(self, key: str) -> str:
+        try:
+            minutes = float(self.config.section("order_messages")
+                            .get(key) or 0)
+        except (TypeError, ValueError):
+            minutes = 0.0
+        return "сразу" if minutes <= 0 else f"через {minutes:g} мин"
 
     def _callback_orders(self, data: str, chat_id: int,
                          message_id: int | None, user_id: int) -> None:
         action = data.split(":", 1)[1] if ":" in data else ""
+        if action.startswith("delay:"):
+            key = action.split(":", 1)[1]
+            back = ("ord:after_payment"
+                    if key == "after_payment_delay_minutes"
+                    else "ord:confirm_reply")
+            self._pending[user_id] = {
+                "action": "order_delay",
+                "data": {"key": key, "back": back}}
+            self._screen(
+                chat_id,
+                "⏰ <b>Задержка сообщения</b>\n\n"
+                f"Сейчас: {self._order_delay_label(key)}.\n"
+                "Пришли время: «30 минут», «2 часа» или «сразу» "
+                "(голое число — минуты). Применяется без рестарта. "
+                "/cancel — отмена.",
+                [[("Сразу", f"ord:delay_set:{key}:0"),
+                  ("15 мин", f"ord:delay_set:{key}:15"),
+                  ("1 час", f"ord:delay_set:{key}:60")],
+                 [("⬅️ Отмена", back)]])
+            return
+        if action.startswith("delay_set:"):
+            _a, key, minutes = action.split(":", 2)
+            self.config.section("order_messages")[key] = float(minutes)
+            self.config.save()
+            self._pending.pop(user_id, None)
+            back = ("ord:after_payment"
+                    if key == "after_payment_delay_minutes"
+                    else "ord:confirm_reply")
+            self._callback_orders(back, chat_id, message_id, user_id)
+            return
         if action == "after_payment":
             enabled = self.config.module_enabled("after_payment_message")
             self._show(
@@ -588,7 +791,9 @@ class PanelExtraMixin:
                 f"<b>Текст:</b>\n<code>{_esc(self.config.template('after_payment'))}</code>",
                 [[(f"{'✅' if enabled else '⬜'} Своё сообщение после оплаты",
                    "mod:after_payment_message")],
-                 [("✏️ Текст", "tpl:edit:after_payment")],
+                 [("✏️ Текст", "tpl:edit:after_payment"),
+                  (f"⏰ Задержка: {self._order_delay_label('after_payment_delay_minutes')}",
+                   "ord:delay:after_payment_delay_minutes")],
                  [("⬅️ Назад", "menu:orders")]], message_id)
         elif action == "confirm_reply":
             enabled = self.config.module_enabled("order_confirm_reply")
@@ -601,7 +806,9 @@ class PanelExtraMixin:
                 f"<b>Текст:</b>\n<code>{_esc(self.config.template('order_confirm'))}</code>",
                 [[(f"{'✅' if enabled else '⬜'} После подтверждения",
                    "mod:order_confirm_reply")],
-                 [("✏️ Текст", "tpl:edit:order_confirm")],
+                 [("✏️ Текст", "tpl:edit:order_confirm"),
+                  (f"⏰ Задержка: {self._order_delay_label('confirm_delay_minutes')}",
+                   "ord:delay:confirm_delay_minutes")],
                  [("⬅️ Назад", "menu:orders")]], message_id)
         elif action == "review_reply":
             self._show_review_reply(chat_id, message_id)
@@ -710,37 +917,8 @@ class PanelExtraMixin:
 
     # --- система и логи ---------------------------------------------------------------------------
     def _show_system(self, chat_id: int, message_id: int | None = None) -> None:
-        commit = ""
-        try:
-            current = self.updater.current_commit()
-            commit = current.describe() if current else ""
-        except Exception:
-            commit = ""
-        info = sysinfo.system_info(self.base_dir, __version__, commit)
-        lines = [
-            "🖥 <b>Система</b>", "",
-            f"SpaceFunPay {info['version']}"
-            + (f" · коммит <code>{_esc(info['commit'])}</code>" if info["commit"] else ""),
-            f"FunPay: {'🟢 ' + _esc(self.engine.username) if self.engine.running else '🔴 не подключён'}",
-            f"Аптайм процесса: {sysinfo.format_uptime(info['process_uptime_seconds'])}",
-            f"Python {info['python']} · PID {info['pid']}",
-        ]
-        if info.get("process_rss"):
-            lines.append(f"Память бота: {info['process_rss']}")
-        if info.get("memory"):
-            lines.append(f"Память сервера: {info['memory']}")
-        if info.get("disk"):
-            lines.append(f"Диск: {info['disk']}")
-        if info.get("load_average"):
-            lines.append(f"Нагрузка (1/5/15 мин): {info['load_average']}")
-        rows = [
-            [("📜 Последние логи", "sys:logs"),
-             ("📄 Лог файлом", "sys:logs_file")],
-            [("♻️ Перезапустить бота", "sys:restart_confirm"),
-             ("⏹ Остановить бота", "sys:stop_confirm")],
-            self._back_row(),
-        ]
-        self._show(chat_id, "\n".join(lines), rows, message_id)
+        # «Система и логи» объединена с настройками в один раздел.
+        self._show_settings(chat_id, message_id)
 
     def _secrets_for_redaction(self) -> list[str]:
         secrets = [self.config.golden_key, self.config.telegram_token]
@@ -761,7 +939,7 @@ class PanelExtraMixin:
                 text = "…" + text[-3500:]
             self._show(chat_id, f"📜 <b>Последние логи</b>\n\n<code>{_esc(text)}</code>",
                        [[("📄 Лог файлом", "sys:logs_file")],
-                        [("⬅️ Назад", "menu:system")]], message_id)
+                        [("⬅️ Назад", "menu:settings")]], message_id)
         elif action == "logs_file":
             text = sysinfo.tail_log(self.base_dir, 500, self._secrets_for_redaction())
             self._send_document(chat_id, "spacefunpay.log",
@@ -772,7 +950,7 @@ class PanelExtraMixin:
         elif action == "restart_confirm":
             self._show(chat_id, "♻️ <b>Перезапустить бота?</b>\nНастройки и товары сохранятся.",
                        [[("✅ Да, перезапустить", "sys:restart"),
-                         ("⬅️ Отмена", "menu:system")]], message_id)
+                         ("⬅️ Отмена", "menu:settings")]], message_id)
         elif action == "restart":
             current = self.updater.current_commit()
             commit = current.sha if current else ""
@@ -786,7 +964,7 @@ class PanelExtraMixin:
                        "Поднять бота обратно можно только на сервере "
                        "(systemctl start spacefunpay) или повторной установкой.",
                        [[("⏹ Да, остановить", "sys:stop"),
-                         ("⬅️ Отмена", "menu:system")]], message_id)
+                         ("⬅️ Отмена", "menu:settings")]], message_id)
         elif action == "stop":
             self._show(chat_id, "⏹ Останавливаюсь. До связи!")
             stop = getattr(self, "on_stop", None)
@@ -1129,6 +1307,8 @@ class PanelExtraMixin:
             [(f"⏱ Интервал: {interval_label}", "nat:demp_interval"),
              (f"🔔 Уведомл.: {'вкл' if cfg.get('notify_admin') else 'выкл'}",
               "nat:price_notify")],
+            [(f"📊 Ставки СБП: {format_spec(self._scheduler().get_spec('sbp_rates'))}",
+              "nat:demp_sbp_interval")],
             [("Режим: уведомления" + (" ✅" if cfg.get("mode") != "auto" else ""),
               "nat:price_mode:notify"),
              ("Режим: автоцены" + (" ✅" if cfg.get("mode") == "auto" else ""),
@@ -1163,13 +1343,17 @@ class PanelExtraMixin:
             "📉 <b>Демпинг цен</b>\n\n"
             f"{'✅ Состояние: включён' if cfg.get('enabled') else '⬜ Состояние: выключен'}\n"
             f"🎛 Режим: {mode}\n"
-            f"⏱ Интервал проверки: {interval_label}\n"
+            f"⏱ Проверка цен: "
+            f"{format_spec(self._scheduler().get_spec('demping'))}\n"
+            f"📊 Проверка ставок СБП: "
+            f"{format_spec(self._scheduler().get_spec('sbp_rates'))}\n"
             f"🔔 Уведомления: {'вкл' if cfg.get('notify_admin') else 'выкл'}"
             f" → {notify_dest}\n"
             f"📦 Правил: {len(rules)} · активных: {active}\n\n"
             "Выбери игру → раздел → лот.\n\n"
             "Мин. цена задаётся просто ценой — пол по СБП бот ставит "
-            "сам по ставке категории и перепроверяет её раз в час.\n\n"
+            "сам по ставке категории и перепроверяет её по расписанию "
+            "выше (та же настройка в «⏰ Время»).\n\n"
             + (f"Правил уже {len(rules)} — вручную вбивать ничего не "
                "надо, правки только точечно по лоту."
                if rules else
@@ -1290,7 +1474,8 @@ class PanelExtraMixin:
             if coef.get("coef"):
                 coef_line = (f"\n📊 Ставка СБП категории: "
                              f"+{(float(coef['coef']) - 1) * 100:.2f}%"
-                             f"\n🔁 Перепроверка ставки: раз в час")
+                             f"\n🔁 Перепроверка ставки: "
+                             f"{format_spec(self._scheduler().get_spec('sbp_rates'))}")
         self._show(
             chat_id,
             f"🎮 <b>{_esc(game.get('name') or '')}</b>\n"
@@ -1362,7 +1547,8 @@ class PanelExtraMixin:
             + "\n".join(info_lines)
             + "\n\n" + "\n".join(money_lines)
             + "\n\nУказывай просто цену — пол по СБП бот ставит сам "
-              "по ставке категории и перепроверяет её раз в час."
+              "по ставке категории и перепроверяет её по расписанию "
+              "проверки ставок СБП."
             + "\n\nВыбери параметр ниже.")
         rows = [
             [(f"🔍 Ключи: {str(rule.get('triggers') or '—')[:34]}",
@@ -1590,7 +1776,32 @@ class PanelExtraMixin:
         elif action.startswith("price_interval:"):
             native.set_setting("price_optimizer", "interval_minutes",
                                float(action.rsplit(":", 1)[1]))
+            self._scheduler().set_interval_mode("demping")
             self._show_demping(chat_id, message_id)
+        elif action.startswith("sbp_interval:"):
+            native.set_setting("price_optimizer", "sbp_interval_minutes",
+                               float(action.rsplit(":", 1)[1]))
+            self._scheduler().set_interval_mode("sbp_rates")
+            self._show_demping(chat_id, message_id)
+        elif action == "demp_sbp_interval":
+            cfg = native.settings("price_optimizer")
+            self._pending[user_id] = {"action": "demp_sbp_interval",
+                                      "data": {}}
+            self._screen(
+                chat_id,
+                "📊 <b>Интервал проверки ставок СБП</b>\n\n"
+                f"Сейчас: {format_spec(self._scheduler().get_spec('sbp_rates'))}.\n"
+                "Ставки разные у игр и меняются в течение дня; бот "
+                "перепроверяет их по категориям с правилами и "
+                "пересчитывает мин. цены по СБП. Пришли своё время: "
+                "«15 минут», «1 час», «каждые 2 часа». Минимум "
+                "5 минут, применяется сразу. Та же настройка — в "
+                "«🛠 Настройки и система» → «⏰ Время». "
+                "/cancel — отмена.",
+                [[("15 мин", "nat:sbp_interval:15"),
+                  ("1 час", "nat:sbp_interval:60"),
+                  ("3 часа", "nat:sbp_interval:180")],
+                 [("⬅️ Отмена", "nat:price")]])
         elif action == "demp_interval":
             cfg = native.settings("price_optimizer")
             self._pending[user_id] = {"action": "demp_interval", "data": {}}
@@ -1630,7 +1841,8 @@ class PanelExtraMixin:
                 "3. Мин. цена задаётся просто ценой, которую хочешь "
                 "получать: бот сам проверяет ставку СБП категории лота "
                 "и ставит пол по СБП. Ставки у игр разные и меняются, "
-                "поэтому бот перепроверяет их раз в час и сам "
+                "поэтому бот перепроверяет их по расписанию "
+                "(интервал — кнопка «📊 Ставки СБП» и «⏰ Время») и сам "
                 "пересчитывает полы. Макс — цена покупателя по СБП, "
                 "выше неё бот не поднимет, даже если конкурентов нет.\n"
                 "4. Шаг — на сколько подрезаем самого дешёвого "
@@ -1784,7 +1996,7 @@ class PanelExtraMixin:
                               "Пришли просто цену в рублях, которую хочешь "
                               "получать. Бот сам проверит ставку СБП "
                               "категории этого лота и поставит мин. цену "
-                              "по СБП; ставка перепроверяется раз в час, "
+                              "по СБП; ставка перепроверяется по расписанию, "
                               "пол пересчитывается сам."),
                 "max_price": ("💰 Макс. цена (СБП)",
                               "Пришли макс. цену покупателя по СБП в рублях. "
@@ -1849,7 +2061,8 @@ class PanelExtraMixin:
                   ("✏️ Текст", "nat:confirm_text")],
                  [("12 ч", "nat:confirm_delay:12"),
                   ("24 ч", "nat:confirm_delay:24"),
-                  ("48 ч", "nat:confirm_delay:48")],
+                  ("48 ч", "nat:confirm_delay:48"),
+                  ("⏰ Своё время", "nat:confirm_delay_custom")],
                  [(f"{'✅' if cfg.get('notify_admin') else '⬜'} "
                    "Уведомлять меня", "nat:confirm_notify")]])
         elif action == "confirm_toggle":
@@ -1866,9 +2079,21 @@ class PanelExtraMixin:
             self._screen(chat_id, "Текст напоминания подтвердить заказ. "
                                   "Переменные: $username, $order_id, "
                                   "$delay, $lot_name. /cancel — отмена.")
+        elif action == "confirm_delay_custom":
+            self._pending[user_id] = {
+                "action": "native_hours",
+                "data": {"module": "confirm_reminder",
+                         "key": "delay_hours", "back": "nat:confirm"}}
+            self._screen(chat_id, "⏰ Задержка напоминания подтвердить "
+                                  "заказ после оплаты: «6 часов», "
+                                  "«30 минут», «2 дня» (голое число — "
+                                  "часы). Применяется без рестарта, "
+                                  "для уже оплаченных заказов срок "
+                                  "пересчитается. /cancel — отмена.",
+                         [[("⬅️ Отмена", "nat:confirm")]])
         elif action.startswith("confirm_delay:"):
             native.set_setting("confirm_reminder", "delay_hours",
-                               int(action.rsplit(":", 1)[1]))
+                               float(action.rsplit(":", 1)[1]))
             self._callback_native("nat:confirm", chat_id, message_id, user_id)
         elif action == "review":
             cfg = native.settings("review_reminder")
@@ -1886,10 +2111,12 @@ class PanelExtraMixin:
                   ("✏️ Текст", "nat:review_text")],
                  [("1 повтор", "nat:review_attempts:1"),
                   ("2 повтора", "nat:review_attempts:2"),
-                  ("3 повтора", "nat:review_attempts:3")],
+                  ("3 повтора", "nat:review_attempts:3"),
+                  ("✏️ Своё число", "nat:review_attempts_custom")],
                  [("Каждые 24 ч", "nat:review_interval:24"),
                   ("Каждые 48 ч", "nat:review_interval:48"),
-                  ("Каждые 72 ч", "nat:review_interval:72")]])
+                  ("Каждые 72 ч", "nat:review_interval:72"),
+                  ("⏰ Своё время", "nat:review_interval_custom")]])
         elif action == "review_toggle":
             native.toggle("review_reminder")
             self._callback_native("nat:review", chat_id, message_id, user_id)
@@ -1901,9 +2128,27 @@ class PanelExtraMixin:
             self._screen(chat_id, "Текст повторного напоминания об отзыве. "
                                   "Переменные: $username, $order_id. "
                                   "/cancel — отмена.")
+        elif action == "review_interval_custom":
+            self._pending[user_id] = {
+                "action": "native_hours",
+                "data": {"module": "review_reminder",
+                         "key": "interval_hours", "back": "nat:review"}}
+            self._screen(chat_id, "⏰ Интервал повторных напоминаний об "
+                                  "отзыве: «12 часов», «2 дня» (голое "
+                                  "число — часы). /cancel — отмена.",
+                         [[("⬅️ Отмена", "nat:review")]])
+        elif action == "review_attempts_custom":
+            self._pending[user_id] = {
+                "action": "native_int",
+                "data": {"module": "review_reminder", "key": "attempts",
+                         "min": 0, "max": 20, "back": "nat:review"}}
+            self._screen(chat_id, "Сколько повторных напоминаний об "
+                                  "отзыве максимум (0–20)? "
+                                  "/cancel — отмена.",
+                         [[("⬅️ Отмена", "nat:review")]])
         elif action.startswith("review_interval:"):
             native.set_setting("review_reminder", "interval_hours",
-                               int(action.rsplit(":", 1)[1]))
+                               float(action.rsplit(":", 1)[1]))
             self._callback_native("nat:review", chat_id, message_id, user_id)
         elif action.startswith("review_attempts:"):
             native.set_setting("review_reminder", "attempts",
@@ -1918,7 +2163,9 @@ class PanelExtraMixin:
                 f"потолок суммы: {cfg.get('blacklist_max_amount') or 'не задан'}\n"
                 f"ЧС за отзыв ≤ {cfg.get('add_blacklist_max_stars') or '—'}★\n\n"
                 "⚠️ Возврат за плохой отзыв автоматически не делается — "
-                "кнопка возврата есть в уведомлении об отзыве.",
+                "кнопка возврата есть в уведомлении об отзыве.\n\n"
+                f"<b>Текст покупателю после авто-возврата:</b>\n"
+                f"<code>{_esc(cfg.get('blacklist_message') or '')}</code>",
                 [[(f"{'✅' if cfg.get('enabled') else '⬜'} Модуль",
                    "nat:refund_toggle"),
                   ("💰 Потолок суммы", "nat:refund_cap")],
@@ -1927,7 +2174,8 @@ class PanelExtraMixin:
                   ("✏️ Текст покупателю", "nat:refund_text")],
                  [("ЧС за ≤3★", "nat:refund_stars:3"),
                   ("ЧС за ≤4★", "nat:refund_stars:4"),
-                  ("ЧС за отзыв выкл", "nat:refund_stars:0")]])
+                  ("ЧС за отзыв выкл", "nat:refund_stars:0"),
+                  ("✏️ Свой порог", "nat:refund_stars_custom")]])
         elif action == "refund_toggle":
             native.toggle("auto_refund")
             self._callback_native("nat:refund", chat_id, message_id, user_id)
@@ -1950,6 +2198,16 @@ class PanelExtraMixin:
         elif action == "refund_bl_toggle":
             native.toggle("auto_refund", "blacklist_refund")
             self._callback_native("nat:refund", chat_id, message_id, user_id)
+        elif action == "refund_stars_custom":
+            self._pending[user_id] = {
+                "action": "native_int",
+                "data": {"module": "auto_refund",
+                         "key": "add_blacklist_max_stars",
+                         "min": 0, "max": 5, "back": "nat:refund"}}
+            self._screen(chat_id, "Порог звёзд отзыва для чёрного "
+                                  "списка: 1–5 (0 — выключено). "
+                                  "/cancel — отмена.",
+                         [[("⬅️ Отмена", "nat:refund")]])
         elif action.startswith("refund_stars:"):
             native.set_setting("auto_refund", "add_blacklist_max_stars",
                                int(action.rsplit(":", 1)[1]))
@@ -2053,6 +2311,20 @@ class PanelExtraMixin:
             self._screen(chat_id, f"❌ Не удалось скачать файл: {_esc(exc)}")
             return True
         self._pending.pop(user_id, None)
+        if action == "upload_image":
+            if not filename.lower().endswith(
+                    (".png", ".jpg", ".jpeg", ".webp")):
+                self._screen(chat_id, "❌ Фото должно быть PNG/JPG "
+                                      "(файлом .png/.jpg/.jpeg).")
+                return True
+            try:
+                image_id = self.engine.upload_image(
+                    content, data.get("type", "chat"))
+            except Exception as exc:  # noqa: BLE001
+                self._screen(chat_id, f"❌ Загрузка не удалась: {_esc(exc)}")
+                return True
+            self._photo_uploaded(chat_id, image_id, data)
+            return True
         if action == "goods_file":
             rules = self._delivery_rules()
             index = int(data.get("rule_index", -1))
@@ -2194,6 +2466,7 @@ class PanelExtraMixin:
                     return True
                 native.set_setting("price_optimizer", "interval_minutes",
                                    minutes)
+                self._scheduler().set_interval_mode("demping")
                 done()
                 self._note(chat_id, f"⏱ Интервал проверки цен: "
                                     f"{minutes:g} мин.")
@@ -2273,6 +2546,120 @@ class PanelExtraMixin:
             done()
             self._note(chat_id, "✅ Сохранено.")
             self._show_demp_rule(chat_id, lot_id)
+            return True
+        if action == "del_photo_number":
+            match = re.fullmatch(r"(?:\$?photo=?)?(\d+)",
+                                 text.casefold().replace(" ", ""))
+            index = int(data.get("rule_index", -1))
+            rules = self._delivery_rules()
+            if not match or not (0 <= index < len(rules)):
+                self._screen(chat_id, "Нужен номер фото: "
+                                      "photo1234567890 или просто "
+                                      "число. Ещё раз или /cancel.")
+                return True
+            rules[index].photo_id = int(match.group(1))
+            self._save_delivery_rules(rules)
+            done()
+            self._note(chat_id, f"📷 К правилу привязано "
+                                f"photo{match.group(1)}.")
+            self._show_rule_photo(chat_id, index)
+            return True
+        if action == "schedule_input":
+            key = str(data.get("key") or "")
+            spec = parse_schedule_input(text)
+            if spec is None or key not in SCHEDULE_ACTIONS:
+                self._screen(chat_id, "Не понял расписание. Примеры: "
+                                      "«каждые 12 часов», «каждые 5 "
+                                      "минут», «23:59». Ещё раз или "
+                                      "/cancel.")
+                return True
+            try:
+                saved = self._scheduler().set_spec(key, spec)
+            except ValueError as exc:
+                self._screen(chat_id, f"❌ {_esc(exc)}. Ещё раз или "
+                                      "/cancel.")
+                return True
+            done()
+            self._note(chat_id, f"⏰ {SCHEDULE_ACTIONS[key]['title']}: "
+                                f"{format_spec(saved)}.")
+            self._show_time_action(chat_id, key)
+            return True
+        if action == "demp_sbp_interval":
+            native = getattr(self, "native", None)
+            spec = parse_schedule_input(text)
+            seconds = None
+            if spec and spec.get("mode") == "interval":
+                seconds = float(spec["seconds"])
+            elif text.replace(",", ".").replace(".", "", 1).isdigit():
+                seconds = float(text.replace(",", ".")) * 60
+            if native is None or not seconds or seconds < 300 \
+                    or seconds > 7 * 86400:
+                self._screen(chat_id, "Нужно время от 5 минут до "
+                                      "7 дней: «15 минут», «1 час», "
+                                      "«каждые 2 часа». Ещё раз или "
+                                      "/cancel.")
+                return True
+            native.set_setting("price_optimizer", "sbp_interval_minutes",
+                               seconds / 60)
+            self._scheduler().set_interval_mode("sbp_rates")
+            done()
+            self._note(chat_id, "📊 Интервал проверки ставок СБП: "
+                                f"{format_spec({'mode': 'interval', 'seconds': seconds})}.")
+            self._show_demping(chat_id)
+            return True
+        if action in ("native_hours", "native_int", "order_delay"):
+            native = getattr(self, "native", None)
+            back = str(data.get("back") or "menu:orders")
+            if action == "native_int":
+                try:
+                    value = int(text)
+                    if not int(data.get("min") or 0) <= value \
+                            <= int(data.get("max") or 999):
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Нужно целое число от "
+                                          f"{data.get('min')} до "
+                                          f"{data.get('max')}. Ещё раз "
+                                          "или /cancel.")
+                    return True
+                if native is not None:
+                    native.set_setting(str(data.get("module")),
+                                       str(data.get("key")), value)
+            else:
+                spec = parse_schedule_input(text)
+                seconds = None
+                if spec and spec.get("mode") == "interval":
+                    seconds = float(spec["seconds"])
+                elif text.replace(",", ".").replace(".", "", 1).isdigit():
+                    # Голое число: для задержек заказов — минуты,
+                    # для напоминаний — часы.
+                    factor = 60 if action == "order_delay" else 3600
+                    seconds = float(text.replace(",", ".")) * factor
+                if text.casefold() in ("0", "сразу", "нет") \
+                        and action == "order_delay":
+                    seconds = 0.0
+                if seconds is None or seconds < 0 or seconds > 30 * 86400:
+                    self._screen(chat_id, "Нужно время: «30 минут», "
+                                          "«6 часов», «2 дня»"
+                                          + (" или «сразу»."
+                                             if action == "order_delay"
+                                             else ".")
+                                          + " Ещё раз или /cancel.")
+                    return True
+                if action == "order_delay":
+                    self.config.section("order_messages")[
+                        str(data.get("key"))] = seconds / 60
+                    self.config.save()
+                elif native is not None:
+                    native.set_setting(str(data.get("module")),
+                                       str(data.get("key")),
+                                       seconds / 3600)
+            done()
+            self._note(chat_id, "✅ Сохранено, применяется без рестарта.")
+            if back.startswith("ord:"):
+                self._callback_orders(back, chat_id, None, user_id)
+            else:
+                self._callback_native(back, chat_id, None, user_id)
             return True
         if action in ("native_text", "native_number"):
             native = getattr(self, "native", None)
@@ -2470,7 +2857,7 @@ class PanelExtraMixin:
             self._note(
                 chat_id,
                 "✅ Прокси Telegram сохранён. Применится после перезапуска бота: "
-                "/menu → Система и логи → Перезапустить.")
+                "/menu → Настройки и система → Перезапустить.")
             self._show_settings(chat_id)
             return True
         if action in ("lot_price", "lot_amount", "lot_edit"):

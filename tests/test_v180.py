@@ -278,6 +278,7 @@ class TestTopicCommands(Base):
                                main_bot_getter=lambda: bot,
                                bot_factory=lambda token: FakeBot("sync"))
         try:
+            sync.batch_delay = 0.05
             sync.load()
             sync.set_group(-100123)
             thread_id = sync.ensure_thread(42, "Buyer")
@@ -350,7 +351,7 @@ class TestPanel(Base):
         callbacks = [d for _t, d in self.last_buttons()]
         self.assertIn("ans:commands", callbacks)
         self.assertIn("ans:rules", callbacks)
-        self.assertIn("ans:tpl_list", callbacks)
+        self.assertNotIn("ans:tpl_list", callbacks)
         self.panel._handle_callback(self.call("ans:commands"))
         callbacks = [d for _t, d in self.last_buttons()]
         self.assertIn("ans:cmd:0", callbacks)

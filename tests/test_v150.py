@@ -330,10 +330,11 @@ class TestCardinalCompat(CompatBase):
         self.assertEqual(info.uuid, "11111111-2222-3333-4444-555555555555")
         self.assertTrue(info.settings_page)
         self.assertTrue(info.loaded)
-        # Команды плагина попали в список команд бота.
+        # Список команд бота — свой, SpaceFunPay: команд плагинов и
+        # FPC/Cardinal в нём нет (1.9.2).
         self.panel.refresh_bot_commands()
         names = [c.command for c in self.panel.bot.commands]
-        self.assertIn("mini_cmd", names)
+        self.assertNotIn("mini_cmd", names)
         self.assertIn("menu", names)
 
     def test_settings_page_and_back(self):

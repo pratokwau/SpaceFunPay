@@ -166,6 +166,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # темп адаптивный, при 429 скан сам замедляется. Старый ключ
     # delay_seconds (<=1.3.0) см. миграцию ниже.
     "lots_scan": {"speed": "fast"},
+    # Расписания фоновых действий (раздел «⏰ Время»): интервал или
+    # время суток по Москве; последние запуски — schedules_state.
+    "schedules": {},
+    "schedules_state": {},
+    # Задержки сообщений по заказам, минуты (0 — сразу).
+    # Загруженные на FunPay фото автовыдачи: [{"id": 123, "at": ts}].
+    "uploaded_photos": [],
+    "order_messages": {"after_payment_delay_minutes": 0,
+                       "confirm_delay_minutes": 0},
     # Подпись в начале исходящих сообщений покупателям ("" — без подписи).
     "watermark": "",
     "greeting": {

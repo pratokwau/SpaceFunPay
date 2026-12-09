@@ -137,6 +137,7 @@ class ChatSyncBase(unittest.TestCase):
             self.base, self.config, engine=self.engine,
             main_bot_getter=lambda: self.main_bot,
             bot_factory=lambda token: FakeBot("sync_bot", 2))
+        self.sync.batch_delay = 0.05
         self.sync.load()
         self.sync.set_group(-100123)
 
@@ -221,24 +222,25 @@ class OutgoingTest(ChatSyncBase):
         self.assertTrue(any("Неизвестная команда" in m.text
                             for m in self.main_bot.sent))
 
-    def test_history_and_templates_commands(self):
+    def test_history_command_and_templates_removed(self):
         self.sync.handle_telegram_message(
             self.tg_message("/history", self.thread_id))
         self.assertTrue(wait_for(lambda: any(
             "привет из истории" in m.text for m in self.main_bot.sent)))
+        # «Заготовки ответов» убраны: /templates — неизвестная команда,
+        # покупателю ничего не уходит, старая кнопка sync:tpl молчит.
         self.sync.handle_telegram_message(
             self.tg_message("/templates", self.thread_id))
         self.assertTrue(wait_for(lambda: any(
-            "Выберите заготовку" in m.text for m in self.main_bot.sent)))
+            "Неизвестная команда" in m.text for m in self.main_bot.sent)))
         call = SimpleNamespace(
             data="sync:tpl:42:0", id="1",
             message=SimpleNamespace(
                 chat=SimpleNamespace(id=-100123), message_id=1),
             from_user=SimpleNamespace(id=111))
         self.assertTrue(self.sync.handle_callback(call))
-        self.assertTrue(wait_for(lambda: any(
-            text == "Здравствуйте!"
-            for _cid, text in self.engine.handler.sent)))
+        time.sleep(0.3)
+        self.assertEqual(self.engine.handler.sent, [])
 
     def test_setup_and_unbind_group(self):
         message = self.tg_message("/setup_sync_chat")

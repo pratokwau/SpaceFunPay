@@ -14,6 +14,7 @@ import html
 import logging
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,36 @@ from .panel_extra import PanelExtraMixin, page_nav_row, paginate
 from .plugins import PluginManager
 from .storage import GoodsStock, StateStore
 from .updater import BotUpdater, UpdateCheck
+
+# Команды бота в Telegram: свои, SpaceFunPay (без FPC/Cardinal).
+# Ставятся при каждом старте/обновлении во все scope, чтобы старые
+# списки от прежних ботов на этом токене не висели в клиенте.
+BOT_COMMANDS = [
+    ("menu", "🪐 Панель управления SpaceFunPay"),
+    ("status", "📊 Статус и статистика"),
+    ("profile", "👤 Аккаунт и баланс FunPay"),
+    ("old_orders", "🕰 Старые неподтверждённые заказы"),
+    ("sras_info", "⭐ Ограничения рейтинга SRAS"),
+    ("black_list", "🚫 Чёрный список покупателей"),
+    ("ban", "🚫 В чёрный список: /ban ник"),
+    ("unban", "✅ Из чёрного списка: /unban ник"),
+    ("create_backup", "🗄 Скачать бэкап SpaceFunPay"),
+    ("upload_chat_img", "📷 Загрузить фото на FunPay (номер photo…)"),
+    ("logs", "📜 Логи файлом"),
+    ("sys", "🛠 Настройки и система"),
+    ("setup_sync_chat", "💬 Синхронизация чатов: привязать группу"),
+    ("delete_sync_chat", "💬 Синхронизация чатов: отвязать группу"),
+    ("sync_chats", "💬 Синхронизация чатов: создать темы"),
+    ("watch", "👀 В теме: что смотрит покупатель"),
+    ("history", "🕘 В теме: последние сообщения чата"),
+    ("full_history", "🕘 В теме: полная история чата"),
+    ("check_updates", "🔄 Проверить обновления SpaceFunPay"),
+    ("update", "🔄 Обновить SpaceFunPay"),
+    ("restart", "♻️ Перезапустить SpaceFunPay"),
+    ("about", "ℹ️ О SpaceFunPay"),
+    ("help", "❓ Справка по командам"),
+    ("cancel", "✖️ Отменить текущий ввод"),
+]
 
 logger = logging.getLogger("spacefunpay.telegram")
 
@@ -209,42 +240,50 @@ class TelegramPanel(PanelExtraMixin):
         self.start_polling()
 
     def refresh_bot_commands(self) -> None:
-        """Список команд бота: свои + команды плагинов Cardinal."""
+        """Список команд бота в Telegram: свой, SpaceFunPay.
+
+        Ставится при старте (и после обновления — бот перезапускается)
+        во все scope: default, личные чаты и группы. Так старые
+        команды прежнего бота на этом токене (FPC/Cardinal) не
+        остаются висеть в клиенте. Команды плагинов не добавляем:
+        плагинов в панели нет, функции встроены.
+        """
         if self.bot is None or not hasattr(self.bot, "set_my_commands"):
             return
-        commands = [
-            ("menu", "Панель управления"),
-            ("status", "Состояние бота"),
-            ("profile", "Баланс FunPay"),
-            ("help", "Справка"),
-            ("cancel", "Отменить ввод"),
-            ("setup_sync_chat", "Синхронизация чатов: привязать группу"),
-            ("delete_sync_chat", "Синхронизация чатов: отвязать группу"),
-            ("sync_chats", "Синхронизация чатов: создать темы"),
-            ("watch", "В теме: что смотрит покупатель"),
-            ("history", "В теме: последние сообщения чата"),
-            ("full_history", "В теме: полная история чата"),
-            ("templates", "В теме: заготовки ответов"),
-            ("old_orders", "Старые неподтверждённые заказы"),
-            ("sras_info", "Ограничения рейтинга SRAS"),
-        ]
-        if self.plugins is not None:
-            for plugin_commands in self.plugins.compat.plugin_commands.values():
-                for entry in plugin_commands:
-                    if len(entry) >= 2:
-                        commands.append((str(entry[0]), str(entry[1])[:256]))
-        seen: set[str] = set()
-        unique = []
-        for name, description in commands:
-            if name not in seen:
-                seen.add(name)
-                unique.append((name, description))
         try:
-            from telebot import types
-
-            self.bot.set_my_commands([
-                types.BotCommand(name, description)
-                for name, description in unique])
+            try:
+                from telebot import types
+            except ImportError:  # тесты без telebot
+                types = None
+            if types is not None and hasattr(types, "BotCommand"):
+                commands = [types.BotCommand(name, description)
+                            for name, description in BOT_COMMANDS]
+            else:
+                from types import SimpleNamespace
+                commands = [SimpleNamespace(command=name,
+                                            description=description)
+                            for name, description in BOT_COMMANDS]
+            scopes = [None]
+            for scope_name in ("BotCommandScopeAllPrivateChats",
+                               "BotCommandScopeAllGroupChats",
+                               "BotCommandScopeAllChatAdministrators"):
+                scope_type = getattr(types, scope_name, None) \
+                    if types is not None else None
+                if scope_type is not None:
+                    scopes.append(scope_type())
+            if len(scopes) == 1:
+                scopes += ["all_private_chats", "all_group_chats"]
+            for scope in scopes:
+                try:
+                    if scope is None:
+                        self.bot.set_my_commands(commands)
+                    else:
+                        self.bot.set_my_commands(commands, scope=scope)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Команды бота для scope %s не встали",
+                                 type(scope).__name__, exc_info=True)
+            logger.info("Команды бота обновлены: %s команд SpaceFunPay",
+                        len(commands))
         except Exception:  # noqa: BLE001
             logger.debug("Не удалось обновить команды бота", exc_info=True)
 
@@ -311,8 +350,6 @@ class TelegramPanel(PanelExtraMixin):
             markup.row(
                 types.InlineKeyboardButton(
                     "✉️ Ответить", callback_data=f"reply:{token}"),
-                types.InlineKeyboardButton(
-                    "📝 Заготовки", callback_data=f"replytpl:{token}"),
                 types.InlineKeyboardButton(
                     "🕘 История", callback_data=f"replyhist:{token}"),
             )
@@ -658,9 +695,8 @@ class TelegramPanel(PanelExtraMixin):
              (tr(lang, "demping"), "menu:demping")],
             [(tr(lang, "notify"), "menu:notify"), (tr(lang, "funpay"), "menu:funpay")],
             [(tr(lang, "users"), "menu:users"),
-             (tr(lang, "settings"), "menu:settings")],
-            [(tr(lang, "system"), "menu:system"),
              (tr(lang, "update"), "menu:update")],
+            [(tr(lang, "settings"), "menu:settings")],
         ]
 
     def show_status(self, chat_id: int,
@@ -814,7 +850,7 @@ class TelegramPanel(PanelExtraMixin):
         @bot.message_handler(commands=[
             "profile", "logs", "sys", "ban", "unban", "black_list",
             "watermark", "restart", "power_off", "about",
-            "check_updates", "upload_plugin", "golden_key",
+            "check_updates", "update", "upload_plugin", "golden_key",
             "upload_chat_img", "upload_offer_img", "del_logs",
             "create_backup", "get_backup", "upload_backup", "test_lot",
             "old_orders", "sras_info",
@@ -858,7 +894,7 @@ class TelegramPanel(PanelExtraMixin):
                     chat_id = message.chat.id
                     self._show(chat_id,
                                "❌ <b>Ошибка</b>\n\nНе удалось открыть раздел, "
-                               "подробности в логах (Система и логи).",
+                               "подробности в логах (Настройки и система).",
                                [[("⬅️ Назад", "menu:main")]],
                                getattr(message, "message_id", None))
                 except Exception:  # noqa: BLE001
@@ -1002,17 +1038,17 @@ class TelegramPanel(PanelExtraMixin):
                 chat_id, "✍️ Подпись: " + (_esc(arg) if arg and arg != "-" else "убрана"))
         elif command == "restart":
             self._show(chat_id, "🔄 Перезапустить SpaceFunPay?",
-                       [[("🔄 Да, перезапустить", "sys:restart_yes"),
+                       [[("🔄 Да, перезапустить", "sys:restart"),
                          ("⬅️ Нет", "menu:main")]])
         elif command == "power_off":
             self._show(chat_id,
                        "⏻ <b>Остановить SpaceFunPay?</b>\n\nБот перестанет работать "
                        "до ручного запуска на сервере (systemctl start spacefunpay).",
-                       [[("⏻ Да, остановить", "sys:stop_yes"),
+                       [[("⏻ Да, остановить", "sys:stop"),
                          ("⬅️ Нет", "menu:main")]])
         elif command == "about":
             self._callback_settings("set:about", chat_id, None, user_id)
-        elif command == "check_updates":
+        elif command in ("check_updates", "update"):
             self._callback_update("upd:check", chat_id, None, user_id)
         elif command == "upload_plugin":
             # Загрузка плагинов файлом из панели убрана: функции встроены.
@@ -1033,6 +1069,32 @@ class TelegramPanel(PanelExtraMixin):
             self._callback_settings("set:backup_put", chat_id, None, user_id)
         elif command == "test_lot":
             self._show_delivery(chat_id)
+
+    def _photo_uploaded(self, chat_id: int, image_id: Any,
+                        data: dict) -> None:
+        """Фото загружено на FunPay: номер photo<id>, реестр, привязка."""
+        number = self._register_photo(image_id)
+        rule_index = data.get("rule_index")
+        bound = ""
+        if rule_index is not None:
+            rules = self._delivery_rules()
+            if 0 <= int(rule_index) < len(rules):
+                rules[int(rule_index)].photo_id = int(image_id)
+                self._save_delivery_rules(rules)
+                bound = (f"\nПривязано к правилу "
+                         f"«{_esc(rules[int(rule_index)].name)}»: при "
+                         "автовыдаче фото уйдёт покупателю в чат.")
+        self._screen(
+            chat_id,
+            f"📷 Фото загружено на FunPay, присвоен номер "
+            f"<code>{number}</code>.{bound}\n"
+            f"Номер можно указать в правиле автовыдачи "
+            f"(«📷 Фото») или вставить в текст: "
+            f"<code>$photo={_esc(image_id)}</code>")
+        if rule_index is not None:
+            self._show_rule_photo(chat_id, int(rule_index))
+        elif data.get("register"):
+            self._show_delivery_photos(chat_id)
 
     def _handle_photo(self, message: Any) -> None:
         chat_id = message.chat.id
@@ -1056,16 +1118,14 @@ class TelegramPanel(PanelExtraMixin):
                     self._screen(chat_id, f"❌ Фото не отправилось: {_esc(exc)}")
             threading.Thread(target=_send, daemon=True).start()
         elif action == "upload_image":
-            image_type = (pending.get("data") or {}).get("type", "chat")
+            data = pending.get("data") or {}
+            image_type = data.get("type", "chat")
             self._pending.pop(user_id, None)
             def _upload() -> None:
                 try:
                     payload = self._download_file_id(file_id)
                     image_id = self.engine.upload_image(payload, image_type)
-                    self._screen(
-                        chat_id,
-                        f"🖼 Картинка загружена на FunPay, ID: <code>{_esc(image_id)}</code>\n"
-                        f"Вставка в текст: <code>$photo={_esc(image_id)}</code>")
+                    self._photo_uploaded(chat_id, image_id, data)
                 except Exception as exc:
                     self._screen(chat_id, f"❌ Загрузка не удалась: {_esc(exc)}")
             threading.Thread(target=_upload, daemon=True).start()
@@ -1203,55 +1263,34 @@ class TelegramPanel(PanelExtraMixin):
             self._screen(chat_id, "✉️ Напишите текст — отправлю покупателю в FunPay. /cancel — отмена.")
             return
 
-        if data.startswith(("replytpl:", "replyhist:")):
+        if data.startswith(("replytpl:", "sendtpl:")):
+            # «Заготовки ответов» убраны: старые кнопки ведут в Автоответы.
+            self._show_answers(chat_id)
+            return
+
+        if data.startswith("replyhist:"):
             token = data.split(":", 1)[1]
             funpay_chat_id = self._reply_tokens.get(token)
             if funpay_chat_id is None:
                 self._toast(chat_id, "Это уведомление устарело.")
                 return
-            if data.startswith("replytpl:"):
-                templates_list = [str(t) for t in
-                                  self.config.data.get("reply_templates") or []]
-                if not templates_list:
-                    self._screen(
-                        chat_id, "Заготовок пока нет: /menu → 💬 Автоответы → 📝 Заготовки ответов.")
+            def _hist() -> None:
+                try:
+                    messages = self.engine.chat_history(funpay_chat_id)
+                except Exception as exc:
+                    self._screen(chat_id, f"❌ История недоступна: {_esc(exc)}")
                     return
-                rows = [[(f"📝 {text[:50]}", f"sendtpl:{token}:{i}")]
-                        for i, text in enumerate(templates_list)]
-                self._show(chat_id, "📝 Выберите заготовку — отправлю покупателю:", rows)
-            else:
-                def _hist() -> None:
-                    try:
-                        messages = self.engine.chat_history(funpay_chat_id)
-                    except Exception as exc:
-                        self._screen(chat_id, f"❌ История недоступна: {_esc(exc)}")
-                        return
-                    if not messages:
-                        self._screen(chat_id, "🕘 История чата пуста или недоступна.")
-                        return
-                    lines = []
-                    for msg in messages:
-                        author = getattr(msg, "author", "") or getattr(msg, "chat_name", "") or "?"
-                        text = getattr(msg, "text", "") or "[изображение]"
-                        lines.append(f"<b>{_esc(author)}</b>: {_esc(text)}")
-                    self._screen(chat_id, "🕘 <b>Последние сообщения чата</b>\n\n"
-                                          + "\n".join(lines))
-                threading.Thread(target=_hist, daemon=True).start()
-            return
-
-        if data.startswith("sendtpl:"):
-            _, token, idx = data.split(":", 2)
-            funpay_chat_id = self._reply_tokens.get(token)
-            templates_list = [str(t) for t in self.config.data.get("reply_templates") or []]
-            if funpay_chat_id is None or not idx.isdigit() or int(idx) >= len(templates_list):
-                self._toast(chat_id, "Заготовка или уведомление устарели.")
-                return
-            try:
-                self.engine.handler.send_to_buyer(
-                    funpay_chat_id, templates.render(templates_list[int(idx)], {}))
-                self._toast(chat_id, "✅ Заготовка отправлена покупателю.")
-            except Exception as exc:
-                self._screen(chat_id, f"❌ Не отправилось: {_esc(exc)}")
+                if not messages:
+                    self._screen(chat_id, "🕘 История чата пуста или недоступна.")
+                    return
+                lines = []
+                for msg in messages:
+                    author = getattr(msg, "author", "") or getattr(msg, "chat_name", "") or "?"
+                    text = getattr(msg, "text", "") or "[изображение]"
+                    lines.append(f"<b>{_esc(author)}</b>: {_esc(text)}")
+                self._screen(chat_id, "🕘 <b>Последние сообщения чата</b>\n\n"
+                                      + "\n".join(lines))
+            threading.Thread(target=_hist, daemon=True).start()
             return
 
         if data.startswith("refund:"):
@@ -1366,7 +1405,8 @@ class TelegramPanel(PanelExtraMixin):
         elif data.startswith("set:"):
             self._callback_settings(data, chat_id, message_id, user_id)
         elif data == "menu:system":
-            self._show_system(chat_id, message_id)
+            # Старый раздел объединён с настройками.
+            self._show_settings(chat_id, message_id)
         elif data.startswith("sys:"):
             self._callback_system(data, chat_id, message_id, user_id)
         elif data.startswith("plg:"):
@@ -1469,7 +1509,8 @@ class TelegramPanel(PanelExtraMixin):
         if nav:
             rows.append(nav)
         rows.append([("➕ Правило по моему лоту", "del:add_lot")])
-        rows.append([("➕ Правило вручную", "del:add_manual")])
+        rows.append([("➕ Правило вручную", "del:add_manual"),
+                     ("📷 Фото", "del:photos")])
         section = self.config.section("delivery")
         enabled = self.config.module_enabled("auto_delivery")
         rows.append([(f"{'✅' if enabled else '⬜'} Автовыдача",
@@ -1508,14 +1549,18 @@ class TelegramPanel(PanelExtraMixin):
         def _flag(value, global_name):
             effective = value if value is not None else self.config.module_enabled(global_name)
             return "✅" if effective else "⬜"
+        photo_label = (f"photo{rule.photo_id}" if rule.photo_id
+                       else "не привязано")
         text = (
-            f"🚀 <b>{_esc(rule.name)}</b>\n\n"
-            f"Состояние: {'✅ включено' if rule.enabled else '⬜ выключено'}\n"
-            f"На складе: <b>{'∞ (без файла)' if rule.infinite else str(self._stock(rule).count()) + ' ед.'}</b>\n"
-            f"Подкатегория: {rule.subcategory_id or 'любая'}\n"
-            f"Название лота содержит: {_esc(rule.description_contains or rule.description_exact or '—')}\n"
-            f"Задержка выдачи: {rule.delay_seconds if rule.delay_seconds is not None else 'общая'} сек · "
-            f"порог низкого остатка: {rule.low_stock_threshold if rule.low_stock_threshold is not None else 'общий'}\n\n"
+            f"🚀 <b>Правило автовыдачи</b>\n\n"
+            f"🏷 {_esc(rule.name)}\n\n"
+            f"{'✅ Состояние: включено' if rule.enabled else '⬜ Состояние: выключено'}\n"
+            f"📦 На складе: {'∞ (без файла)' if rule.infinite else str(self._stock(rule).count()) + ' ед.'}\n"
+            f"📷 Фото: {photo_label}\n\n"
+            f"📂 Подкатегория: {rule.subcategory_id or 'любая'}\n"
+            f"🔎 Название лота содержит: {_esc(rule.description_contains or rule.description_exact or '—')}\n\n"
+            f"⏳ Задержка выдачи: {rule.delay_seconds if rule.delay_seconds is not None else 'общая'} сек\n"
+            f"📉 Порог низкого остатка: {rule.low_stock_threshold if rule.low_stock_threshold is not None else 'общий'}\n\n"
             f"<b>Шаблон сообщения:</b>\n<code>{_esc(rule.template)}</code>"
         )
         rows = [
@@ -1525,6 +1570,7 @@ class TelegramPanel(PanelExtraMixin):
              ("🔎 Поиск по складу", f"del:search:{index}")],
             [("✏️ Шаблон", f"del:template:{index}"),
              ("🏷 Переименовать", f"del:rename:{index}")],
+            [(f"📷 Фото: {photo_label}", f"del:photo:{index}")],
             [(f"{_flag(rule.multi_delivery, 'multi_delivery')} Мультивыдача", f"del:multi:{index}"),
              (f"{'✅' if rule.infinite else '⬜'} Без файла (∞)", f"del:infinite:{index}")],
             [(f"{_flag(rule.auto_restore, 'restore_lots')} Восстановление лота", f"del:restore:{index}"),
@@ -1537,6 +1583,69 @@ class TelegramPanel(PanelExtraMixin):
             [("⬅️ К списку", "menu:delivery")],
         ]
         self._show(chat_id, text, rows, message_id)
+
+    # --- фото автовыдачи ------------------------------------------------------
+    def _uploaded_photos(self) -> list[dict]:
+        photos = self.config.data.get("uploaded_photos") or []
+        return [ph for ph in photos if isinstance(ph, dict)
+                and str(ph.get("id") or "").isdigit()]
+
+    def _register_photo(self, image_id: Any) -> str:
+        """Запомнить загруженное фото; возвращает номер вида photo123."""
+        photo_id = int(image_id)
+        with self.config._lock:
+            photos = self._uploaded_photos()
+            if photo_id not in [int(ph["id"]) for ph in photos]:
+                photos.append({"id": photo_id, "at": int(time.time())})
+                self.config.data["uploaded_photos"] = photos
+                self.config.save()
+        return f"photo{photo_id}"
+
+    def _show_delivery_photos(self, chat_id: int,
+                              message_id: int | None = None) -> None:
+        photos = self._uploaded_photos()
+        lines = ["📷 <b>Фото автовыдачи</b>", "",
+                 "Отправь фото боту — он загрузит его на FunPay и "
+                 "присвоит номер вида photo1234567890. Номер можно "
+                 "привязать к правилу автовыдачи: при выдаче фото "
+                 "сразу уйдёт покупателю в чат.", ""]
+        rows = [[("➕ Загрузить фото", "del:photo_upload")]]
+        if photos:
+            lines.append("Загруженные фото:")
+            for ph in photos:
+                lines.append(f"📷 photo{ph['id']}")
+                rows.append([(f"🗑 photo{ph['id']}",
+                              f"del:photo_del:{ph['id']}")])
+        else:
+            lines.append("Загруженных фото пока нет.")
+        rows.append([("⬅️ Назад", "menu:delivery")])
+        self._show(chat_id, "\n".join(lines), rows, message_id)
+
+    def _show_rule_photo(self, chat_id: int, index: int,
+                         message_id: int | None = None) -> None:
+        rules = self._delivery_rules()
+        if not (0 <= index < len(rules)):
+            self._show_delivery(chat_id, message_id)
+            return
+        rule = rules[index]
+        photos = self._uploaded_photos()
+        lines = ["📷 <b>Фото правила</b>", "",
+                 f"🏷 {_esc(rule.name)}",
+                 f"Сейчас: {('photo' + str(rule.photo_id)) if rule.photo_id else 'не привязано'}",
+                 "",
+                 "При автовыдаче фото сразу отправится покупателю "
+                 "в чат. Выбери из загруженных, укажи номер "
+                 "(photo123… или просто число) или загрузи новое.", ""]
+        rows = [[("➕ Загрузить фото", f"del:photo_upload_rule:{index}")],
+                [("✏️ Указать номер", f"del:photo_number:{index}")]]
+        for ph in photos:
+            mark = "✅ " if int(ph["id"]) == rule.photo_id else ""
+            rows.append([(f"{mark}📷 photo{ph['id']}",
+                          f"del:photo_pick:{index}:{ph['id']}")])
+        if rule.photo_id:
+            rows.append([("⬜ Отвязать фото", f"del:photo_clear:{index}")])
+        rows.append([("⬅️ Назад", f"del:rule:{index}")])
+        self._show(chat_id, "\n".join(lines), rows, message_id)
 
     def _callback_delivery(self, data: str, chat_id: int, message_id: int, user_id: int) -> None:
         parts = data.split(":")
@@ -1663,11 +1772,75 @@ class TelegramPanel(PanelExtraMixin):
                 "Пришлите «-», чтобы ничего не отправлять. /cancel — отмена.")
             return
 
+        if action == "photos":
+            self._show_delivery_photos(chat_id, message_id)
+            return
+        if action == "photo_upload":
+            self._pending[user_id] = {
+                "action": "upload_image",
+                "data": {"type": "chat", "register": True}}
+            self._screen(
+                chat_id,
+                "📷 Пришли фото (PNG/JPG, можно файлом) — загружу на "
+                "FunPay и присвою номер вида photo1234567890. "
+                "/cancel — отмена.",
+                [[("⬅️ Отмена", "del:photos")]])
+            return
+        if action == "photo_del" and len(parts) > 2:
+            photo_id = parts[2]
+            with self.config._lock:
+                self.config.data["uploaded_photos"] = [
+                    ph for ph in self._uploaded_photos()
+                    if str(ph["id"]) != photo_id]
+                self.config.save()
+            self._note(chat_id, f"🗑 photo{_esc(photo_id)} убрано из списка "
+                                "(правила с этим фото не тронуты).")
+            self._show_delivery_photos(chat_id, message_id)
+            return
+
         index = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
         if not (0 <= index < len(rules)):
             self._show_delivery(chat_id, message_id)
             return
         rule = rules[index]
+
+        if action == "photo":
+            self._show_rule_photo(chat_id, index, message_id)
+            return
+        if action == "photo_upload_rule":
+            self._pending[user_id] = {
+                "action": "upload_image",
+                "data": {"type": "chat", "register": True,
+                         "rule_index": index}}
+            self._screen(
+                chat_id,
+                "📷 Пришли фото (PNG/JPG, можно файлом) — загружу на "
+                "FunPay, присвою номер и привяжу к этому правилу. "
+                "/cancel — отмена.",
+                [[("⬅️ Отмена", f"del:photo:{index}")]])
+            return
+        if action == "photo_pick" and len(parts) > 3 \
+                and parts[3].isdigit():
+            rule.photo_id = int(parts[3])
+            self._save_delivery_rules(rules)
+            self._note(chat_id, f"📷 К правилу привязано photo{parts[3]}.")
+            self._show_rule_photo(chat_id, index, message_id)
+            return
+        if action == "photo_clear":
+            rule.photo_id = None
+            self._save_delivery_rules(rules)
+            self._show_rule_photo(chat_id, index, message_id)
+            return
+        if action == "photo_number":
+            self._pending[user_id] = {
+                "action": "del_photo_number",
+                "data": {"rule_index": index}}
+            self._screen(
+                chat_id,
+                "Пришли номер фото: photo1234567890 или просто число. "
+                "/cancel — отмена.",
+                [[("⬅️ Отмена", f"del:photo:{index}")]])
+            return
 
         if action == "rule":
             self._show_delivery_rule(chat_id, index, message_id)
@@ -1770,14 +1943,12 @@ class TelegramPanel(PanelExtraMixin):
     # --- автоответы ---------------------------------------------------------------
     def _show_answers(self, chat_id: int, message_id: int | None = None,
                       page: int = 0) -> None:
-        """Автоответы: команды продавца, правила покупателям, заготовки."""
+        """Автоответы: команды продавца и правила покупателям."""
         commands = self.config.seller_command_items()
         rules = self._answer_rules()
-        templates_list = self.config.data.get("reply_templates") or []
         rows = [
             [(f"⌨️ Команды продавца ({len(commands)})", "ans:commands")],
             [(f"💬 Автоответы покупателям ({len(rules)})", "ans:rules")],
-            [(f"📝 Заготовки ответов ({len(templates_list)})", "ans:tpl_list")],
             [("⬅️ Назад", "menu:main")],
         ]
         self._show(
@@ -1787,8 +1958,7 @@ class TelegramPanel(PanelExtraMixin):
             "команду в чат FunPay или в тему синк-группы, бот сразу "
             "отправляет покупателю её заготовку (сама команда не уходит).\n"
             "💬 <b>Автоответы покупателям</b> — бот сам отвечает на фразы "
-            "покупателя, включая «продавец вернул деньги».\n"
-            "📝 <b>Заготовки</b> — готовые тексты для отправки кнопкой.",
+            "покупателя, включая «продавец вернул деньги».",
             rows, message_id)
 
     def _show_seller_commands(self, chat_id: int,
@@ -1972,32 +2142,9 @@ class TelegramPanel(PanelExtraMixin):
             self._show_answer_rules(chat_id, message_id,
                                int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0)
             return
-        if action == "tpl_list":
-            self._show_reply_templates(chat_id, message_id)
-            return
-        if action == "tpl_add":
-            self._pending[user_id] = {"action": "reply_template_add", "data": {}}
-            self._screen(
-                chat_id,
-                "Пришлите текст заготовки ответа. Переменная $username подставится "
-                "при отправке. /cancel — отмена.")
-            return
-        if action in ("tpl_del", "tpl_del_yes"):
-            templates_list = [str(t) for t in self.config.data.get("reply_templates") or []]
-            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
-            if not (0 <= idx < len(templates_list)):
-                self._show_reply_templates(chat_id, message_id)
-                return
-            if action == "tpl_del":
-                self._show(chat_id,
-                           f"Удалить заготовку?\n\n<code>{_esc(templates_list[idx])}</code>",
-                           [[("🗑 Да, удалить", f"ans:tpl_del_yes:{idx}"),
-                             ("⬅️ Нет", "ans:tpl_list")]], message_id)
-            else:
-                del templates_list[idx]
-                self.config.data["reply_templates"] = templates_list
-                self.config.save()
-                self._show_reply_templates(chat_id, message_id)
+        if action in ("tpl_list", "tpl_add", "tpl_del", "tpl_del_yes"):
+            # «Заготовки ответов» убраны: старые callback — в Автоответы.
+            self._show_answers(chat_id, message_id)
             return
 
         index = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
@@ -2056,23 +2203,6 @@ class TelegramPanel(PanelExtraMixin):
             del rules[index]
             self._save_answer_rules(rules)
             self._show_answer_rules(chat_id, message_id)
-
-    def _show_reply_templates(self, chat_id: int,
-                              message_id: int | None = None) -> None:
-        templates_list = [str(t) for t in self.config.data.get("reply_templates") or []]
-        rows = []
-        for i, text in enumerate(templates_list):
-            rows.append([(f"📝 {text[:50]}", f"ans:tpl_del:{i}")])
-        rows.append([("➕ Добавить заготовку", "ans:tpl_add")])
-        rows.append([("⬅️ Назад", "menu:answers")])
-        self._show(
-            chat_id,
-            "📝 <b>Заготовки ответов</b>\n\n"
-            "Готовые тексты, которые можно отправить покупателю кнопкой "
-            "«Заготовки» под уведомлением о сообщении. Нажмите заготовку, "
-            "чтобы удалить её.\n\n"
-            + ("Заготовок пока нет." if not templates_list else f"Заготовок: {len(templates_list)}"),
-            rows, message_id)
 
     # --- уведомления ----------------------------------------------------------------
     def _show_notify(self, chat_id: int, message_id: int | None = None) -> None:
@@ -2495,6 +2625,10 @@ class TelegramPanel(PanelExtraMixin):
             key = "check_interval_seconds" if action == "raise_check" else "min_interval_seconds"
             self.config.section("raise")[key] = seconds
             self.config.save()
+            if action == "raise_check":
+                # Та же настройка, что расписание поднятия в «⏰ Время».
+                from .schedules import Scheduler
+                Scheduler(self.config).set_interval_mode("raise")
             done()
             self._note(chat_id, "✅ Сохранено, применяется сразу.")
             self._show_raise(chat_id)

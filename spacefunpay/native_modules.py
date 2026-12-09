@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import templates
+from .schedules import Scheduler
 
 logger = logging.getLogger("spacefunpay.native")
 
@@ -76,6 +77,8 @@ DEFAULT_NATIVE: dict[str, Any] = {
         "enabled": False,
         "mode": "notify",          # notify | auto (auto — менять цены)
         "interval_minutes": 1,     # Maxim задаёт сам в панели, дефолт 1 мин
+        "sbp_interval_minutes": 60,  # проверка ставок СБП; та же настройка
+        # редактируется в демпинге и в «⏰ Время», дублей нет
         "currency": "₽",
         "competitors_limit": 10,
         "notify_admin": True,
@@ -370,9 +373,7 @@ class NativeModules:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_price_cycle = 0.0
-        self._last_sbp_check = 0.0
-        self._last_sras_check = 0.0
+        self.scheduler = Scheduler(config)
         self._old_orders_cache: tuple[float, str] | None = None
         self._stats_cache: tuple[float, str] | None = None
         self.state: dict[str, Any] = {
@@ -391,6 +392,31 @@ class NativeModules:
         self._sleep = time.sleep
         self.load_state()
 
+    # Последние запуски циклов живут в расписаниях (переживают рестарт).
+    @property
+    def _last_price_cycle(self) -> float:
+        return self.scheduler.last_run("demping")
+
+    @_last_price_cycle.setter
+    def _last_price_cycle(self, value: float) -> None:
+        self.scheduler.set_last_run("demping", value)
+
+    @property
+    def _last_sbp_check(self) -> float:
+        return self.scheduler.last_run("sbp_rates")
+
+    @_last_sbp_check.setter
+    def _last_sbp_check(self, value: float) -> None:
+        self.scheduler.set_last_run("sbp_rates", value)
+
+    @property
+    def _last_sras_check(self) -> float:
+        return self.scheduler.last_run("sras")
+
+    @_last_sras_check.setter
+    def _last_sras_check(self, value: float) -> None:
+        self.scheduler.set_last_run("sras", value)
+
     # --- настройки -------------------------------------------------------------
     def settings(self, name: str) -> dict[str, Any]:
         raw = self.config.section("native").get(name)
@@ -407,6 +433,22 @@ class NativeModules:
                 self.config.section("native")[name] = section
             section[key] = value
             self.config.save()
+        if name == "confirm_reminder" and key == "delay_hours":
+            # Новая задержка действует и на уже оплаченные заказы:
+            # срок напоминания пересчитывается от оплаты.
+            try:
+                delay = max(0.01, float(value or 12)) * 3600
+            except (TypeError, ValueError):
+                return
+            with self._lock:
+                changed = False
+                for item in self.state["confirm_queue"].values():
+                    paid_at = float(item.get("paid_at") or 0)
+                    if paid_at:
+                        item["due"] = paid_at + delay
+                        changed = True
+                if changed:
+                    self.save_state()
 
     def toggle(self, name: str, key: str = "enabled") -> bool:
         value = not bool(self.settings(name).get(key))
@@ -602,11 +644,12 @@ class NativeModules:
         # Напоминание подтвердить: таймер от оплаты (как в плагине).
         cfg = self.settings("confirm_reminder")
         if cfg.get("enabled") and status in ("PAID", ""):
-            delay = max(1, int(cfg.get("delay_hours") or 12)) * 3600
+            delay = max(0.01, float(cfg.get("delay_hours") or 12)) * 3600
             with self._lock:
                 self.state["confirm_queue"][order_id] = {
                     "chat_id": getattr(order, "chat_id", None),
                     "buyer": str(getattr(order, "buyer_username", "") or ""),
+                    "paid_at": time.time(),
                     "due": time.time() + delay,
                     "title": str(getattr(order, "title", "") or ""),
                 }
@@ -632,7 +675,8 @@ class NativeModules:
                     <= float(cfg.get("max_amount") or 10 ** 9)
                     and buyer.casefold() not in
                     [str(x).casefold() for x in cfg.get("ignore_list") or []]):
-                interval = max(1, int(cfg.get("interval_hours") or 24)) * 3600
+                interval = max(0.01, float(
+                    cfg.get("interval_hours") or 24)) * 3600
                 with self._lock:
                     self.state["review_queue"][order_id] = {
                         "chat_id": getattr(order, "chat_id", None),
@@ -760,26 +804,22 @@ class NativeModules:
         self._due_confirm_reminders(now)
         self._due_review_reminders(now)
         if self.settings("sras").get("notify") \
-                and now - self._last_sras_check >= 900:
-            self._last_sras_check = now
+                and self.scheduler.due_and_mark("sras", now):
             self.check_sras(notify=True)
-        # Ставки СБП по категориям перепроверяем раз в час: они разные
-        # у игр и меняются в течение дня. Работает и при выключенном
-        # демпинге (режим уведомлений), цены при этом не трогаются.
-        if self.account is not None and now - self._last_sbp_check >= 3600:
-            self._last_sbp_check = now
+        # Ставки СБП по категориям перепроверяем по расписанию (дефолт
+        # раз в час, Maxim меняет в демпинге или в «⏰ Время» — одна
+        # настройка): они разные у игр и меняются в течение дня.
+        # Работает и при выключенном демпинге (режим уведомлений),
+        # цены при этом не трогаются.
+        if self.account is not None \
+                and self.scheduler.due_and_mark("sbp_rates", now):
             self.refresh_sbp_rates(now=now)
         cfg = self.settings("price_optimizer")
-        # Интервал задаёт Maxim в панели (минуты, можно дробный, напр. 0.5);
-        # применяется сразу, без рестарта. Минимум 30 секунд.
-        try:
-            interval = float(cfg.get("interval_minutes") or 1)
-        except (TypeError, ValueError):
-            interval = 1.0
+        # Расписание проверки цен задаёт Maxim (интервал в демпинге или
+        # «⏰ Время», либо время суток); применяется без рестарта.
         if cfg.get("enabled") and now >= float(
                 self.state.get("price_backoff_until") or 0) \
-                and now - self._last_price_cycle >= max(30.0, interval * 60):
-            self._last_price_cycle = now
+                and self.scheduler.due_and_mark("demping", now):
             self.price_cycle()
 
     def _order_status(self, order_id: str) -> str | None:
@@ -839,7 +879,7 @@ class NativeModules:
         if not cfg.get("enabled"):
             return
         attempts = int(cfg.get("attempts") or 0)
-        interval = max(1, int(cfg.get("interval_hours") or 24)) * 3600
+        interval = max(0.01, float(cfg.get("interval_hours") or 24)) * 3600
         with self._lock:
             due = [(oid, dict(item)) for oid, item
                    in self.state["review_queue"].items()
@@ -1029,8 +1069,14 @@ class NativeModules:
         return text
 
     # --- демпинг / оптимизатор цен ------------------------------------------------------
-    # Ставка СБП живёт час: у игр она разная и меняется в течение дня.
-    SBP_TTL = 3600
+    # Ставка СБП кэшируется на интервал её проверки из расписания
+    # (дефолт час): у игр она разная и меняется в течение дня.
+    @property
+    def SBP_TTL(self) -> float:
+        spec = self.scheduler.get_spec("sbp_rates")
+        if spec.get("mode") == "interval":
+            return float(spec["seconds"])
+        return 3600.0
 
     def _cached_sbp_coef(self, subcategory_id: int) -> float:
         cached = (self.state.get("sbp_coef") or {}).get(

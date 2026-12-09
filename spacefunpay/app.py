@@ -23,6 +23,7 @@ from .config import Config
 from .engine import FunPayEngine
 from .native_modules import NativeModules
 from .plugins import PluginContext, PluginManager
+from .schedules import Scheduler
 from .storage import StateStore
 from .telegram_bot import TelegramPanel
 from .updater import BotUpdater
@@ -111,6 +112,7 @@ class SpaceFunPayApp:
             native=self.native,
         )
         self.chat_sync._main_bot_getter = lambda: self.panel.bot
+        self.scheduler = Scheduler(self.config)
         plugin_context.panel = self.panel
 
     def _disable_old_chat_sync_plugin(self) -> None:
@@ -200,6 +202,8 @@ class SpaceFunPayApp:
         # Доп-боты синхронизации инициализируются по сети в фоне.
         self.chat_sync.start_background()
         self.native.start()
+        threading.Thread(target=self._schedule_loop,
+                         name="spacefunpay-schedules", daemon=True).start()
         self.plugins.load_async()
 
         if self.config.golden_key:
@@ -224,6 +228,49 @@ class SpaceFunPayApp:
         # через 90 сек. Вся очистка выше уже сделана — выходим сразу.
         logging.shutdown()
         os._exit(0)
+
+    def _schedule_loop(self) -> None:
+        """Расписания приложения: сверка лотов и отправка бэкапа.
+
+        Остальные циклы (демпинг, ставки СБП, поднятие, режим торговли)
+        смотрят свои расписания сами; здесь только те, у кого нет
+        собственного цикла. Дефолт обоих — выключено, время задаёт
+        Maxim в «⏰ Время».
+        """
+        while not self._stop_requested.wait(20):
+            try:
+                if self.scheduler.due("lots_scan") \
+                        and self.engine.account is not None:
+                    self.scheduler.due_and_mark("lots_scan")
+                    if not self.engine.lots_scan_running:
+                        ok, message = self.engine.start_lots_scan()
+                        logger.info("Сверка лотов по расписанию: %s",
+                                    message if ok else
+                                    f"не запустилась ({message})")
+                if self.scheduler.due_and_mark("backup"):
+                    self._send_scheduled_backup()
+            except Exception:  # noqa: BLE001 - расписание не роняет бота
+                logger.exception("Ошибка цикла расписаний")
+
+    def _send_scheduled_backup(self) -> None:
+        from .backup import create_backup
+
+        try:
+            data = create_backup(self.base_dir)
+        except Exception:
+            logger.exception("Бэкап по расписанию не создался")
+            return
+        sent = 0
+        for admin_id in self.config.admin_ids:
+            try:
+                self.panel._send_document(
+                    admin_id, "spacefunpay-backup.zip", data,
+                    caption="🗄 Бэкап SpaceFunPay по расписанию")
+                sent += 1
+            except Exception:
+                logger.exception("Бэкап по расписанию не ушёл админу %s",
+                                 admin_id)
+        logger.info("Бэкап по расписанию отправлен админам: %s", sent)
 
     def shutdown(self) -> None:
         """Остановка всех подсистем без ожидания долгих потоков."""

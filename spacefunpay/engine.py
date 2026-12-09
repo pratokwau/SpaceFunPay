@@ -24,6 +24,7 @@ from .lots import (DEFAULT_SCAN_SPEED, SCAN_SPEEDS, LotsCache, LotsScanner,
                    catalog_entries, lot_namespace, lot_to_dict, order_entries,
                    scannable_entries)
 from .plugins import PluginContext, PluginManager
+from .schedules import Scheduler
 from .storage import StateStore
 
 logger = logging.getLogger("spacefunpay.engine")
@@ -397,6 +398,33 @@ class EventHandler:
             logger.info("Заказ %s: нет правила автовыдачи", getattr(order, "id", "?"))
 
 
+    def _order_message_delay(self, key: str) -> float:
+        """Задержка сообщения по заказу из панели, секунды (0 — сразу)."""
+        try:
+            minutes = float(self.config.section("order_messages")
+                            .get(key) or 0)
+        except (TypeError, ValueError):
+            minutes = 0.0
+        return max(0.0, minutes) * 60
+
+    def _send_order_message(self, chat_id: Any, text: str,
+                            delay_seconds: float, what: str,
+                            order_id: Any) -> None:
+        def send() -> None:
+            try:
+                self.send_to_buyer(chat_id, text)
+            except Exception:
+                logger.exception("%s по заказу %s не ушло", what, order_id)
+
+        if delay_seconds > 0:
+            timer = threading.Timer(delay_seconds, send)
+            timer.daemon = True
+            timer.start()
+            logger.info("%s по заказу %s уйдёт через %.0f сек",
+                        what, order_id, delay_seconds)
+        else:
+            send()
+
     def _maybe_after_payment(self, order: Any) -> None:
         """Своё сообщение после оплаты. По умолчанию ВЫКЛЮЧЕНО: у продавца
         оно обычно уже настроено в самом лоте на FunPay, дублировать нельзя."""
@@ -411,8 +439,10 @@ class EventHandler:
         text_template = self.config.template("after_payment")
         if not text_template:
             return
-        try:
-            self.send_to_buyer(chat_id, templates.render(text_template, {
+        if order_id is not None:
+            self.state.mark_paid_message_sent(order_id)
+        self._send_order_message(
+            chat_id, templates.render(text_template, {
                 "username": getattr(order, "buyer_username", "") or "",
                 "buyer_id": getattr(order, "buyer_id", "") or "",
                 "order_id": order_id or "",
@@ -421,12 +451,9 @@ class EventHandler:
                 "currency": getattr(order, "currency", "") or "",
                 "chat_id": chat_id,
                 "seller": str(getattr(self.account, "username", "") or ""),
-            }))
-            if order_id is not None:
-                self.state.mark_paid_message_sent(order_id)
-        except Exception:
-            logger.exception("Сообщение после оплаты по заказу %s не ушло",
-                             order_id)
+            }),
+            self._order_message_delay("after_payment_delay_minutes"),
+            "Сообщение после оплаты", order_id)
 
     def _is_seller_message(self, message: Any) -> bool:
         author_id = getattr(message, "author_id", None)
@@ -700,8 +727,10 @@ class EventHandler:
                 str(getattr(order, "buyer_username", "") or ""),
                 getattr(order, "buyer_id", None), "response"):
             return
-        try:
-            self.send_to_buyer(chat_id, templates.render(text_template, {
+        if order_id is not None:
+            self.state.mark_order_confirmed(order_id)
+        self._send_order_message(
+            chat_id, templates.render(text_template, {
                 "username": getattr(order, "buyer_username", "") or "",
                 "buyer_id": getattr(order, "buyer_id", "") or "",
                 "order_id": order_id or "",
@@ -709,11 +738,9 @@ class EventHandler:
                 "price": getattr(order, "price", getattr(order, "sum", "")),
                 "currency": getattr(order, "currency", "") or "",
                 "seller": str(getattr(self.account, "username", "") or ""),
-            }))
-            if order_id is not None:
-                self.state.mark_order_confirmed(order_id)
-        except Exception:
-            logger.exception("Ответ на подтверждение заказа %s не ушёл", order_id)
+            }),
+            self._order_message_delay("confirm_delay_minutes"),
+            "Ответ на подтверждение заказа", order_id)
 
     def on_order_status(self, order: Any) -> None:
         self.state.record_sale(
@@ -913,6 +940,7 @@ class FunPayEngine:
         self.chat_sync = chat_sync
         self.handler = EventHandler(config, base_dir, state, notifier, plugins)
         self.handler.chat_sync = chat_sync
+        self.scheduler = Scheduler(config)
         self.account: Any = None
         self.runner: Any = None
         self.offers_hidden: bool | None = None
@@ -984,14 +1012,19 @@ class FunPayEngine:
         return True, message
 
     def check_offers_hidden(self, force: bool = False) -> bool | None:
-        """Прочитать режим предложений с account/settings (кэш 5 минут).
+        """Прочитать режим предложений с account/settings.
+
+        Период — расписание «Режим торговли» (дефолт 5 минут).
 
         Сайт — источник правды: скрыты предложения — фон почти выключен
         (вечный онлайн, автовыдача/заказы, приветствие), команды продавца
         работают. При смене режима уведомление админу один раз.
         """
         now = time.time()
-        if not force and now - self._offers_checked_at < 300:
+        spec = self.scheduler.get_spec("trade_mode")
+        ttl = float(spec["seconds"]) if spec.get("mode") == "interval" \
+            else 300.0
+        if not force and now - self._offers_checked_at < ttl:
             return self.offers_hidden
         if self.account is None:
             return self.offers_hidden
@@ -1092,16 +1125,18 @@ class FunPayEngine:
     def _session_loop(self) -> None:
         """Сессия и режим предложений.
 
-        Раз в 5 минут смотрим account/settings (скрыты ли предложения),
-        раз в час обновляем сессию (вечный онлайн; при скрытых
-        предложениях не обновляем). При ошибке авторизации бэкофф.
+        По расписанию «Режим торговли» (дефолт 5 минут) смотрим
+        account/settings (скрыты ли предложения), раз в час обновляем
+        сессию (вечный онлайн; при скрытых предложениях не обновляем).
+        При ошибке авторизации бэкофф.
         """
         failures = 0
         last_refresh = 0.0
-        while not self._stop.wait(300):
+        while not self._stop.wait(5):
             if self.account is None:
                 continue
-            self.check_offers_hidden()
+            if self.scheduler.due_and_mark("trade_mode"):
+                self.check_offers_hidden(force=True)
             if self.offers_hidden:
                 continue
             if time.time() - last_refresh < \
@@ -1123,16 +1158,18 @@ class FunPayEngine:
                         "/menu → 🔑 FunPay.", kind="system")
 
     def _raise_loop(self) -> None:
+        # Период проверки — расписание «Поднятие лотов» (та же настройка,
+        # что интервал в разделе поднятия; дефолт 5 минут).
         while not self._stop.wait(5):
-            if not self.config.module_enabled("auto_raise") or self.account is None:
+            if not self.config.module_enabled("auto_raise") \
+                    or self.account is None:
+                continue
+            if not self.scheduler.due_and_mark("raise"):
                 continue
             try:
                 self.raise_due_categories()
             except Exception:
                 logger.exception("Ошибка автоподнятия лотов")
-            interval = int(self.config.section("raise").get("check_interval_seconds") or 300)
-            if self._stop.wait(max(30, interval)):
-                break
 
     # --- кэш своих лотов и защита от 429 -----------------------------------------
     @staticmethod

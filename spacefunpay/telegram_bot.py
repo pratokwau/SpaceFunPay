@@ -44,7 +44,6 @@ MODULE_TITLES = {
     "auto_delivery": "🚀 Автовыдача",
     "auto_response": "💬 Автоответчик",
     "auto_raise": "⬆️ Автоподнятие лотов",
-    "always_online": "🟢 Вечный онлайн",
     "greeting": "👋 Приветствие",
     "restore_lots": "♻️ Восстановление лотов",
     "deactivate_empty": "⏸ Деактивация при пустом складе",
@@ -1303,7 +1302,7 @@ class TelegramPanel(PanelExtraMixin):
             self.show_main_menu(chat_id, message_id)
         elif data.startswith("mod:"):
             name = data.split(":", 1)[1]
-            if name in MODULE_TITLES:
+            if name in MODULE_TITLES:  # always_online сюда не входит
                 self.config.set_module(name, not self.config.module_enabled(name))
                 self._toast(chat_id, "✅ Включено" if self.config.module_enabled(name)
                             else "⬜ Выключено")
@@ -1401,8 +1400,10 @@ class TelegramPanel(PanelExtraMixin):
             f"прокси: {_esc(proxy['https'] if proxy else 'нет')}\n"
             f"Локаль FunPay: {self.config.locale}\n"
             f"Задержка запросов: {self.config.requests_delay:g} сек\n"
-            f"Вечный онлайн: "
-            f"{'✅ включён' if self.config.module_enabled('always_online') else '⬜ выключен'}\n"
+            "Вечный онлайн: "
+            + ("🙈 выключен режимом торговли (предложения скрыты)"
+               if getattr(self.engine, "offers_hidden", None)
+               else "✅ включён всегда, пока бот активен") + "\n"
             f"{self._offers_mode_line()}\n"
             "Режим предложений бот сам смотрит на сайте "
             "(настройки аккаунта → Торговля), ручного тумблера нет."
@@ -1411,9 +1412,7 @@ class TelegramPanel(PanelExtraMixin):
             [("🔑 Сменить golden_key", "funpay:golden")],
             [("🌐 Сменить user-agent", "funpay:ua"),
              ("🧦 Прокси FunPay", "set:proxies")],
-            [(f"{'✅' if self.config.module_enabled('always_online') else '⬜'} "
-              "Вечный онлайн", "mod:always_online"),
-             ("🌍 Локаль FunPay", "set:locale")],
+            [("🌍 Локаль FunPay", "set:locale")],
             [("⏱ Задержка запросов", "set:req_delay"),
              ("⭐ Ограничения SRAS", "nat:sras")],
             [("🔌 Проверить подключение", "funpay:test"),

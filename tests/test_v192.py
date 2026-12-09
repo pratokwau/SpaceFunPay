@@ -262,6 +262,26 @@ class TestDempingScreensFormatting(PanelBase):
             self.panel._handle_callback(self.call(data))
             self.assertIn("панель управления", self.last_text())
 
+    def test_always_online_has_no_toggle(self):
+        # Старый конфиг always_online=false игнорируется: тумблера нет,
+        # онлайн включён всегда, пока предложения показываются.
+        self.config.set_module("always_online", False)
+        self.engine.offers_hidden = False
+        self.panel.show_main_menu(111, fresh=True)
+        self.panel._handle_callback(self.call("menu:funpay"))
+        text = self.last_text()
+        self.assertIn("Вечный онлайн: ✅ включён всегда", text)
+        self.assertIn("Предложения показываются", text)
+        self.assertFalse(any(d == "mod:always_online"
+                             for _t, d in self.last_buttons()))
+        # Скрытые предложения: онлайн выключен режимом торговли.
+        self.engine.offers_hidden = True
+        self.panel._handle_callback(self.call("menu:funpay"))
+        self.assertIn("выключен режимом торговли", self.last_text())
+        # Старый callback тумблера конфиг не переключает.
+        self.panel._handle_callback(self.call("mod:always_online"))
+        self.assertFalse(self.config.module_enabled("always_online"))
+
 
 if __name__ == "__main__":
     unittest.main()

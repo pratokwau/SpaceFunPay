@@ -1051,10 +1051,11 @@ class FunPayEngine:
         return self.start()
 
     def _event_loop(self) -> None:
-        # Вечный онлайн: сам runner регулярно дёргает FunPay, аккаунт виден
-        # онлайн, пока включён модуль always_online. Если модуль выключен,
-        # события всё равно нужны для автовыдачи/уведомлений, поэтому опрос
-        # продолжается, но с увеличенным интервалом.
+        # Вечный онлайн всегда включён, пока бот активен и предложения
+        # показываются: runner регулярно дёргает FunPay, аккаунт виден
+        # онлайн. Ручного тумблера нет (старый always_online в конфиге
+        # игнорируется); при скрытых предложениях опрос реже, но
+        # события и команды продавца продолжают приходить.
         try:
             api = load_funpay_api()
             self.runner = api.Runner(self.account)
@@ -1072,10 +1073,9 @@ class FunPayEngine:
                 loop_thread.start()
                 self._threads.append(loop_thread)
             delay = self.config.requests_delay
-            if not self.config.module_enabled("always_online") \
-                    or self.offers_hidden:
-                # Вечный онлайн выключен (или предложения скрыты): опрос
-                # реже, но события и команды продавца продолжают приходить.
+            if self.offers_hidden:
+                # Предложения скрыты: вечный онлайн выключен режимом
+                # торговли, опрос реже.
                 delay = max(delay, 30.0)
             for event in self.runner.listen(requests_delay=delay):
                 if self._stop.is_set():

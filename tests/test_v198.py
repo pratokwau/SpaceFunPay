@@ -44,7 +44,7 @@ class TestCashbackGamesList(PanelBase):
         ])
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.8")
+        self.assertEqual(__version__, "1.9.9")
 
     def test_games_from_rules_and_cache(self):
         games = self.panel._cashback_games_list()
@@ -64,9 +64,8 @@ class TestCashbackGamesList(PanelBase):
         self.assertTrue(any(
             "Игры, где кэшбек не применяется: выбрано 0 из 3" in t
             for t in labels), labels)
-        self.assertTrue(any(
-            "Игры без изменения цены: выбрано 0 из 3" in t
-            for t in labels), labels)
+        self.assertFalse(any("без изменения цены" in t
+                             for t in labels), labels)
 
     def test_select_and_unselect_updates_counter(self):
         self.panel.show_main_menu(111, fresh=True)

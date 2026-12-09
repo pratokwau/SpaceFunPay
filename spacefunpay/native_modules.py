@@ -87,7 +87,6 @@ DEFAULT_NATIVE: dict[str, Any] = {
         "cashback_mode": "without",  # with | without
         "cashback_games": [],        # игры с изменением кэшбека
         "cashback_no_games": [],     # игры без кэшбека
-        "cashback_frozen_games": [],  # цена вообще не меняется
         "withdraw_fee_percent": 3,   # комиссия на вывод, %
         "competitors_limit": 10,
         "notify_admin": True,
@@ -335,8 +334,7 @@ def buyer_to_base_price(buyer_price: float, coefficient: float) -> float:
 
 
 # Группы игр кэшбека: игра только в одной группе (1.9.7).
-CASHBACK_GROUPS = ("cashback_games", "cashback_no_games",
-                   "cashback_frozen_games")
+CASHBACK_GROUPS = ("cashback_games", "cashback_no_games")
 
 
 def cashback_amount(price: float) -> float:
@@ -482,6 +480,10 @@ class NativeModules:
         merged = dict(DEFAULT_NATIVE.get(name) or {})
         if isinstance(raw, dict):
             merged.update(raw)
+        if name == "price_optimizer":
+            # 1.9.9: третьей группы кэшбека больше нет; старый ключ
+            # в конфиге игнорируем, игры из неё не заморожены.
+            merged.pop("cashback_frozen_games", None)
         return merged
 
     def set_setting(self, name: str, key: str, value: Any) -> None:
@@ -1220,7 +1222,7 @@ class NativeModules:
             return 3.0
 
     def cashback_group_of(self, game_key: Any) -> str | None:
-        """Группа игры: cashback_games / _no_ / _frozen_ или None."""
+        """Группа игры: cashback_games / cashback_no_games или None."""
         cfg = self.settings("price_optimizer")
         key = str(game_key)
         for group in CASHBACK_GROUPS:
@@ -1250,9 +1252,6 @@ class NativeModules:
         """Кэшбек учитывается: режим «с кэшбеком» + игра в группе."""
         return (self.cashback_mode() == "with"
                 and self.cashback_group_of(game_key) == "cashback_games")
-
-    def game_frozen(self, game_key: Any) -> bool:
-        return self.cashback_group_of(game_key) == "cashback_frozen_games"
 
     @staticmethod
     def rule_game_key(lot_id: Any, cache: dict[str, Any]) -> str:
@@ -1500,11 +1499,6 @@ class NativeModules:
             sub_id = rule.get("subcategory_id") or \
                 (cache.get(str(lot_id)) or {}).get("subcategory_id")
             if not sub_id:
-                stats["skipped"] += 1
-                continue
-            if self.game_frozen(self.rule_game_key(lot_id, cache)):
-                # Игра «без изменения цены»: какая цена стоит, такая
-                # и стоит — ни автоцен, ни уведомлений.
                 stats["skipped"] += 1
                 continue
             by_subcategory.setdefault(int(sub_id), []).append(

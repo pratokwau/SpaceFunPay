@@ -764,6 +764,13 @@ def _migrate(data: dict[str, Any], raw: dict[str, Any]) -> None:
         if isinstance(price, dict) and price.get("interval_minutes") in (60, 60.0):
             price["interval_minutes"] = 1
         data["panel_version"] = 190
+    # 1.9.9: группа кэшбека «без изменения цены» убрана; старый ключ
+    # удаляем, чтобы игры из неё больше не считались замороженными.
+    native = data.setdefault("native", {})
+    if isinstance(native, dict):
+        price = native.get("price_optimizer")
+        if isinstance(price, dict):
+            price.pop("cashback_frozen_games", None)
 
 
 # Ключи, которые нельзя отдавать в экспорте конфига открытым текстом.

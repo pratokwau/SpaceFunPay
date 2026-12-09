@@ -1399,11 +1399,10 @@ class PanelExtraMixin:
                "заполняются автоматически из лота и шаблона."),
             rows, message_id)
 
-    # --- кэшбек банка в демпинге (1.9.7, подписи 1.9.8) --------------------
+    # --- кэшбек банка в демпинге (1.9.7, подписи 1.9.8, две группы 1.9.9) ---
     CASHBACK_GROUP_TITLES = {
         "cashback_games": "💳 Игры, где кэшбек применяется",
         "cashback_no_games": "🚫 Игры, где кэшбек не применяется",
-        "cashback_frozen_games": "🧊 Игры без изменения цены",
     }
 
     def _cashback_games_list(self) -> dict:
@@ -1688,8 +1687,6 @@ class PanelExtraMixin:
             group_label = {
                 "cashback_games": "кэшбек применяется",
                 "cashback_no_games": "кэшбек не применяется",
-                "cashback_frozen_games": "игра без изменения цены — "
-                                         "демпинг цену не трогает",
             }.get(group or "", "игра не в группах кэшбека")
             money_lines += [
                 "",

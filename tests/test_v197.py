@@ -24,7 +24,7 @@ from spacefunpay.native_modules import (  # noqa: E402
 
 class TestCashbackMath(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.8")
+        self.assertEqual(__version__, "1.9.9")
 
     def test_cashback_whole_hundreds(self):
         self.assertEqual(cashback_amount(100), 1)
@@ -92,23 +92,29 @@ class TestCashbackGroups(DempingBase):
             self.native.toggle_cashback_game("cashback_no_games", 129))
         self.assertIsNone(self.native.cashback_group_of(129))
 
-    def test_frozen_game_not_touched(self):
+    def test_legacy_frozen_group_ignored(self):
+        # 1.9.9: третьей группы нет; старый ключ в конфиге не
+        # замораживает игру и не ломает цикл демпинга.
         self.native.save_price_rules({"111": self.rule(min_price=10)})
         self.native.set_setting("price_optimizer", "mode", "auto")
         self.native.engine.cached_lots = lambda: [
             {"id": 111, "category_id": 129, "subcategory_id": 1425}]
-        self.native.toggle_cashback_game("cashback_frozen_games", 129)
+        self.native.set_setting(
+            "price_optimizer", "cashback_frozen_games", ["129"])
+        self.assertNotIn("cashback_frozen_games",
+                         self.native.settings("price_optimizer"))
+        self.assertIsNone(self.native.cashback_group_of(129))
+        self.assertFalse(
+            self.native.toggle_cashback_game("cashback_frozen_games", 129))
         called = []
         self.native._public_lots = lambda sub: called.append(sub) or [
             lot(111, 300.0, "300 gold", seller(777)),
             lot(222, 100.0, "300 gold", seller(2, stars=5)),
         ]
         stats = self.native.price_cycle()
-        self.assertEqual(stats["changed"], 0)
-        self.assertEqual(stats["notified"], 0)
-        self.assertEqual(stats["skipped"], 1)
-        self.assertEqual(called, [])  # даже конкурентов не запрашиваем
-        self.assertEqual(self.sent, [])
+        self.assertEqual(called, [1425])
+        self.assertEqual(stats["skipped"], 0)
+        self.assertEqual(stats["changed"], 1)
 
 
 class TestCashbackPanel(PanelBase):
@@ -141,11 +147,13 @@ class TestCashbackPanel(PanelBase):
         buttons = [d for _t, d in self.last_buttons()]
         for expected in ("nat:demp_cb_games:cashback_games:0",
                          "nat:demp_cb_games:cashback_no_games:0",
-                         "nat:demp_cb_games:cashback_frozen_games:0",
                          "nat:demp_cb_mode:with",
                          "nat:demp_cb_mode:without",
                          "nat:demp_cb_fee"):
             self.assertIn(expected, buttons)
+        self.assertNotIn("nat:demp_cb_games:cashback_frozen_games:0",
+                         buttons)
+        self.assertNotIn("без изменения цены", text)
         # Список игр: тап ставит галочку, назад — на экран кэшбека.
         self.panel._handle_callback(
             self.call("nat:demp_cb_games:cashback_games:0"))

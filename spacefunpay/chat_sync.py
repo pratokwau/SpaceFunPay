@@ -36,6 +36,7 @@ from . import (
     MAIN_BOT_DESCRIPTION,
     MAIN_BOT_SHORT_DESCRIPTION,
     PROJECT_NAME,
+    apply_bot_descriptions,
     templates,
 )
 
@@ -354,31 +355,8 @@ class ChatSyncService:
 
     @staticmethod
     def _ensure_bot_descriptions(bot: Any) -> None:
-        """Описания доп-ботов — те же, что у головного бота.
-
-        Ставятся при инициализации каждого доп-бота (старт/обновление),
-        только если текущие отличаются."""
-        try:
-            current = ""
-            getter = getattr(bot, "get_my_short_description", None)
-            if callable(getter):
-                current = str(getattr(getter(), "short_description", "")
-                              or "")
-            if current != SYNC_BOT_SHORT_DESCRIPTION:
-                bot.set_my_short_description(SYNC_BOT_SHORT_DESCRIPTION)
-        except Exception:  # noqa: BLE001
-            logger.debug("Не удалось обновить short description доп-бота",
-                         exc_info=True)
-        try:
-            current = ""
-            getter = getattr(bot, "get_my_description", None)
-            if callable(getter):
-                current = str(getattr(getter(), "description", "") or "")
-            if current != SYNC_BOT_DESCRIPTION:
-                bot.set_my_description(SYNC_BOT_DESCRIPTION)
-        except Exception:  # noqa: BLE001
-            logger.debug("Не удалось обновить описание доп-бота",
-                         exc_info=True)
+        """Описания доп-ботов — те же, что у головного, во всех языках."""
+        apply_bot_descriptions(bot)
 
     def add_bot(self, token: str) -> tuple[bool, str]:
         token = str(token or "").strip()

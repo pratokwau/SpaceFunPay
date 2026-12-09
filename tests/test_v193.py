@@ -106,3 +106,42 @@ class TestFullLotTitles(PanelBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBotDescriptions(unittest.TestCase):
+    def test_description_spacefunpay_no_foreign_ads(self):
+        from spacefunpay import MAIN_BOT_DESCRIPTION
+        self.assertIn("SpaceFunPay 1.9.3", MAIN_BOT_DESCRIPTION)
+        self.assertIn("github.com/pratokwau/SpaceFunPay",
+                      MAIN_BOT_DESCRIPTION)
+        for foreign in ("Cardinal", "sidor", "fpc_", "funpay_cardinal"):
+            self.assertNotIn(foreign, MAIN_BOT_DESCRIPTION)
+        self.assertLessEqual(len(MAIN_BOT_DESCRIPTION), 512)
+
+    def test_apply_descriptions_all_languages(self):
+        from spacefunpay import (MAIN_BOT_DESCRIPTION,
+                                 MAIN_BOT_SHORT_DESCRIPTION,
+                                 apply_bot_descriptions)
+        calls = []
+
+        class Bot:
+            def get_my_short_description(self, language_code=None):
+                return SimpleNamespace(short_description="старое")
+
+            def get_my_description(self, language_code=None):
+                return SimpleNamespace(
+                    description="FunPay Cardinal v0.1.17.8 @sidor_donate")
+
+            def set_my_short_description(self, text, language_code=None):
+                calls.append(("short", text, language_code))
+
+            def set_my_description(self, text, language_code=None):
+                calls.append(("desc", text, language_code))
+
+        apply_bot_descriptions(Bot())
+        langs = {lang for _kind, _text, lang in calls}
+        self.assertEqual(langs, {None, "ru", "uk", "en"})
+        self.assertTrue(all(
+            text == (MAIN_BOT_SHORT_DESCRIPTION if kind == "short"
+                     else MAIN_BOT_DESCRIPTION)
+            for kind, text, _lang in calls))

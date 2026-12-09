@@ -21,6 +21,7 @@ from typing import Any
 from . import (
     MAIN_BOT_DESCRIPTION,
     MAIN_BOT_SHORT_DESCRIPTION,
+    apply_bot_descriptions,
     __version__,
     templates,
 )
@@ -186,36 +187,14 @@ class TelegramPanel(PanelExtraMixin):
         self._register_handlers()
 
     def ensure_bot_profile(self) -> None:
-        """Описание основного бота: название проекта + ссылка на GitHub.
+        """Описание основного бота во всех языках: SpaceFunPay + GitHub.
 
-        Сравниваем текущее с нужным и ставим только при отличии, чтобы
-        не дёргать Telegram API на каждом старте. Имя бота не трогаем,
-        ошибка API запуск не роняет.
+        Старое описание прежнего бота могло висеть в языковом варианте
+        (ru/uk/en) — обновляем каждый. Имя бота не трогаем.
         """
         if self.bot is None:
             return
-        try:
-            current_short = ""
-            getter = getattr(self.bot, "get_my_short_description", None)
-            if callable(getter):
-                current_short = str(
-                    getattr(getter(), "short_description", "") or "")
-            if current_short != MAIN_BOT_SHORT_DESCRIPTION:
-                self.bot.set_my_short_description(
-                    MAIN_BOT_SHORT_DESCRIPTION)
-        except Exception:  # noqa: BLE001
-            logger.debug("Не удалось обновить short description бота",
-                         exc_info=True)
-        try:
-            current = ""
-            getter = getattr(self.bot, "get_my_description", None)
-            if callable(getter):
-                current = str(getattr(getter(), "description", "") or "")
-            if current != MAIN_BOT_DESCRIPTION:
-                self.bot.set_my_description(MAIN_BOT_DESCRIPTION)
-        except Exception:  # noqa: BLE001
-            logger.debug("Не удалось обновить описание бота",
-                         exc_info=True)
+        apply_bot_descriptions(self.bot)
 
     def start_polling(self) -> None:
         # Команды/описание — сетевые вызовы, панель их не ждёт.

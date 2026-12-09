@@ -1399,22 +1399,47 @@ class PanelExtraMixin:
                "заполняются автоматически из лота и шаблона."),
             rows, message_id)
 
-    # --- кэшбек банка в демпинге (1.9.7) -----------------------------------
+    # --- кэшбек банка в демпинге (1.9.7, подписи 1.9.8) --------------------
     CASHBACK_GROUP_TITLES = {
-        "cashback_games": "💳 Игры с изменением кэшбека",
-        "cashback_no_games": "🚫 Игры без кэшбека",
+        "cashback_games": "💳 Игры, где кэшбек применяется",
+        "cashback_no_games": "🚫 Игры, где кэшбек не применяется",
         "cashback_frozen_games": "🧊 Игры без изменения цены",
     }
+
+    def _cashback_games_list(self) -> dict:
+        """Игры для выбора групп кэшбека: из правил демпинга и кэша лотов.
+
+        У импортированных правил нет названия игры — игра берётся из
+        кэша своих лотов по offer id. Игры из кэша без правил тоже в
+        списке (правил: 0). Правила, чей лот не в кэше, — «Без игры».
+        """
+        games = self._demp_hierarchy(self.native.price_rules())
+        try:
+            cached = self.engine.cached_lots()
+        except Exception:  # noqa: BLE001
+            cached = []
+        for lot in cached:
+            cat_id = lot.get("category_id")
+            if not cat_id:
+                continue
+            key = str(cat_id)
+            game = games.setdefault(key, {
+                "name": lot.get("category_name") or f"Игра {cat_id}",
+                "sections": {}, "active": 0, "total": 0})
+            if lot.get("category_name"):
+                game["name"] = lot["category_name"]
+        return games
 
     def _show_demp_cashback(self, chat_id: int,
                             message_id: int | None = None) -> None:
         native = self.native
         cfg = native.settings("price_optimizer")
         mode = native.cashback_mode()
+        available = len(self._cashback_games_list())
         rows = []
         for group, title in self.CASHBACK_GROUP_TITLES.items():
             count = len(cfg.get(group) or [])
-            rows.append([(f"{title}: {count}",
+            rows.append([(f"{title}: выбрано {count} из {available}",
                           f"nat:demp_cb_games:{group}:0")])
         rows.append([
             ("Режим: с кэшбеком" + (" ✅" if mode == "with" else ""),
@@ -1428,20 +1453,12 @@ class PanelExtraMixin:
         self._show(
             chat_id,
             "💳 <b>Кэшбек в демпинге</b>\n\n"
-            "Банк даёт кэшбек 1 ₽ за каждые целые 100 ₽ покупки "
-            "(100 ₽ → 1 ₽, 1000 ₽ → 10 ₽).\n\n"
-            f"🎛 Режим сейчас: "
-            f"{'с кэшбеком' if mode == 'with' else 'без кэшбека'}\n"
-            f"🏦 Комиссия на вывод: {native.withdraw_fee_percent():g}%\n\n"
-            "💳 Игры с изменением кэшбека — в режиме «с кэшбеком» "
-            "себестоимость товара ниже на кэшбек (купил за 100 ₽ — "
-            "по факту 99 ₽).\n"
-            "🚫 Игры без кэшбека — себестоимость обычная цена покупки.\n"
-            "🧊 Игры без изменения цены — демпинг цены не трогает "
-            "вообще, какая стоит, такая и стоит.\n\n"
-            "Игра может быть только в одной группе. В лоте демпинга "
-            "укажи обычную цену покупки без кэшбека — бот сам добавит "
-            "комиссию на вывод, мин. прибыль и ставку СБП.",
+            "Кэшбек банка: 1 ₽ за каждые целые 100 ₽ покупки.\n"
+            f"Режим сейчас: "
+            f"{'с кэшбеком' if mode == 'with' else 'без кэшбека'} · "
+            f"комиссия на вывод {native.withdraw_fee_percent():g}%.\n\n"
+            "Открой группу и отметь игры тапами. Игра — только в "
+            "одной группе.",
             rows, message_id)
 
     def _show_demp_cashback_games(self, chat_id: int, group: str,
@@ -1450,9 +1467,10 @@ class PanelExtraMixin:
         if group not in self.CASHBACK_GROUP_TITLES:
             self._show_demp_cashback(chat_id, message_id)
             return
-        games = self._demp_hierarchy(self.native.price_rules())
+        games = self._cashback_games_list()
         items = sorted(games.items(),
-                       key=lambda kv: kv[1]["name"].casefold())
+                       key=lambda kv: (kv[0] == "none",
+                                       kv[1]["name"].casefold()))
         page_items, page, total = paginate(items, page, per_page=10)
         rows = []
         for cat_key, game in page_items:
@@ -1462,19 +1480,23 @@ class PanelExtraMixin:
             if current and current != group:
                 other = " · сейчас: " + self.CASHBACK_GROUP_TITLES[
                     current].split(" ", 1)[1]
+            name = ("Без игры (лоты не в кэше)" if cat_key == "none"
+                    else game["name"])
             rows.append([(
-                f"{mark} 🎮 {clip_label(game['name'], 32)} · "
+                f"{mark} 🎮 {clip_label(name, 32)} · "
                 f"правил: {game['total']}{other}",
                 f"nat:demp_cb_toggle:{group}:{cat_key}:{page}")])
         nav = page_nav_row(f"nat:demp_cb_games:{group}", page, total)
         if nav:
             rows.append(nav)
         rows.append([("⬅️ Назад", "nat:demp_cashback")])
+        cfg = self.native.settings("price_optimizer")
+        selected = len(cfg.get(group) or [])
         self._show(
             chat_id,
             f"{self.CASHBACK_GROUP_TITLES[group]}\n\n"
-            "Тапай игры, чтобы добавить или убрать. Игра может быть "
-            "только в одной группе: выбор здесь снимает её из других.",
+            f"Выбрано {selected} из {len(items)} игр. "
+            "Тапай игру, чтобы добавить или убрать.",
             rows, message_id)
 
     def _demp_hierarchy(self, rules: dict) -> dict:
@@ -1664,8 +1686,8 @@ class PanelExtraMixin:
         if breakdown is not None:
             group = native.cashback_group_of(game_key)
             group_label = {
-                "cashback_games": "игра с изменением кэшбека",
-                "cashback_no_games": "игра без кэшбека",
+                "cashback_games": "кэшбек применяется",
+                "cashback_no_games": "кэшбек не применяется",
                 "cashback_frozen_games": "игра без изменения цены — "
                                          "демпинг цену не трогает",
             }.get(group or "", "игра не в группах кэшбека")
@@ -2047,8 +2069,9 @@ class PanelExtraMixin:
                 "6. 💵 Мин. прибыль на главном экране демпинга "
                 "прибавляется к цене лота в расчёте пола: ниже "
                 "(цена + прибыль) по СБП бот не опустит.\n"
-                "7. 💳 Кэшбек на главном экране демпинга: игры с "
-                "изменением кэшбека, без кэшбека и без изменения цены, "
+                "7. 💳 Кэшбек на главном экране демпинга: игры, "
+                "где кэшбек применяется, где не применяется и без "
+                "изменения цены, "
                 "режим с/без кэшбека и комиссия на вывод. В лоте "
                 "укажи обычную цену покупки без кэшбека — пол бот "
                 "посчитает сам: минус кэшбек, плюс комиссия, прибыль "

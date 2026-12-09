@@ -1546,7 +1546,10 @@ class TelegramPanel(PanelExtraMixin):
             f"🔎 Название лота содержит: {_esc(rule.description_contains or rule.description_exact or '—')}\n\n"
             f"⏳ Задержка выдачи: {rule.delay_seconds if rule.delay_seconds is not None else 'общая'} сек\n"
             f"📉 Порог низкого остатка: {rule.low_stock_threshold if rule.low_stock_threshold is not None else 'общий'}\n\n"
-            f"<b>Шаблон сообщения:</b>\n<code>{_esc(rule.template)}</code>"
+            "<b>Шаблон сообщения:</b>\n" + (
+                f"<code>{_esc(rule.template)}</code>" if rule.template.strip()
+                else "<i>пусто — только картинка</i>"
+                if rule.photo_id else "<i>пусто</i>")
         )
         rows = [
             [("➕ Добавить товар", f"del:goods:{index}"),
@@ -1841,8 +1844,12 @@ class TelegramPanel(PanelExtraMixin):
                 chat_id,
                 "Шаблон сообщения покупателю. Переменные: $username, $order_id, "
                 "$lot_name, $price, $amount, $goods (сам товар), $seller, $date.\n\n"
-                f"Сейчас:\n<code>{_esc(rule.template)}</code>\n\n"
-                "Пришлите новый шаблон. /cancel — отмена.")
+                "Сейчас:\n" + (
+                    f"<code>{_esc(rule.template)}</code>"
+                    if rule.template.strip()
+                    else "<i>пусто — только картинка</i>") + "\n\n"
+                "Пришлите новый шаблон. «-» — пусто, только картинка. "
+                "/cancel — отмена.")
         elif action == "toggle":
             rule.enabled = not rule.enabled
             self._save_delivery_rules(rules)
@@ -1917,13 +1924,14 @@ class TelegramPanel(PanelExtraMixin):
                 "sum": 0, "currency": "₽", "amount": 1,
                 "chat_id": "test", "subcategory": None,
             })()
-            text = templates.render(
+            text = service._with_photo(rule, templates.render(
                 rule.template,
-                service.template_values(fake_order, goods, self.engine.username))
+                service.template_values(fake_order, goods, self.engine.username)))
             self._screen(
                 chat_id,
                 "🧪 <b>Тестовая выдача</b> (товар не списан, покупателю ничего не ушло):\n\n"
-                + _esc(text))
+                + (_esc(text) if text.strip()
+                   else "<i>пусто — покупателю ничего не уйдёт</i>"))
 
     # --- автоответы ---------------------------------------------------------------
     def _show_answers(self, chat_id: int, message_id: int | None = None,
@@ -2520,14 +2528,35 @@ class TelegramPanel(PanelExtraMixin):
             index = int(data.get("rule_index", -1))
             done()
             if 0 <= index < len(rules):
-                rules[index].template = message.text
+                if text == "-":
+                    # Пустой шаблон: только картинка. Фото из старого
+                    # шаблона ($photo=<id>) привязываем к правилу,
+                    # чтобы картинка не потерялась.
+                    import re as _re
+                    photo = _re.search(r"\$photo=(\d+)",
+                                       rules[index].template or "")
+                    if photo and not rules[index].photo_id:
+                        rules[index].photo_id = int(photo.group(1))
+                    rules[index].template = ""
+                else:
+                    rules[index].template = message.text
                 self._save_delivery_rules(rules)
                 preview = templates.render(rules[index].template, {
                     "username": "Покупатель", "order_id": "ABC123",
                     "lot_name": rules[index].name, "goods": "TEST-KEY-0000",
                     "price": "100", "amount": 1, "seller": self.engine.username,
                 })
-                self._note(chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
+                if rules[index].template.strip():
+                    self._note(chat_id, "✅ Шаблон сохранён. Пример:\n\n"
+                                        f"{_esc(preview)}")
+                elif rules[index].photo_id:
+                    self._note(chat_id, "✅ Шаблон пустой — при выдаче "
+                                        "уйдёт только картинка "
+                                        f"photo{rules[index].photo_id}.")
+                else:
+                    self._note(chat_id, "✅ Шаблон пустой. Фото к правилу "
+                                        "не привязано — покупателю ничего "
+                                        "не уйдёт.")
                 self._show_delivery_rule(chat_id, index)
         elif action == "set_outofstock":
             self.config.section("delivery")["out_of_stock_template"] = "" if text == "-" else message.text

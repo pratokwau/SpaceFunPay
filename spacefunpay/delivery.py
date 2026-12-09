@@ -60,7 +60,9 @@ class DeliveryRule:
         return cls(
             name=str(data.get("name") or "Без названия"),
             goods_file=str(data.get("goods_file") or ""),
-            template=str(data.get("template") or DEFAULT_TEMPLATE),
+            # Пустой шаблон — осознанный выбор («-» в панели): только фото.
+            template=(str(data["template"]) if data.get("template") is not None
+                      else DEFAULT_TEMPLATE),
             subcategory_id=_int_or_none(data.get("subcategory_id")),
             description_contains=(str(data["description_contains"]).strip()
                                   if data.get("description_contains") else None),
@@ -132,7 +134,8 @@ def find_rule(rules: Iterable[DeliveryRule], order: Any) -> DeliveryRule | None:
 
 @dataclass
 class DeliveryResult:
-    status: str  # delivered | out_of_stock | no_rule | already_delivered | send_failed
+    status: str  # delivered | out_of_stock | no_rule | already_delivered
+    #              | send_failed | empty_template
     rule: DeliveryRule | None = None
     goods: list[str] = field(default_factory=list)
     message_text: str = ""
@@ -215,6 +218,12 @@ class DeliveryService:
             goods = []
             text = self._with_photo(rule, templates.render(
                 rule.template, self.template_values(order, goods, seller)))
+            if not text.strip():
+                # Пустой шаблон и фото не привязано: покупателю ничего
+                # не шлём, админу — честное уведомление (engine).
+                return DeliveryResult(status="empty_template", rule=rule,
+                                      goods=goods, message_text="",
+                                      remaining=None)
             try:
                 send_message(order.chat_id, text)
             except Exception:
@@ -245,6 +254,11 @@ class DeliveryService:
 
         text = self._with_photo(rule, templates.render(
             rule.template, self.template_values(order, goods, seller)))
+        if not text.strip():
+            stock.put_back(goods)
+            return DeliveryResult(status="empty_template", rule=rule,
+                                  goods=goods, message_text="",
+                                  remaining=stock.count())
         try:
             send_message(order.chat_id, text)
         except Exception:

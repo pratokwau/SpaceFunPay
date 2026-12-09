@@ -358,9 +358,11 @@ class Config:
     # --- шаблоны -----------------------------------------------------------------
     def template(self, name: str) -> str:
         """Текст шаблона события с откатом на старые ключи конфига."""
-        value = self.section("templates").get(name)
-        if value:
-            return str(value)
+        section = self.section("templates")
+        if name in section:
+            # Явно пустой шаблон («-» в панели) — осознанно пусто,
+            # не откатываемся на старые ключи и дефолты.
+            return str(section.get(name) or "")
         if name == "greeting":
             return str(self.section("auto_response").get("greeting_text") or "")
         if name == "out_of_stock":

@@ -178,7 +178,8 @@ class PanelExtraMixin:
                 f"<b>Сейчас:</b>\n<code>{_esc(current)}</code>\n\n"
                 f"<b>Пример:</b>\n{_esc(preview)}\n\n"
                 "Пришлите новый текст. Переменные вида $username "
-                "подставятся автоматически. /cancel — отмена.",
+                "подставятся автоматически. «-» — пусто, сообщение "
+                "не отправляется. /cancel — отмена.",
                 [[("⬅️ Отмена", self._template_owner(name))]])
 
     # --- пользователи (админы панели) ----------------------------------------------
@@ -2768,16 +2769,20 @@ class PanelExtraMixin:
             if name not in TEMPLATE_TITLES:
                 done()
                 return True
-            self.config.set_template(name, message.text)
+            new_text = "" if text == "-" else message.text
+            self.config.set_template(name, new_text)
             done()
-            preview = templates.render(message.text, {
+            preview = templates.render(new_text, {
                 "username": "Покупатель", "order_id": "ABC123",
                 "lot_name": "Пример лота", "goods": "TEST-KEY-0000",
                 "price": "199", "amount": 1, "rating": 5,
                 "review_text": "Всё супер!", "seller": self.engine.username,
             })
             self._note(
-                chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
+                chat_id,
+                f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}"
+                if new_text.strip() else
+                "✅ Шаблон пустой — сообщение не будет отправляться.")
             self._open_owner_screen(self._template_owner(name), chat_id,
                                     user_id)
             return True

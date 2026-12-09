@@ -199,7 +199,12 @@ class EventHandler:
             raise RuntimeError("Аккаунт FunPay не подключён.")
         text = str(text or "")
         mark = str(self.config.data.get("watermark") or "").strip()
-        if watermark and mark and not text.startswith(mark):
+        # Подпись не ставим, если сообщение — только фото/паузы:
+        # «только картинка» должна уйти без лишнего текста.
+        only_service = not re.sub(
+            r"\$photo=\d+|\$sleep=\d+(?:\.\d+)?", "", text).strip()
+        if watermark and mark and not only_service \
+                and not text.startswith(mark):
             text = f"{mark} {text}"
         parts = re.split(r"(\$photo=\d+|\$sleep=\d+(?:\.\d+)?)", text)
         result = None
@@ -223,7 +228,7 @@ class EventHandler:
                     continue
                 result = self.account.send_message(chat_id, chunk)
                 sent_any = True
-        if not sent_any:
+        if not sent_any and text.strip():
             result = self.account.send_message(chat_id, text)
         return result
 
@@ -391,6 +396,22 @@ class EventHandler:
                 "❌ <b>Не удалось отправить товар</b> по заказу #{oid}. "
                 "Товар возвращён на склад, выдайте вручную.".format(
                     oid=html.escape(str(getattr(order, "id", "?")))),
+                funpay_chat_id=getattr(order, "chat_id", None),
+                kind="delivery",
+            )
+        elif result.status == "empty_template":
+            logger.warning("Заказ %s: шаблон автовыдачи пустой и фото "
+                           "не привязано (правило %s)",
+                           getattr(order, "id", "?"),
+                           result.rule.name if result.rule else "?")
+            self.notify(
+                "⚠️ <b>Автовыдача: пустой шаблон</b> по заказу #{oid}, "
+                "правило «{rule}». Фото не привязано — покупателю ничего "
+                "не отправлено, выдайте вручную или привяжите фото "
+                "в панели: /menu → Автовыдача.".format(
+                    oid=html.escape(str(getattr(order, "id", "?"))),
+                    rule=html.escape(result.rule.name if result.rule else "?"),
+                ),
                 funpay_chat_id=getattr(order, "chat_id", None),
                 kind="delivery",
             )

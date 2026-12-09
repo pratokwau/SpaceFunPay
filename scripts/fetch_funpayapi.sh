@@ -19,14 +19,37 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Скачиваю FunPayAPI (библиотека sidor0912)…"
-if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$ARCHIVE_URL" -o "$TMP_DIR/funpayapi.tar.gz"
-elif command -v wget >/dev/null 2>&1; then
-    wget -q "$ARCHIVE_URL" -O "$TMP_DIR/funpayapi.tar.gz"
-else
-    echo "Ошибка: нужен curl или wget." >&2
-    exit 1
-fi
+# Повторы при временных сетевых/DNS сбоях: до 3 попыток с паузой 5/10 с
+# (SPACEFUNPAY_RETRY_DELAY_SECONDS — фиксированная пауза, нужна тестам),
+# плюс собственные ретраи curl/wget внутри каждой попытки.
+download_archive() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 15 --max-time 120 \
+            "$ARCHIVE_URL" -o "$TMP_DIR/funpayapi.tar.gz"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --tries=3 --waitretry=5 --timeout=30 \
+            "$ARCHIVE_URL" -O "$TMP_DIR/funpayapi.tar.gz"
+    else
+        echo "Ошибка: нужен curl или wget." >&2
+        return 1
+    fi
+}
+download_attempt=1
+while true; do
+    if download_archive; then
+        break
+    fi
+    rm -f "$TMP_DIR/funpayapi.tar.gz"
+    if [ "$download_attempt" -ge 3 ]; then
+        echo "Ошибка: не удалось скачать FunPayAPI после 3 попыток (сеть/DNS?)." >&2
+        exit 1
+    fi
+    download_delay="${SPACEFUNPAY_RETRY_DELAY_SECONDS:-$((download_attempt * 5))}"
+    echo "⚠️  Сеть/DNS ещё не отвечает, повтор скачивания FunPayAPI $((download_attempt + 1))/3 через $download_delay с…"
+    sleep "$download_delay"
+    download_attempt=$((download_attempt + 1))
+done
 
 tar -xzf "$TMP_DIR/funpayapi.tar.gz" -C "$TMP_DIR"
 SRC_DIR="$(find "$TMP_DIR" -maxdepth 2 -type d -name FunPayAPI | head -n 1)"

@@ -95,12 +95,48 @@ ask() {
 
 echo "🪐 SpaceFunPay — установка в $INSTALL_DIR"
 
+# --- повторы при временных сетевых/DNS сбоях ----------------------------------
+# DNS на сервере может на минуту отвалиться (было на практике: git clone падал
+# с "Could not resolve host: github.com", а через минуту всё резолвилось).
+# Поэтому сетевые шаги повторяем несколько раз с растущей паузой, а не падаем
+# с первой попытки. SPACEFUNPAY_RETRY_DELAY_SECONDS — фиксированная пауза
+# вместо растущей (нужна тестам, чтобы не ждать по-настоящему).
+retry_delay() {
+    # $1 — номер неудавшейся попытки (1, 2, 3, …) → пауза 5, 10, 15, … секунд
+    if [ -n "${SPACEFUNPAY_RETRY_DELAY_SECONDS:-}" ]; then
+        printf '%s' "$SPACEFUNPAY_RETRY_DELAY_SECONDS"
+    else
+        printf '%s' "$(($1 * 5))"
+    fi
+}
+
+run_with_retries() {
+    # run_with_retries <попыток> <описание> <команда...>
+    local attempts="$1" desc="$2"
+    shift 2
+    local attempt=1 delay
+    while true; do
+        if "$@"; then
+            return 0
+        fi
+        if [ "$attempt" -ge "$attempts" ]; then
+            echo "❌ $desc: не удалось после $attempts попыток." >&2
+            return 1
+        fi
+        delay="$(retry_delay "$attempt")"
+        echo "⚠️  $desc: попытка $attempt/$attempts не удалась (сеть/DNS?), повтор через $delay с…"
+        sleep "$delay"
+        attempt=$((attempt + 1))
+    done
+}
+
 # --- системные зависимости ---------------------------------------------------
 if command -v apt-get >/dev/null 2>&1; then
     echo "Ставлю системные пакеты (python3, venv, git, curl)…"
-    $SUDO apt-get update -qq
-    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        python3 python3-venv python3-pip git curl ca-certificates tar >/dev/null
+    run_with_retries 3 "apt-get update" $SUDO apt-get update -qq
+    run_with_retries 3 "Установка системных пакетов" \
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        python3 python3-venv python3-pip git curl ca-certificates tar
 fi
 command -v python3 >/dev/null 2>&1 || { echo "Ошибка: не найден python3." >&2; exit 1; }
 command -v git >/dev/null 2>&1 || { echo "Ошибка: не найден git." >&2; exit 1; }
@@ -132,7 +168,29 @@ fi
 
 echo "Скачиваю SpaceFunPay…"
 $SUDO mkdir -p "$(dirname "$INSTALL_DIR")"
-$SUDO git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+# Клонирование — до 5 попыток: временный сбой DNS не должен ронять установку.
+# Частично созданную папку между попытками удаляем, иначе следующий clone
+# упадёт на "already exists and is not an empty directory".
+clone_attempt=1
+while true; do
+    if $SUDO git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"; then
+        break
+    fi
+    $SUDO rm -rf "$INSTALL_DIR"
+    if [ "$clone_attempt" -ge 5 ]; then
+        echo "❌ Не удалось скачать SpaceFunPay с GitHub после 5 попыток." >&2
+        echo "Похоже, на сервере проблемы с сетью или DNS. Проверьте:" >&2
+        echo "    getent hosts github.com" >&2
+        echo "и запустите команду установки ещё раз, когда сеть заработает." >&2
+        echo "Внимание: старая установка, если она была, уже удалена —" >&2
+        echo "повторный запуск поставит SpaceFunPay с нуля." >&2
+        exit 1
+    fi
+    clone_delay="$(retry_delay "$clone_attempt")"
+    echo "⚠️  Сеть/DNS ещё не отвечает, повтор $((clone_attempt + 1))/5 через $clone_delay с…"
+    sleep "$clone_delay"
+    clone_attempt=$((clone_attempt + 1))
+done
 
 $SUDO mkdir -p "$INSTALL_DIR/configs" "$INSTALL_DIR/storage" \
     "$INSTALL_DIR/goods" "$INSTALL_DIR/logs" "$INSTALL_DIR/plugins"
@@ -145,9 +203,11 @@ cd "$INSTALL_DIR"
 echo "Создаю виртуальное окружение…"
 python3 -m venv venv
 echo "Ставлю Python-зависимости…"
-venv/bin/pip install --quiet --upgrade pip
-venv/bin/pip install --quiet -r requirements.txt
-bash scripts/fetch_funpayapi.sh
+run_with_retries 3 "Обновление pip" \
+    venv/bin/pip install --quiet --retries 3 --timeout 30 --upgrade pip
+run_with_retries 3 "Установка Python-зависимостей" \
+    venv/bin/pip install --quiet --retries 3 --timeout 30 -r requirements.txt
+run_with_retries 3 "Скачивание FunPayAPI" bash scripts/fetch_funpayapi.sh
 
 # --- конфиг: только токен бота и ID админа ------------------------------------
 CONFIG_FILE="$INSTALL_DIR/configs/config.json"

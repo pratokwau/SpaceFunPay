@@ -6,8 +6,15 @@
 Каталог — 938 игр и тысячи подкатегорий, а быстрые trade-запросы FunPay
 режет ответами 429 уже примерно после десятка подряд. Поэтому скан:
 
-- идёт в фоне с паузами между запросами и адаптивным бэкоффом при 429
-  (пауза и продолжение с той же подкатегории, а не смерть скана);
+- идёт в фоне с адаптивным темпом: пауза между запросами стартует с
+  1.5 сек (быстрый режим) / 2.5 сек (обычный) вместо прежних фиксированных
+  6 сек, на серии успехов плавно уменьшается до минимума 0.6 / 1.2 сек,
+  при 429 растёт и скан ждёт по бэкоффу 60→…→600 сек, затем темп
+  восстанавливается постепенно (пауза и продолжение с той же
+  подкатегории, а не смерть скана); запросы строго последовательные,
+  без параллелизма с одного аккаунта;
+- валютные подкатегории (тип CURRENCY, «чипы») пропускает: там нет
+  обычных лотов-предложений, get_my_subcategory_lots к ним неприменим;
 - сначала проверяет подкатегории из недавних продаж и уже известные из
   кэша — свои игры находятся в первые минуты, а не через часы;
 - пишет результат и прогресс в ``storage/lots_cache.json``: панель
@@ -30,6 +37,53 @@ logger = logging.getLogger("spacefunpay.lots")
 
 def _enum_name(value: Any) -> str:
     return str(getattr(value, "name", value) or "")
+
+
+# Режимы скорости скана: стартовая пауза, минимальная пауза после серии
+# успехов, множитель уменьшения паузы за каждый успешный запрос.
+SCAN_SPEEDS: dict[str, dict[str, float]] = {
+    "normal": {"start_delay": 2.5, "min_delay": 1.2, "speedup": 0.92},
+    "fast": {"start_delay": 1.5, "min_delay": 0.6, "speedup": 0.90},
+}
+DEFAULT_SCAN_SPEED = "fast"
+# Типы подкатегорий без обычных лотов-предложений: CURRENCY — валютные
+# «чипы», у них своя механика (get_chip_fields/save_chip), trade-страницы
+# с лотами продавца там нет. Обычные COMMON разделы сканируем все.
+SKIPPED_SUBCATEGORY_TYPES = {"CURRENCY"}
+
+
+def scan_speed_params(speed: str | None,
+                      legacy_delay: float | None = None) -> dict[str, float]:
+    """Параметры темпа по режиму; ручная старая delay_seconds — стартовая пауза."""
+    params = dict(SCAN_SPEEDS.get(str(speed or "").lower(),
+                                  SCAN_SPEEDS[DEFAULT_SCAN_SPEED]))
+    if legacy_delay is not None:
+        params["start_delay"] = max(0.0, float(legacy_delay))
+        params["min_delay"] = min(params["min_delay"], params["start_delay"])
+    return params
+
+
+def scannable_entries(entries: list[dict[str, Any]]
+                      ) -> tuple[list[dict[str, Any]], int]:
+    """(подкатегории для скана, сколько пропущено как валютные/чипы)."""
+    kept = [e for e in entries
+            if str(e.get("subcategory_type") or "").upper()
+            not in SKIPPED_SUBCATEGORY_TYPES]
+    return kept, len(entries) - len(kept)
+
+
+def format_eta(seconds: float | None) -> str:
+    """Оценка оставшегося времени человеческим текстом."""
+    if seconds is None or seconds < 0:
+        return ""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"~{max(seconds, 1)} сек"
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"~{minutes} мин"
+    hours, minutes = divmod(minutes, 60)
+    return f"~{hours} ч {minutes} мин" if minutes else f"~{hours} ч"
 
 
 def _num(value: Any) -> Any:
@@ -320,24 +374,48 @@ class LotsScanner:
     """Синхронный скан подкатегорий; движок запускает его в потоке."""
 
     def __init__(self, account: Any, cache: LotsCache,
-                 delay_seconds: float = 6.0,
+                 delay_seconds: float | None = None,
+                 speed: str | None = None,
+                 skipped: int = 0,
                  is_rate_limit: Callable[[BaseException], bool] | None = None,
                  sleep: Callable[[float], bool] | None = None,
                  progress: Callable[[dict[str, Any]], None] | None = None,
                  stop_event: threading.Event | None = None,
-                 max_rate_limit_retries: int = 20):
+                 max_rate_limit_retries: int = 20,
+                 clock: Callable[[], float] | None = None):
         self.account = account
         self.cache = cache
-        self.delay = max(0.0, float(delay_seconds))
+        self.speed = (str(speed).lower() if str(speed or "").lower()
+                      in SCAN_SPEEDS else DEFAULT_SCAN_SPEED)
+        params = scan_speed_params(self.speed, delay_seconds)
+        self.start_delay = params["start_delay"]
+        self.min_delay = params["min_delay"]
+        self.speedup = params["speedup"]
+        self.delay = self.start_delay  # текущая адаптивная пауза
+        self.skipped = int(skipped)
         self._is_rate_limit = is_rate_limit or (lambda exc: "429" in str(exc))
         self._stop = stop_event or threading.Event()
         self._sleep = sleep or (lambda seconds: self._stop.wait(seconds))
         self._progress = progress
         self.max_rate_limit_retries = max_rate_limit_retries
+        self._clock = clock or time.monotonic
         self.checked_count = 0
         self.found_count = 0
         self.rate_limits = 0
         self._total = 0
+        self._started_monotonic: float | None = None
+
+    def eta_seconds(self) -> float | None:
+        """Оценка оставшегося времени по фактическому темпу этого скана."""
+        remaining = self._total - self.checked_count
+        if remaining <= 0:
+            return 0.0
+        if self._started_monotonic is not None and self.checked_count:
+            elapsed = self._clock() - self._started_monotonic
+            if elapsed > 0:
+                return remaining * elapsed / self.checked_count
+        # Ещё ничего не проверено: оценка по стартовой паузе (+запрос ~0.5 сек).
+        return remaining * (self.delay + 0.5)
 
     def stop(self) -> None:
         self._stop.set()
@@ -352,7 +430,11 @@ class LotsScanner:
             state=state, total_subcategories=total,
             checked=self.checked_count, found_lots=len(self.cache.all_lots()),
             current=current, message=message,
-            rate_limits=self.rate_limits, updated_at=time.time())
+            rate_limits=self.rate_limits, updated_at=time.time(),
+            speed=self.speed, delay_seconds=round(self.delay, 2),
+            skipped_subcategories=self.skipped,
+            eta_seconds=(round(self.eta_seconds(), 1)
+                         if state == "running" else None))
         if self._progress:
             try:
                 self._progress(status)
@@ -364,21 +446,25 @@ class LotsScanner:
             started_at: float | None = None) -> dict[str, Any]:
         total = len(entries)
         self._total = total
-        delay = self.delay
+        self.delay = self.start_delay
+        self._started_monotonic = self._clock()
         self.cache.set_scan_state(
             state="running", started_at=started_at or time.time(),
             finished_at=None, total_subcategories=total, checked=0,
             found_lots=len(self.cache.all_lots()), current="", message="",
-            rate_limits=0)
+            rate_limits=0, speed=self.speed,
+            delay_seconds=round(self.delay, 2),
+            skipped_subcategories=self.skipped,
+            eta_seconds=round(self.eta_seconds() or 0, 1))
         self._report("running", total)
         for index, entry in enumerate(entries):
             if self.stopped:
                 return self._report("stopped", total,
                                     message="Скан остановлен вручную.")
-            if index and delay > 0 and self._sleep(delay):
+            if index and self.delay > 0 and self._sleep(self.delay):
                 return self._report("stopped", total,
                                     message="Скан остановлен вручную.")
-            lots, delay = self._scan_one(entry, delay)
+            lots = self._scan_one(entry)
             if lots is None:  # остановка во время бэкоффа
                 return self._report("stopped", total,
                                     message="Скан остановлен вручную.")
@@ -389,14 +475,16 @@ class LotsScanner:
             self._report("running", total, current=current,
                          message=(f"Найдено лотов: {len(lots)}"
                                   if lots else ""))
-            # Темп после успеха медленно возвращается к базовому.
-            if delay > self.delay:
-                delay = max(self.delay, delay * 0.9)
+            # Успех: пауза плавно уменьшается к минимуму режима. После 429
+            # пауза была поднята — тем же плавным шагом восстанавливается,
+            # а не прыгает сразу в максимум скорости.
+            if self.delay > self.min_delay:
+                self.delay = max(self.min_delay, self.delay * self.speedup)
         return self._report("done", total,
                             message="Скан всех игр завершён.")
 
-    def _scan_one(self, entry: dict[str, Any],
-                  delay: float) -> tuple[list[dict[str, Any]] | None, float]:
+    def _scan_one(self, entry: dict[str, Any]
+                  ) -> list[dict[str, Any]] | None:
         """Одна подкатегория с ретраями при 429. None — остановка."""
         backoff = 60.0
         retries = 0
@@ -409,7 +497,12 @@ class LotsScanner:
                 if self._is_rate_limit(exc) and retries < self.max_rate_limit_retries:
                     retries += 1
                     self.rate_limits += 1
-                    delay = min(30.0, max(delay * 1.5, self.delay + 2))
+                    # Темп после 429 заметно сбрасываем: пауза минимум вдвое
+                    # выше текущей и не ниже стартовой, дальше восстанавливается
+                    # плавно на успехах (см. run()).
+                    self.delay = min(30.0, max(self.delay * 2,
+                                               self.start_delay * 2,
+                                               self.min_delay + 1))
                     logger.warning(
                         "Скан лотов: 429 на %s, пауза %.0f сек (попытка %s)",
                         entry["subcategory_id"], backoff, retries)
@@ -420,13 +513,13 @@ class LotsScanner:
                         message=(f"FunPay ответил 429, пауза {int(backoff)} сек "
                                  "и продолжаю с того же места."))
                     if self._sleep(backoff):
-                        return None, delay
-                    backoff = min(900.0, backoff * 2)
+                        return None
+                    backoff = min(600.0, backoff * 2)
                     continue
                 logger.warning("Скан лотов: подкатегория %s не прочиталась: %s",
                                entry["subcategory_id"], exc)
                 self.cache.mark_checked(entry, 0, error=str(exc)[:200])
-                return [], delay
+                return []
         entries = [lot_to_dict(
             lot, category_id=entry["category_id"],
             category_name=entry["category_name"],
@@ -435,4 +528,4 @@ class LotsScanner:
             for lot in raw_lots]
         self.cache.replace_subcategory_lots(entry["subcategory_id"], entries)
         self.cache.mark_checked(entry, len(entries))
-        return entries, delay
+        return entries

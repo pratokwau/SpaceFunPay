@@ -150,7 +150,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # бот отправил шаблон order_done. exact=True — только точное совпадение.
     "seller_commands": {"commands": "/готово", "exact": True},
     # Фоновый скан своих лотов по всем играм (включая деактивированные).
-    "lots_scan": {"delay_seconds": 6},
+    # speed: "fast" (пауза 1.5→0.6 сек) или "normal" (2.5→1.2 сек),
+    # темп адаптивный, при 429 скан сам замедляется. Старый ключ
+    # delay_seconds (<=1.3.0) см. миграцию ниже.
+    "lots_scan": {"speed": "fast"},
     # Подпись в начале исходящих сообщений покупателям ("" — без подписи).
     "watermark": "",
     "greeting": {
@@ -528,6 +531,23 @@ def _migrate(data: dict[str, Any], raw: dict[str, Any]) -> None:
     disabled = {int(i) for i in _int_list(raise_cfg.get("disabled_category_ids"))}
     disabled.update(int(i) for i in _int_list(raise_cfg.get("exclude_category_ids")))
     raise_cfg["disabled_category_ids"] = sorted(disabled)
+    # Скан лотов 1.3.1: вместо фиксированной паузы delay_seconds — режим
+    # скорости. Значение 6 было дефолтом 1.3.0 (не ручной настройкой):
+    # убираем его, чтобы применился быстрый адаптивный темп, а не старые
+    # 6 сек. Другое значение считаем ручным: режим normal, а сама пауза
+    # сохраняется как стартовая (движок читает её как legacy override).
+    raw_scan = raw.get("lots_scan") if isinstance(raw.get("lots_scan"), dict) else {}
+    scan_cfg = data.setdefault("lots_scan", {})
+    if "speed" not in raw_scan and "delay_seconds" in raw_scan:
+        try:
+            legacy_delay = float(raw_scan["delay_seconds"])
+        except (TypeError, ValueError):
+            legacy_delay = 6.0
+        if legacy_delay == 6.0:
+            scan_cfg.pop("delay_seconds", None)
+        else:
+            scan_cfg["speed"] = "normal"
+            scan_cfg["delay_seconds"] = legacy_delay
 
 
 # Ключи, которые нельзя отдавать в экспорте конфига открытым текстом.

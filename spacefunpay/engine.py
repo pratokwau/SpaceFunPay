@@ -20,8 +20,9 @@ from . import __version__, templates
 from .autoresponse import AutoResponseRule, build_reply, find_rule as find_answer_rule
 from .config import Config
 from .delivery import DeliveryRule, DeliveryService, order_title
-from .lots import (LotsCache, LotsScanner, catalog_entries, lot_namespace,
-                   lot_to_dict, order_entries)
+from .lots import (DEFAULT_SCAN_SPEED, SCAN_SPEEDS, LotsCache, LotsScanner,
+                   catalog_entries, lot_namespace, lot_to_dict, order_entries,
+                   scannable_entries)
 from .plugins import PluginContext, PluginManager
 from .storage import StateStore
 
@@ -1159,46 +1160,97 @@ class FunPayEngine:
         status["running"] = self.lots_scan_running
         status["cached_lots"] = len(self.lots_cache.all_lots())
         status["checked_total"] = len(self.lots_cache.checked())
+        status["configured_speed"] = self.lots_scan_speed()
         return status
 
-    def _sales_priority(self) -> tuple[set[int], set[int]]:
-        """Подкатегории/игры из недавних продаж — сканировать первыми."""
+    def lots_scan_speed(self) -> str:
+        speed = str(self.config.section("lots_scan").get("speed") or "").lower()
+        return speed if speed in SCAN_SPEEDS else DEFAULT_SCAN_SPEED
+
+    def set_lots_scan_speed(self, speed: str) -> str:
+        speed = str(speed).lower()
+        if speed not in SCAN_SPEEDS:
+            speed = DEFAULT_SCAN_SPEED
+        section = self.config.section("lots_scan")
+        section["speed"] = speed
+        # Явный выбор режима отменяет ручную legacy-паузу <=1.3.0.
+        section.pop("delay_seconds", None)
+        self.config.save()
+        return speed
+
+    def _sales_priority(self, max_pages: int = 5) -> tuple[set[int], set[int]]:
+        """Подкатегории/игры из продаж и профиля — быстрый первый проход.
+
+        get_sales листаем глубже первой страницы (курсор start_from —
+        id последнего заказа страницы), защитно: дубли/ошибка/пустая
+        страница останавливают листание, первая страница уже в деле.
+        """
         sub_ids: set[int] = set()
         cat_ids: set[int] = set()
         if self.account is None:
             return sub_ids, cat_ids
-        orders: list[Any] = []
-        subcategories: dict[str, Any] = {}
-        try:
-            result = self.account.get_sales()
-            if isinstance(result, tuple):
-                if len(result) > 1 and result[1]:
-                    orders = list(result[1])
-                if len(result) > 3 and isinstance(result[3], dict):
-                    subcategories = result[3]
-            elif result:
-                orders = list(result)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("get_sales для приоритета скана не удался: %s", exc)
-            try:
-                result = self.account.get_sells()
-                orders = list(result[1]) if isinstance(result, tuple) \
-                    and len(result) > 1 else list(result or [])
-            except Exception:
-                orders = []
-        for sub in subcategories.values():
-            if getattr(sub, "id", None) is not None:
-                sub_ids.add(int(sub.id))
-            category = getattr(sub, "category", None)
-            if category is not None and getattr(category, "id", None) is not None:
-                cat_ids.add(int(category.id))
-        for order in orders:
-            sub = getattr(order, "subcategory", None)
-            if sub is not None and getattr(sub, "id", None) is not None:
-                sub_ids.add(int(sub.id))
+
+        def absorb(orders: list[Any], subcategories: dict[str, Any]) -> None:
+            for sub in subcategories.values():
+                if getattr(sub, "id", None) is not None:
+                    sub_ids.add(int(sub.id))
                 category = getattr(sub, "category", None)
                 if category is not None and getattr(category, "id", None) is not None:
                     cat_ids.add(int(category.id))
+            for order in orders:
+                sub = getattr(order, "subcategory", None)
+                if sub is not None and getattr(sub, "id", None) is not None:
+                    sub_ids.add(int(sub.id))
+                    category = getattr(sub, "category", None)
+                    if category is not None and getattr(category, "id", None) is not None:
+                        cat_ids.add(int(category.id))
+
+        def unpack(result: Any) -> tuple[list[Any], dict[str, Any]]:
+            if isinstance(result, tuple):
+                orders = list(result[1]) if len(result) > 1 and result[1] else []
+                subcategories = result[3] if len(result) > 3 \
+                    and isinstance(result[3], dict) else {}
+                return orders, subcategories
+            return (list(result) if result else []), {}
+
+        seen_order_ids: set[str] = set()
+        cursor: str | None = None
+        for _page in range(max(1, max_pages)):
+            try:
+                result = (self.account.get_sales(start_from=cursor)
+                          if cursor else self.account.get_sales())
+            except TypeError:
+                break  # старая сигнатура без пагинации
+            except Exception as exc:  # noqa: BLE001
+                if cursor is None:
+                    logger.debug("get_sales для приоритета скана не удался: %s", exc)
+                    try:
+                        absorb(*unpack(self.account.get_sells()))
+                    except Exception:
+                        pass
+                break
+            orders, subcategories = unpack(result)
+            fresh = [o for o in orders
+                     if str(getattr(o, "id", "")) not in seen_order_ids]
+            if not fresh:
+                break
+            seen_order_ids.update(str(getattr(o, "id", "")) for o in fresh)
+            absorb(fresh, subcategories)
+            last_id = getattr(fresh[-1], "id", None)
+            if last_id is None or str(last_id) == cursor:
+                break
+            cursor = str(last_id)
+        # Активные лоты профиля — их разделы тоже в быстрый проход.
+        try:
+            for lot in self.my_lots():
+                sub = getattr(lot, "subcategory", None)
+                if sub is not None and getattr(sub, "id", None) is not None:
+                    sub_ids.add(int(sub.id))
+                    category = getattr(sub, "category", None)
+                    if category is not None and getattr(category, "id", None) is not None:
+                        cat_ids.add(int(category.id))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Профиль для приоритета скана не прочитался: %s", exc)
         return sub_ids, cat_ids
 
     def start_lots_scan(self, progress: Callable[[dict[str, Any]], None] | None = None,
@@ -1229,7 +1281,7 @@ class FunPayEngine:
 
     def _run_lots_scan(self, progress, only_category_id, force, stop_event):
         account = self.account
-        entries = catalog_entries(account)
+        entries, skipped = scannable_entries(catalog_entries(account))
         if only_category_id is not None:
             entries = [e for e in entries
                        if e["category_id"] == int(only_category_id)]
@@ -1245,13 +1297,17 @@ class FunPayEngine:
                 resume_since = float(previous["started_at"])
             ordered = order_entries(entries, self.lots_cache, sales_subs,
                                     sales_cats, resume_since=resume_since)
+        scan_cfg = self.config.section("lots_scan")
         try:
-            raw_delay = self.config.section("lots_scan").get("delay_seconds")
-            delay = float(6 if raw_delay is None else raw_delay)
+            raw_delay = scan_cfg.get("delay_seconds")
+            # delay_seconds остался только как ручная настройка <=1.3.0
+            # (дефолтные 6 сек миграция убрала) — уважаем как стартовую паузу.
+            legacy_delay = None if raw_delay is None else float(raw_delay)
         except (TypeError, ValueError):
-            delay = 6.0
+            legacy_delay = None
         scanner = LotsScanner(
-            account, self.lots_cache, delay_seconds=delay,
+            account, self.lots_cache, delay_seconds=legacy_delay,
+            speed=self.lots_scan_speed(), skipped=skipped,
             is_rate_limit=self._is_rate_limit, progress=progress,
             stop_event=stop_event)
         status = scanner.run(ordered)

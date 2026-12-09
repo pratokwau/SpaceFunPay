@@ -76,7 +76,7 @@
     "exact": true
   },
   "lots_scan": {
-    "delay_seconds": 6
+    "speed": "fast"
   },
   "watermark": "",
   "greeting": {

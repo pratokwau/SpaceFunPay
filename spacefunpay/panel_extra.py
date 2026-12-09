@@ -19,6 +19,7 @@ from typing import Any
 
 from . import __version__, system_info as sysinfo, templates
 from .i18n import tr
+from .lots import format_eta
 
 logger = logging.getLogger("spacefunpay.telegram")
 
@@ -1008,32 +1009,48 @@ class PanelExtraMixin:
         return False
 
     # --- мои лоты: игры -> лоты (🟢 активен / 🔴 деактивирован) -------------------
+    def _lots_speed_label(self) -> str:
+        speed = self.engine.lots_scan_speed()
+        return "🚀 Быстрый" if speed == "fast" else "🐢 Обычный"
+
     def _lots_scan_text(self) -> str:
         status = self.engine.lots_scan_status()
         state = status.get("state")
+        speed_line = (f"Скорость скана: <b>{self._lots_speed_label()}</b> "
+                      "(кнопка ниже переключает; применяется к следующему "
+                      "скану).\n")
         if status.get("running") or state == "running":
+            eta = format_eta(status.get("eta_seconds"))
             return (
                 f"🔎 <b>Идёт скан всех игр:</b> проверено подкатегорий "
                 f"{status.get('checked', 0)} из {status.get('total_subcategories', '?')}, "
-                f"лотов найдено {status.get('cached_lots', 0)}.\n"
+                f"лотов найдено {status.get('cached_lots', 0)}"
+                + (f", осталось примерно {eta}" if eta else "") + ".\n"
                 + (f"Сейчас: {_esc(status.get('current'))}\n"
                    if status.get("current") else "")
                 + (f"{_esc(status.get('message'))}\n"
                    if status.get("message") else "")
-                + "Полный скан 938 игр идёт в фоне с паузами (FunPay режет "
-                  "быстрые запросы ответами 429) и занимает время; игры с "
-                  "вашими лотами из недавних продаж проверяются первыми и "
-                  "появляются в списке по ходу скана.")
+                + speed_line
+                + "Темп адаптивный: пауза между запросами сама уменьшается "
+                  "на успехах и растёт при 429 от FunPay (тогда скан сам "
+                  "замедляется и продолжает с того же места). Игры из "
+                  "продаж проверяются первыми и появляются в списке по "
+                  "ходу; валютные разделы без обычных лотов пропускаются"
+                + (f" (пропущено {status['skipped_subcategories']})"
+                   if status.get("skipped_subcategories") else "")
+                + ".")
         if state == "done":
             return (f"✅ Скан всех игр завершён: проверено подкатегорий "
-                    f"{status.get('checked_total', 0)}, лотов {status.get('cached_lots', 0)}.")
+                    f"{status.get('checked_total', 0)}, лотов {status.get('cached_lots', 0)}.\n"
+                    + speed_line.rstrip())
         if state == "stopped":
             return (f"⏸ Скан остановлен: проверено подкатегорий "
                     f"{status.get('checked_total', 0)}, лотов найдено "
                     f"{status.get('cached_lots', 0)}. Кнопка ниже продолжит "
-                    "с непроверенных игр.")
+                    f"с непроверенных игр.\n" + speed_line.rstrip())
         return ("Лоты берутся из кэша скана: видны и активные 🟢, и "
-                "деактивированные 🔴 (в профиле FunPay деактивированных нет).")
+                "деактивированные 🔴 (в профиле FunPay деактивированных нет).\n"
+                + speed_line.rstrip())
 
     def _show_lots(self, chat_id: int, message_id: int | None = None,
                    page: int = 0) -> None:
@@ -1068,6 +1085,10 @@ class PanelExtraMixin:
                      if status.get("state") == "stopped"
                      else "🔄 Сканировать все игры")
             rows.append([(label, "lot:scan")])
+        other = ("🐢 Обычный скан" if self.engine.lots_scan_speed() == "fast"
+                 else "🚀 Быстрый скан")
+        rows.append([(f"Скорость: {self._lots_speed_label()} → {other}",
+                      "lot:speed")])
         rows.append(self._back_row())
         text = "🏷 <b>Мои лоты</b>\n\n" + self._lots_scan_text()
         if games:
@@ -1221,6 +1242,18 @@ class PanelExtraMixin:
                 self.bot.send_message(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
                 return
             self._start_lots_scan_ui(chat_id, only_category_id=int(arg))
+        elif action == "speed":
+            new_speed = ("normal" if self.engine.lots_scan_speed() == "fast"
+                         else "fast")
+            self.engine.set_lots_scan_speed(new_speed)
+            self.bot.send_message(
+                chat_id,
+                ("🚀 Быстрый скан включён: паузы 1.5→0.6 сек. FunPay может "
+                 "отвечать 429 — тогда скан сам замедлится и продолжит."
+                 if new_speed == "fast" else
+                 "🐢 Обычный скан включён: паузы 2.5→1.2 сек, мягче к 429.")
+                + " Применится к следующему запуску скана.")
+            self._show_lots(chat_id, message_id)
         elif action == "scan_stop":
             stopped = self.engine.stop_lots_scan()
             self.bot.send_message(

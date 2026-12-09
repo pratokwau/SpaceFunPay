@@ -230,8 +230,14 @@ class TestScan(Base):
         account = FakeAccount()
         engine = self.engine(account)
         engine.lots_cache.upsert_lots([lot_to_dict(
-            make_lot(101), category_id=129, category_name="Mobile Legends",
+            make_lot(101, active=True), category_id=129,
+            category_name="Mobile Legends",
             subcategory_id=948, subcategory_name="Алмазы")])
+        profile_lot = make_lot(101, active=True)
+        profile_lot.subcategory = SimpleNamespace(
+            id=948, name="Алмазы",
+            category=SimpleNamespace(id=129, name="Mobile Legends"))
+        account.profile_lots = [profile_lot]
         account.raise_calls = []
         account.raise_lots = lambda cat: account.raise_calls.append(cat) or 14400
         self.assertEqual(engine.raise_due_categories(now=1000.0),

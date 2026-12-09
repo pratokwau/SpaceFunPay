@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 
 from . import __version__
-from .cardinal_compat import TokenMaskingFilter
+from .cardinal_compat import ShortExternalLogFilter, TokenMaskingFilter
 from .config import Config
 from .engine import FunPayEngine
 from .plugins import PluginContext, PluginManager
@@ -42,6 +42,7 @@ def setup_logging(base_dir: Path) -> None:
     # Токены Telegram-ботов (в т.ч. ботов плагинов) в логи не попадают.
     for handler in (console, file_handler):
         handler.addFilter(TokenMaskingFilter())
+        handler.addFilter(ShortExternalLogFilter())
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.handlers = [console, file_handler]

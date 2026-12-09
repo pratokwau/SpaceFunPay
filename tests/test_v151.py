@@ -139,5 +139,123 @@ class TestMainBotProfile(Base):
         self.panel.ensure_bot_profile()  # не должно падать
 
 
+class _RaiseAccount:
+    id = 777
+    username = "Scaryseller"
+    categories = []
+
+    def __init__(self, errors=None):
+        self.raise_calls = []
+        self.errors = errors or {}
+
+    def raise_lots(self, category_id):
+        self.raise_calls.append(category_id)
+        error = self.errors.get(category_id)
+        if error is not None:
+            raise error
+        return 14400
+
+
+class TestRaiseFixes(Base):
+    def engine(self, account, lots):
+        engine = self.panel.engine
+        engine.account = account
+        engine.handler.account = account
+        engine._sleep = lambda seconds: None
+        engine.lots_cache.upsert_lots(lots)
+        return engine
+
+    @staticmethod
+    def lot(lot_id, category_id, name, active):
+        return {"id": lot_id, "title": "Лот", "active": active,
+                "category_id": category_id, "category_name": name,
+                "subcategory_id": category_id * 10,
+                "subcategory_name": "Раздел"}
+
+    def test_category_without_active_lots_skipped(self):
+        account = _RaiseAccount()
+        engine = self.engine(account, [
+            self.lot(1, 129, "Mobile Legends", False),
+            self.lot(2, 137, "Aion", False),
+        ])
+        self.assertEqual(engine.raise_due_categories(now=1000.0), [])
+        self.assertEqual(account.raise_calls, [])  # ни одного запроса
+        status = {item["id"]: item for item in engine.raise_status()}
+        self.assertIs(status[129]["active_lots"], False)
+
+    def test_wait_and_unlock_at_parsed_from_error_text(self):
+        from spacefunpay.engine import FunPayEngine
+        text = ('FunPayAPI error {"error":true,"msg":"Подождите 2 часа.",'
+                '"wait":8494,"unlock_at":"2026-12-09T14:43:45Z"} '
+                'headers: {...}')
+        self.assertEqual(FunPayEngine._extract_wait(
+            RuntimeError(text), now=1000.0), 8494)
+        only_unlock = ('{"error":true,"unlock_at":'
+                       '"2026-12-09T14:43:45Z"}')
+        import datetime
+        epoch = datetime.datetime(
+            2026, 12, 9, 14, 43, 45,
+            tzinfo=datetime.timezone.utc).timestamp()
+        self.assertEqual(FunPayEngine._extract_wait(
+            RuntimeError(only_unlock), now=epoch - 3600), 3600)
+        self.assertEqual(FunPayEngine._extract_wait(
+            RuntimeError("Подождите 15 минут"), now=0), 900)
+
+    def test_wait_error_sets_next_raise_and_short_log(self):
+        error = RuntimeError(
+            '{"error":true,"msg":"Подождите 2 часа.","wait":8494,'
+            '"unlock_at":"2026-12-09T14:43:45Z"} headers cookie=secret')
+        account = _RaiseAccount(errors={129: error})
+        engine = self.engine(account, [
+            self.lot(1, 129, "Mobile Legends", True)])
+        with self.assertLogs("spacefunpay.engine", level="INFO") as logs:
+            self.assertEqual(engine.raise_due_categories(now=1000.0), [])
+        self.assertEqual(engine._next_raise[129], 1000.0 + 8494)
+        joined = "\n".join(logs.output)
+        self.assertIn("Поднятие Mobile Legends: подождите до", joined)
+        self.assertIn("wait 8494 сек", joined)
+        self.assertNotIn("cookie", joined)
+        self.assertNotIn("headers", joined)
+
+    def test_429_stops_cycle_and_sets_backoff(self):
+        account = _RaiseAccount(errors={
+            129: RuntimeError("429 Too Many Requests lots/raise")})
+        engine = self.engine(account, [
+            self.lot(1, 129, "Mobile Legends", True),
+            self.lot(2, 137, "Aion", True),
+            self.lot(3, 138, "WoW", True),
+        ])
+        self.assertEqual(engine.raise_due_categories(now=1000.0), [])
+        self.assertEqual(account.raise_calls, [129])  # цикл остановлен
+        self.assertGreater(engine._raise_backoff_until, 1000.0)
+        self.assertEqual(engine.raise_due_categories(now=1100.0), [])
+        self.assertEqual(account.raise_calls, [129])
+
+    def test_stagger_always_between_categories(self):
+        account = _RaiseAccount()
+        engine = self.engine(account, [
+            self.lot(1, 129, "Mobile Legends", True),
+            self.lot(2, 137, "Aion", True),
+        ])
+        sleeps = []
+        engine._sleep = sleeps.append
+        self.config.section("raise")["stagger_seconds"] = 0
+        raised = engine.raise_due_categories(now=1000.0)
+        self.assertEqual(len(raised), 2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreaterEqual(sleeps[0], 5.0)
+
+    def test_short_external_log_filter(self):
+        import logging
+
+        from spacefunpay.cardinal_compat import ShortExternalLogFilter
+        record = logging.LogRecord(
+            "FunPayAPI.account", logging.WARNING, __file__, 1,
+            "Ошибка lots/raise\nheaders: {cookie: x}\n" + "y" * 500, (), None)
+        self.assertTrue(ShortExternalLogFilter().filter(record))
+        self.assertNotIn("headers", record.getMessage())
+        self.assertLessEqual(len(record.getMessage()), 245)
+
+
 if __name__ == "__main__":
     unittest.main()

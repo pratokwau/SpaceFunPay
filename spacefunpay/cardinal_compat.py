@@ -90,19 +90,46 @@ class TokenMaskingFilter(logging.Filter):
         return True
 
 
+class ShortExternalLogFilter(logging.Filter):
+    """Короткие info-логи FunPayAPI: без заголовков и тела запроса.
+
+    Библиотека на каждую ошибку поднятия пишет огромный текст с
+    заголовками запроса. В info/warning оставляем первую строку,
+    обрезанную до 240 символов; полный текст доступен в debug.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno <= logging.DEBUG:
+            return True
+        if not record.name.startswith("FunPayAPI"):
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        if len(message) <= 240 and "\n" not in message:
+            return True
+        short = message.splitlines()[0][:240].rstrip()
+        record.msg = short + " …"
+        record.args = ()
+        return True
+
+
 def install_log_masking() -> None:
     """Повесить маскировку токенов на все текущие хендлеры логов."""
     flt = TokenMaskingFilter()
+    short_flt = ShortExternalLogFilter()
     loggers = [logging.getLogger()]
     loggers += [obj for obj in logging.Logger.manager.loggerDict.values()
                 if isinstance(obj, logging.Logger)]
     for log in loggers:
-        if not any(isinstance(f, TokenMaskingFilter) for f in log.filters):
-            log.addFilter(flt)
-        for handler in log.handlers:
-            if not any(isinstance(f, TokenMaskingFilter)
-                       for f in handler.filters):
-                handler.addFilter(flt)
+        for candidate in (flt, short_flt):
+            if not any(isinstance(f, type(candidate)) for f in log.filters):
+                log.addFilter(candidate)
+            for handler in log.handlers:
+                if not any(isinstance(f, type(candidate))
+                           for f in handler.filters):
+                    handler.addFilter(candidate)
 
 
 def sanitize_bot_description(text: Any,

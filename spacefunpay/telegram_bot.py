@@ -1672,8 +1672,25 @@ class TelegramPanel(PanelExtraMixin):
             f"Проверка каждые: {raise_cfg.get('check_interval_seconds')} сек\n"
             f"Минимум между поднятиями категории: {raise_cfg.get('min_interval_seconds')} сек\n\n"
             "FunPay сам ограничивает частоту поднятия: если поднять ещё рано, "
-            "бот подождёт столько, сколько скажет FunPay."
+            "бот подождёт столько, сколько скажет FunPay. Категории, где "
+            "все лоты деактивированы, не поднимаются."
         )
+        status = self.engine.raise_status()
+        if status:
+            lines = []
+            for item in status[:15]:
+                if item.get("disabled"):
+                    mark = "⬜ выключено вручную"
+                elif item.get("active_lots") is False:
+                    mark = "🔴 нет активных лотов — пропуск"
+                elif item.get("active_lots"):
+                    mark = "🟢 есть активные лоты"
+                else:
+                    mark = "❔ активность неизвестна"
+                lines.append(f"• {_esc(item['name'])}: {mark}")
+            if len(status) > 15:
+                lines.append(f"…и ещё {len(status) - 15} категорий")
+            text += "\n\n" + "\n".join(lines)
         rows = [
             [("⬆️ Поднять сейчас", "raise:now"),
              ("🔄 Обновить категории", "raise:refresh")],

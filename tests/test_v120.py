@@ -315,7 +315,7 @@ class TestEngineV120(Base):
         engine = self.engine(account)
         # Категории с лотами берутся из кэша скана, а не обходом trade-страниц.
         engine.lots_cache.upsert_lots([{
-            "id": 1, "title": "Лот", "active": False, "category_id": 10,
+            "id": 1, "title": "Лот", "active": True, "category_id": 10,
             "category_name": "Steam", "subcategory_id": 42,
             "subcategory_name": "Ключи"}])
         self.assertEqual(engine.raise_due_categories(now=1000), ["Steam"])

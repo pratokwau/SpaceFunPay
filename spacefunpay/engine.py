@@ -827,6 +827,10 @@ class FunPayEngine:
         self._last_raise: dict[int, float] = {}
         self._lots_cache_at: float = 0.0
         self._category_has_lots: dict[int, bool] = {}
+        # Есть ли в категории АКТИВНЫЕ лоты: True/False/None (неизвестно).
+        # Категории, где все лоты деактивированы, не поднимаем вовсе:
+        # запрос впустую и ловит 429.
+        self._category_active_lots: dict[int, bool | None] = {}
         self._category_names: dict[int, str] = {}
         self._raise_backoff_until: float = 0.0
         self._raise_failures: int = 0
@@ -1003,10 +1007,25 @@ class FunPayEngine:
                 continue
         has_lots: dict[int, bool] = {int(c.id): False for c in categories
                                      if str(getattr(c, "id", "")).isdigit()}
-        # Кэш скана: игры, где лоты уже найдены (в т.ч. деактивированные).
+        # Кэш скана: игры, где лоты уже найдены (в т.ч. деактивированные),
+        # и активность лотов по категориям из того же кэша.
         for category_id, name in self.lots_cache.categories_with_lots().items():
             has_lots[category_id] = True
             self._category_names.setdefault(category_id, name)
+        active_lots: dict[int, bool | None] = {}
+        for entry in self.lots_cache.all_lots():
+            category_id = entry.get("category_id")
+            if category_id is None:
+                continue
+            category_id = int(category_id)
+            if "active" not in entry or entry.get("active") is None:
+                active_lots.setdefault(category_id, None)
+            elif entry.get("active"):
+                active_lots[category_id] = True
+            else:
+                active_lots.setdefault(category_id, False)
+        profile_ok = False
+        profile_active: set[int] = set()
         if self.account is not None:
             try:
                 profile_lots = self.my_lots()
@@ -1016,6 +1035,11 @@ class FunPayEngine:
                 else:
                     logger.debug("Профиль лотов не прочитался: %s", exc)
                 profile_lots = None
+            if profile_lots is not None:
+                # Профиль прочитался: в нём видны только активные лоты,
+                # значит категории вне профиля активных лотов не имеют
+                # (даже если старый кэш скана считал иначе).
+                profile_ok = True
             if profile_lots:
                 entries = []
                 for lot in profile_lots:
@@ -1026,11 +1050,17 @@ class FunPayEngine:
                     entries.append(entry)
                     if entry.get("category_id") is not None:
                         has_lots[int(entry["category_id"])] = True
+                        profile_active.add(int(entry["category_id"]))
                         if entry.get("category_name"):
                             self._category_names[int(entry["category_id"])] = \
                                 entry["category_name"]
                 if entries:
                     self.lots_cache.upsert_lots(entries)
+        if profile_ok:
+            for category_id in has_lots:
+                if has_lots[category_id]:
+                    active_lots[category_id] = category_id in profile_active
+        self._category_active_lots = active_lots
         self._category_has_lots = has_lots
         self._lots_cache_at = now
         return has_lots
@@ -1047,6 +1077,7 @@ class FunPayEngine:
             result.append({
                 "id": category_id,
                 "name": self._category_names.get(category_id, str(category_id)),
+                "active_lots": self._category_active_lots.get(category_id),
                 "disabled": category_id in disabled,
                 "next_raise_at": self._next_raise.get(category_id, 0),
                 "last_raise_at": self._last_raise.get(category_id, 0),
@@ -1072,29 +1103,51 @@ class FunPayEngine:
         disabled = {int(i) for i in raise_cfg.get("disabled_category_ids") or []}
         disabled.update(int(i) for i in raise_cfg.get("exclude_category_ids") or [])
         min_interval = int(raise_cfg.get("min_interval_seconds") or 3600)
-        stagger = float(raise_cfg.get("stagger_seconds") or 0)
+        # Пауза между категориями всегда: подряд без паузы FunPay
+        # отвечает «Подождите» и 429 на lots/raise.
+        try:
+            stagger = float(raise_cfg.get("stagger_seconds"))
+        except (TypeError, ValueError):
+            stagger = 10.0
+        stagger = min(max(stagger, 5.0), 120.0)
         has_lots = self.refresh_lots_cache(now=now, force=force)
         if now < self._raise_backoff_until:
             return []
         raised: list[str] = []
+        attempted = 0
         for category_id in sorted(has_lots):
             if not has_lots[category_id] or category_id in disabled:
                 continue
+            if self._category_active_lots.get(category_id) is False:
+                # Все лоты категории деактивированы — поднимать нечего.
+                continue
             if not force and now < self._next_raise.get(category_id, 0):
                 continue
-            if raised and stagger > 0:
-                self._sleep(min(stagger, 120.0))
+            if attempted:
+                self._sleep(stagger)
+            attempted += 1
             name = self._category_names.get(category_id, str(category_id))
             try:
                 wait = self.account.raise_lots(category_id)
             except Exception as exc:  # noqa: BLE001
                 if self._is_rate_limit(exc):
                     self._note_rate_limit(now)
+                    logger.debug("Полный текст ошибки поднятия %s: %s",
+                                 name, exc)
                     break
                 wait_seconds = self._extract_wait(exc, now)
                 self._next_raise[category_id] = now + (
                     wait_seconds if wait_seconds else min_interval)
-                logger.info("Поднятие категории %s отложено: %s", category_id, exc)
+                if wait_seconds:
+                    until = time.strftime(
+                        "%H:%M", time.localtime(now + wait_seconds))
+                    logger.info("Поднятие %s: подождите до %s (wait %d сек)",
+                                name, until, wait_seconds)
+                else:
+                    short = str(exc).splitlines()[0][:160] if str(exc) else ""
+                    logger.info("Поднятие %s отложено: %s", name, short)
+                logger.debug("Полный текст ошибки поднятия %s: %s",
+                             name, exc)
                 continue
             self._raise_failures = 0
             wait_seconds = self._extract_wait(wait, now)
@@ -1111,22 +1164,67 @@ class FunPayEngine:
 
     @staticmethod
     def _extract_wait(value: Any, now: float) -> int | None:
-        """Секунды ожидания из ответа/ошибки FunPay (wait, wait_time, unlock_at)."""
-        for attr in ("wait_time", "wait", "retry_after"):
-            raw = getattr(value, attr, None)
-            if raw:
-                try:
-                    return int(float(raw))
-                except (TypeError, ValueError):
-                    pass
-        unlock_at = getattr(value, "unlock_at", None)
-        if unlock_at:
+        """Секунды ожидания из ответа/ошибки FunPay.
+
+        FunPayAPI часто отдаёт ошибку строкой с JSON внутри
+        (``{"error":true,"msg":"Подождите 2 часа.","wait":8494,
+        "unlock_at":"2026-12-09T14:43:45Z"}``) и заголовками запроса,
+        поэтому wait/unlock_at парсим и из текста, не только из
+        атрибутов объекта.
+        """
+        candidates: list[Any] = [value]
+        if isinstance(value, dict):
+            candidates += [value.get("wait"), value.get("wait_time"),
+                           value.get("unlock_at")]
+        for attr in ("wait_time", "wait", "retry_after", "unlock_at"):
+            candidates.append(getattr(value, attr, None))
+        for raw in candidates:
+            if isinstance(raw, (int, float)) and raw:
+                # unlock_at числом — это epoch, wait — секунды.
+                return int(raw - now) if raw > now + 86400 else int(raw)
+            if isinstance(raw, str) and raw.strip():
+                parsed = FunPayEngine._parse_wait_text(raw, now)
+                if parsed is not None:
+                    return parsed
+        return FunPayEngine._parse_wait_text(str(value or ""), now)
+
+    @staticmethod
+    def _parse_wait_text(text: str, now: float) -> int | None:
+        if not text:
+            return None
+        match = re.search(r'"(?:wait|wait_time|retry_after)"\s*:\s*(\d+)',
+                          text)
+        if match:
+            return int(match.group(1))
+        match = re.search(
+            r'"unlock_at"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})'
+            r'(Z|[+-]\d{2}:?\d{2})?"', text)
+        if match:
+            from datetime import datetime, timezone
             try:
-                return max(0, int(float(unlock_at) - now))
-            except (TypeError, ValueError):
+                moment = datetime.fromisoformat(match.group(1))
+                offset = match.group(2)
+                if offset and offset != "Z":
+                    sign = 1 if offset[0] == "+" else -1
+                    digits = offset[1:].replace(":", "")
+                    shift = sign * (int(digits[:2]) * 3600
+                                    + int(digits[2:]) * 60)
+                    epoch = moment.replace(
+                        tzinfo=timezone.utc).timestamp() - shift
+                else:
+                    epoch = moment.replace(
+                        tzinfo=timezone.utc).timestamp()
+                return max(0, int(epoch - now))
+            except ValueError:
                 pass
-        if isinstance(value, (int, float)) and value:
-            return int(value)
+        # «Подождите 2 часа» / «подождите 15 минут» без JSON.
+        match = re.search(
+            r"[Пп]одождите\s+(\d+)\s*(час|минут|секунд)", text)
+        if match:
+            amount = int(match.group(1))
+            unit = match.group(2)
+            factor = 3600 if unit == "час" else 60 if unit == "минут" else 1
+            return amount * factor
         return None
 
     def my_lots(self) -> list[Any]:

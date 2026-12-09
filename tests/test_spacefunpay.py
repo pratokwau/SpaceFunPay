@@ -427,7 +427,7 @@ class TestRaise(BaseCase):
         account.my_lots_by_sub = {42: [SimpleNamespace(id=1)]}
         engine = self.engine_with_account(account)
         engine.lots_cache.upsert_lots([{
-            "id": 1, "title": "Лот", "active": False, "category_id": 10,
+            "id": 1, "title": "Лот", "active": True, "category_id": 10,
             "category_name": "Steam", "subcategory_id": 42,
             "subcategory_name": "Ключи"}])
         self.assertEqual(engine.raise_due_categories(now=1000.0), ["Steam"])
@@ -446,7 +446,7 @@ class TestRaise(BaseCase):
         account.raise_error = error
         engine = self.engine_with_account(account)
         engine.lots_cache.upsert_lots([{
-            "id": 1, "title": "Лот", "active": False, "category_id": 10,
+            "id": 1, "title": "Лот", "active": True, "category_id": 10,
             "category_name": "Steam", "subcategory_id": 42,
             "subcategory_name": "Ключи"}])
 

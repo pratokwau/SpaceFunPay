@@ -1,0 +1,27 @@
+# Секреты и данные — никогда не коммитим
+configs/*
+!configs/.gitkeep
+storage/*
+!storage/.gitkeep
+goods/*
+!goods/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Внешняя библиотека, ставится установщиком (см. NOTICE.md)
+FunPayAPI/
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+*.egg-info/
+
+# Пользовательские плагины (пример в репозитории остаётся)
+plugins/*
+!plugins/example_plugin.py
+!plugins/.gitkeep
+
+.env
+.DS_Store

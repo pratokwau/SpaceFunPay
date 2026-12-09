@@ -1,0 +1,61 @@
+{
+  "funpay": {
+    "golden_key": "",
+    "locale": "ru",
+    "proxy": null,
+    "requests_delay": 6,
+    "user_agent": ""
+  },
+  "telegram": {
+    "admin_ids": [],
+    "notification_chat_ids": [],
+    "token": ""
+  },
+  "modules": {
+    "always_online": true,
+    "auto_delivery": true,
+    "auto_raise": true,
+    "auto_response": true,
+    "deactivate_empty": true,
+    "greeting": false,
+    "restore_lots": true
+  },
+  "raise": {
+    "check_interval_seconds": 300,
+    "exclude_category_ids": [],
+    "min_interval_seconds": 3600
+  },
+  "delivery": {
+    "out_of_stock_template": "Здравствуйте, $username! Товар по заказу #$order_id временно закончился. Продавец уже получил уведомление и скоро всё решит.",
+    "rules": [
+      {
+        "description_contains": "Steam",
+        "description_exact": null,
+        "enabled": false,
+        "goods_file": "goods/steam_keys.txt",
+        "lot_id": null,
+        "name": "Пример: ключи Steam",
+        "subcategory_id": null,
+        "template": "Здравствуйте, $username! Спасибо за покупку.\nВаш товар по заказу #$order_id:\n$goods"
+      }
+    ]
+  },
+  "auto_response": {
+    "greeting_text": "Здравствуйте, $username! Чем могу помочь?",
+    "rules": [
+      {
+        "enabled": true,
+        "mode": "exact",
+        "response": "Здравствуйте, $username! Чем могу помочь?",
+        "trigger": "привет"
+      }
+    ]
+  },
+  "notifications": {
+    "delivery": true,
+    "new_message": true,
+    "new_order": true,
+    "order_status": true,
+    "raise": true
+  }
+}

@@ -1,0 +1,16 @@
+services:
+  spacefunpay:
+    build: .
+    container_name: spacefunpay
+    restart: unless-stopped
+    environment:
+      # Только при первом запуске: токен бота и ваш Telegram ID.
+      # Дальше всё настраивается в Telegram-боте после /start.
+      SPACEFUNPAY_TG_TOKEN: "123456:ABC-токен-от-BotFather"
+      SPACEFUNPAY_ADMIN_ID: "123456789"
+    volumes:
+      - ./configs:/app/configs
+      - ./storage:/app/storage
+      - ./goods:/app/goods
+      - ./logs:/app/logs
+      - ./plugins:/app/plugins

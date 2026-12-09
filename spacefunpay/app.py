@@ -1,0 +1,130 @@
+"""Точка сборки SpaceFunPay: конфиг + движок FunPay + Telegram-панель.
+
+Порядок запуска важен для установки «одной командой»: сначала поднимается
+Telegram-бот (ему нужны только токен и ID админа из установщика), движок
+FunPay стартует только если golden_key уже задан. Если не задан — админ
+проходит мастер настройки в Telegram, и движок запускается оттуда.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import logging.handlers
+import signal
+import sys
+import threading
+from pathlib import Path
+
+from . import __version__
+from .config import Config
+from .engine import FunPayEngine
+from .plugins import PluginContext, PluginManager
+from .storage import StateStore
+from .telegram_bot import TelegramPanel
+
+logger = logging.getLogger("spacefunpay")
+
+
+def setup_logging(base_dir: Path) -> None:
+    log_dir = base_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(formatter)
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_dir / "spacefunpay.log", maxBytes=5 * 1024 * 1024, backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers = [console, file_handler]
+
+
+class SpaceFunPayApp:
+    def __init__(self, base_dir: str | Path, config_path: str | Path | None = None):
+        self.base_dir = Path(base_dir).resolve()
+        self.config = Config.load(config_path or self.base_dir / "configs" / "config.json")
+        self.state = StateStore(self.base_dir / "storage" / "state.json")
+
+        self.panel: TelegramPanel | None = None
+
+        def notifier(text: str, funpay_chat_id=None, kind=None) -> None:
+            if self.panel is not None:
+                self.panel.notify(text, funpay_chat_id=funpay_chat_id, kind=kind)
+            else:
+                logger.info("Уведомление: %s", text)
+
+        self._notifier = notifier
+        plugin_context = PluginContext(config=self.config, notify_telegram=notifier)
+        self.plugins = PluginManager(self.base_dir / "plugins", plugin_context)
+        self.engine = FunPayEngine(
+            self.config, self.base_dir, self.state, notifier, self.plugins
+        )
+        self.panel = TelegramPanel(
+            self.config, self.base_dir, self.state, self.engine, self.plugins
+        )
+
+    def run(self) -> int:
+        setup_logging(self.base_dir)
+        logger.info("🪐 SpaceFunPay %s запускается", __version__)
+        for name in ("configs", "storage", "goods", "logs", "plugins"):
+            (self.base_dir / name).mkdir(parents=True, exist_ok=True)
+
+        if not self.config.telegram_token or not self.config.admin_ids:
+            print(
+                "SpaceFunPay: не заданы токен Telegram-бота и/или ID админа.\n"
+                "Запустите установщик (install.sh) — он спросит только эти две вещи, "
+                "дальше всё настраивается в Telegram-боте.",
+                file=sys.stderr,
+            )
+            return 2
+
+        loaded = self.plugins.load()
+        if loaded:
+            logger.info("Плагины: %s", ", ".join(loaded))
+
+        assert self.panel is not None
+        self.panel.start()
+
+        if self.config.golden_key:
+            ok, message = self.engine.start()
+            if not ok:
+                logger.error("FunPay не подключился: %s", message)
+                self.panel.notify(
+                    f"❌ SpaceFunPay не смог подключиться к FunPay: {message}\n"
+                    "Проверьте настройки: /menu → 🔑 FunPay.")
+        else:
+            logger.info("golden_key не задан — жду мастера настройки в Telegram")
+
+        self.panel.greet_admins()
+
+        stop_event = threading.Event()
+
+        def _signal_handler(signum, frame):  # noqa: ANN001
+            logger.info("Получен сигнал %s, останавливаюсь", signum)
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _signal_handler)
+        signal.signal(signal.SIGINT, _signal_handler)
+        stop_event.wait()
+
+        self.engine.stop()
+        self.panel.stop()
+        logger.info("SpaceFunPay остановлен")
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="spacefunpay", description="SpaceFunPay — бот автоматизации FunPay")
+    parser.add_argument("--base-dir", default=".",
+                        help="папка установки (configs/, goods/, storage/ внутри неё)")
+    parser.add_argument("--config", default=None,
+                        help="путь к config.json (по умолчанию <base-dir>/configs/config.json)")
+    args = parser.parse_args(argv)
+    app = SpaceFunPayApp(args.base_dir, args.config)
+    return app.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

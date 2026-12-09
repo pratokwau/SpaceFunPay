@@ -1406,28 +1406,16 @@ class PanelExtraMixin:
     }
 
     def _cashback_games_list(self) -> dict:
-        """Игры для выбора групп кэшбека: из правил демпинга и кэша лотов.
+        """Игры для выбора групп кэшбека: только игры из демпинга.
 
-        У импортированных правил нет названия игры — игра берётся из
-        кэша своих лотов по offer id. Игры из кэша без правил тоже в
-        списке (правил: 0). Правила, чей лот не в кэше, — «Без игры».
+        Только игры, у которых есть правила демпинга (1.9.10: игры из
+        кэша своих лотов без правил в выборе не показываются — зачем
+        они в демпинге). У импортированных правил нет названия игры —
+        игра берётся из кэша своих лотов по offer id внутри
+        _demp_hierarchy. Правила, чей лот не в кэше, — «Без игры»,
+        и только если такие правила реально есть.
         """
-        games = self._demp_hierarchy(self.native.price_rules())
-        try:
-            cached = self.engine.cached_lots()
-        except Exception:  # noqa: BLE001
-            cached = []
-        for lot in cached:
-            cat_id = lot.get("category_id")
-            if not cat_id:
-                continue
-            key = str(cat_id)
-            game = games.setdefault(key, {
-                "name": lot.get("category_name") or f"Игра {cat_id}",
-                "sections": {}, "active": 0, "total": 0})
-            if lot.get("category_name"):
-                game["name"] = lot["category_name"]
-        return games
+        return self._demp_hierarchy(self.native.price_rules())
 
     def _show_demp_cashback(self, chat_id: int,
                             message_id: int | None = None) -> None:

@@ -32,7 +32,7 @@ class PhotoBase(PanelBase):
 
 class TestPhotoPreview(PhotoBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.9")
+        self.assertEqual(__version__, "1.9.10")
 
     def test_upload_stores_copy_and_view_sends_photo(self):
         self.engine.upload_image = lambda data, image_type="chat": 1234567890

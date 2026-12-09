@@ -1,4 +1,4 @@
-"""1.9.8: выбор игр кэшбека — список из правил и кэша лотов."""
+"""1.9.8/1.9.10: выбор игр кэшбека — только игры из демпинга."""
 from __future__ import annotations
 
 import importlib.util
@@ -27,7 +27,7 @@ class TestCashbackGamesList(PanelBase):
                     "min_price": 10.0},
         })
         # Кэш лотов: 111 и 222 находятся, 333 — нет («Без игры»),
-        # плюс игра из кэша без правил.
+        # плюс игра из кэша без правил — в выборе её быть не должно.
         self.engine.lots_cache.upsert_lots([
             {"id": 111, "title": "300 gold", "price": 234.0,
              "active": True, "category_id": 129,
@@ -44,25 +44,26 @@ class TestCashbackGamesList(PanelBase):
         ])
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.9")
+        self.assertEqual(__version__, "1.9.10")
 
-    def test_games_from_rules_and_cache(self):
+    def test_games_only_from_demping(self):
         games = self.panel._cashback_games_list()
         self.assertEqual(games["129"]["name"], "Mobile Legends")
         self.assertEqual(games["129"]["total"], 2)
-        self.assertEqual(games["351"]["name"], "Black Russia")
-        self.assertEqual(games["351"]["total"], 0)
+        # Игра из кэша лотов без правил демпинга не показывается.
+        self.assertNotIn("351", games)
         self.assertEqual(games["none"]["total"], 1)
+        self.assertEqual(len(games), 2)
 
     def test_screen_labels_and_counters(self):
         self.panel.show_main_menu(111, fresh=True)
         self.panel._handle_callback(self.call("nat:demp_cashback"))
         labels = [t for t, _d in self.last_buttons()]
         self.assertTrue(any(
-            "Игры, где кэшбек применяется: выбрано 0 из 3" in t
+            "Игры, где кэшбек применяется: выбрано 0 из 2" in t
             for t in labels), labels)
         self.assertTrue(any(
-            "Игры, где кэшбек не применяется: выбрано 0 из 3" in t
+            "Игры, где кэшбек не применяется: выбрано 0 из 2" in t
             for t in labels), labels)
         self.assertFalse(any("без изменения цены" in t
                              for t in labels), labels)
@@ -76,20 +77,20 @@ class TestCashbackGamesList(PanelBase):
         labels = [t for t, _d in self.last_buttons()]
         self.assertTrue(any("Mobile Legends" in t for t in labels),
                         labels)
-        self.assertTrue(any("Black Russia" in t for t in labels),
-                        labels)
-        self.assertIn("Выбрано 0 из 3", self.last_text())
+        self.assertFalse(any("Black Russia" in t for t in labels),
+                         labels)
+        self.assertIn("Выбрано 0 из 2", self.last_text())
         # Выбор игры.
         self.panel._handle_callback(
             self.call("nat:demp_cb_toggle:cashback_games:129:0"))
         self.assertEqual(self.native.cashback_group_of(129),
                          "cashback_games")
-        self.assertIn("Выбрано 1 из 3", self.last_text())
+        self.assertIn("Выбрано 1 из 2", self.last_text())
         # Назад — счётчик на экране кэшбека обновился.
         self.panel._handle_callback(self.call("panel:back"))
         labels = [t for t, _d in self.last_buttons()]
         self.assertTrue(any(
-            "кэшбек применяется: выбрано 1 из 3" in t
+            "кэшбек применяется: выбрано 1 из 2" in t
             for t in labels), labels)
         # Снятие повторным тапом.
         self.panel._handle_callback(
@@ -97,7 +98,7 @@ class TestCashbackGamesList(PanelBase):
         self.panel._handle_callback(
             self.call("nat:demp_cb_toggle:cashback_games:129:0"))
         self.assertIsNone(self.native.cashback_group_of(129))
-        self.assertIn("Выбрано 0 из 3", self.last_text())
+        self.assertIn("Выбрано 0 из 2", self.last_text())
 
 
 if __name__ == "__main__":

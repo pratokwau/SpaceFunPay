@@ -50,11 +50,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_response": True,
         "auto_raise": True,
         "always_online": True,
-        "greeting": False,
+        "greeting": True,
         "restore_lots": True,
         "deactivate_empty": True,
         "thank_you": False,      # благодарность покупателю после автовыдачи
-        "order_confirm_reply": False,  # спасибо+отзыв при подтверждении (CLOSED)
+        "order_confirm_reply": True,  # спасибо+отзыв при подтверждении (CLOSED)
         "seller_done_command": True,   # команда продавца /готово в чате FunPay
         "after_payment_message": False,  # своё сообщение после оплаты (обычно
         # выключено: сообщение после оплаты уже настроено в самом лоте FunPay)
@@ -152,6 +152,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Дополнительные команды продавца со своими текстами:
     # {"/готовомлбб": "текст...", "/баланс": "текст..."}
     "seller_command_templates": {},
+    # Единый список команд продавца 1.8.0:
+    # {"/готово": {"text": "...", "enabled": true}, ...}
+    # Старые ключи выше синхронизируются для отката.
+    "seller_command_items": {},
+    # Версия структуры панели/процесса; миграция 1.8.0 применяется один раз.
+    "panel_version": 180,
     # Встроенные модули (бывшие плагины): напоминания, авто-возврат ЧС,
     # SRAS, демпинг. Всё, что трогает деньги/цены, по умолчанию выключено.
     "native": {},
@@ -163,8 +169,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Подпись в начале исходящих сообщений покупателям ("" — без подписи).
     "watermark": "",
     "greeting": {
-        "cooldown_days": 2,
-        "only_new_chats": True,
+        "cooldown_days": 1,
+        "only_new_chats": False,
         "ignore_system": True,
     },
     # Список прокси FunPay для выбора в панели.
@@ -352,6 +358,12 @@ class Config:
                 self.section("auto_response")["greeting_text"] = text
             if name == "out_of_stock":
                 self.section("delivery")["out_of_stock_template"] = text
+            if name == "order_done":
+                items = self.data.get("seller_command_items")
+                if isinstance(items, dict) and "/готово" in items:
+                    entry = items["/готово"]
+                    if isinstance(entry, dict):
+                        entry["text"] = text
             self.save()
 
     def seller_done_commands(self) -> list[str]:
@@ -365,6 +377,127 @@ class Config:
             if command and command not in commands:
                 commands.append(command)
         return commands or ["/готово"]
+
+    @staticmethod
+    def normalize_seller_command(command: Any) -> str:
+        command = str(command or "").strip().casefold()
+        if command and not command.startswith("/"):
+            command = "/" + command
+        return command
+
+    def seller_command_items(self) -> list[dict[str, Any]]:
+        """Все команды продавца одним списком: команда, текст, вкл/выкл."""
+        raw = self.data.get("seller_command_items")
+        items: list[dict[str, Any]] = []
+        if isinstance(raw, dict):
+            for command, value in raw.items():
+                command = self.normalize_seller_command(command)
+                if not command:
+                    continue
+                if isinstance(value, dict):
+                    text = str(value.get("text") or "")
+                    enabled = bool(value.get("enabled", True))
+                else:
+                    text, enabled = str(value or ""), True
+                if not text and command in self.seller_done_commands():
+                    text = self.template("order_done")
+                items.append({"command": command, "text": text,
+                              "enabled": enabled})
+        if items:
+            # Ручная правка старых ключей после миграции тоже подхватывается.
+            known = {i["command"] for i in items}
+            extra = self.data.get("seller_command_templates") or {}
+            for command in self.seller_done_commands():
+                if command not in known:
+                    items.append({
+                        "command": command,
+                        "text": str((extra.get(command)
+                                     if isinstance(extra, dict) else "")
+                                    or self.template("order_done")),
+                        "enabled": True})
+                    known.add(command)
+            if isinstance(extra, dict):
+                for command, text in extra.items():
+                    command = self.normalize_seller_command(command)
+                    if command and command not in known and str(text).strip():
+                        items.append({"command": command, "text": str(text),
+                                      "enabled": True})
+            return items
+        # Конфиг до миграции (например, создан вручную в тестах).
+        extra = self.data.get("seller_command_templates") or {}
+        seen: set[str] = set()
+        for command in self.seller_done_commands():
+            seen.add(command)
+            items.append({"command": command,
+                          "text": str(extra.get(command) or
+                                      self.template("order_done")),
+                          "enabled": True})
+        if isinstance(extra, dict):
+            for command, text in extra.items():
+                command = self.normalize_seller_command(command)
+                if command and command not in seen and str(text).strip():
+                    items.append({"command": command, "text": str(text),
+                                  "enabled": True})
+        return items
+
+    def seller_command_map(self) -> dict[str, str]:
+        """Включённые команды продавца: команда -> текст заготовки."""
+        return {item["command"]: item["text"]
+                for item in self.seller_command_items()
+                if item["enabled"] and item["text"].strip()}
+
+    def _sync_seller_command_legacy(self, items: list[dict[str, Any]]) -> None:
+        enabled = [i["command"] for i in items if i["enabled"]]
+        self.section("seller_commands")["commands"] = \
+            ", ".join(enabled) or "/готово"
+        self.data["seller_command_templates"] = {
+            i["command"]: i["text"] for i in items
+            if i["command"] not in ("/готово",) and i["text"].strip()}
+        for item in items:
+            if item["command"] == "/готово" and item["text"].strip():
+                self.section("templates")["order_done"] = item["text"]
+
+    def save_seller_command_items(self, items: list[dict[str, Any]]) -> None:
+        with self._lock:
+            clean: dict[str, dict[str, Any]] = {}
+            normalized: list[dict[str, Any]] = []
+            for item in items:
+                command = self.normalize_seller_command(item.get("command"))
+                if not command or command in clean:
+                    continue
+                entry = {"command": command,
+                         "text": str(item.get("text") or ""),
+                         "enabled": bool(item.get("enabled", True))}
+                clean[command] = {"text": entry["text"],
+                                  "enabled": entry["enabled"]}
+                normalized.append(entry)
+            self.data["seller_command_items"] = clean
+            self._sync_seller_command_legacy(normalized)
+            self.save()
+
+    def set_seller_command(self, command: str, text: str,
+                           enabled: bool = True) -> str:
+        command = self.normalize_seller_command(command)
+        items = self.seller_command_items()
+        for item in items:
+            if item["command"] == command:
+                item["text"] = text
+                item["enabled"] = enabled
+                break
+        else:
+            items.append({"command": command, "text": text,
+                          "enabled": enabled})
+        self.save_seller_command_items(items)
+        return command
+
+    def delete_seller_command(self, command: str) -> bool:
+        command = self.normalize_seller_command(command)
+        items = [i for i in self.seller_command_items()
+                 if i["command"] != command]
+        if len(items) == len(self.seller_command_items()):
+            return False
+        self.save_seller_command_items(items)
+        return True
 
     # --- админы панели -------------------------------------------------------------
     def add_admin(self, user_id: int) -> tuple[bool, str]:
@@ -554,6 +687,56 @@ def _migrate(data: dict[str, Any], raw: dict[str, Any]) -> None:
         else:
             scan_cfg["speed"] = "normal"
             scan_cfg["delay_seconds"] = legacy_delay
+    # 1.8.0: единый список команд продавца из старых ключей. Тексты и
+    # сами команды Maxim сохраняются; /готово берёт шаблон order_done.
+    if not isinstance(data.get("seller_command_items"), dict) \
+            or not data.get("seller_command_items"):
+        items: dict[str, dict[str, Any]] = {}
+        extra = data.get("seller_command_templates") or {}
+        raw_commands = (data.get("seller_commands") or {}).get("commands") or ""
+        if isinstance(raw_commands, (list, tuple)):
+            raw_commands = ",".join(str(x) for x in raw_commands)
+        order_done = str(templates.get("order_done") or "")
+        for part in str(raw_commands).replace(";", ",").split(","):
+            command = Config.normalize_seller_command(part)
+            if command:
+                items[command] = {
+                    "text": str((extra.get(command) if isinstance(extra, dict)
+                                 else "") or order_done),
+                    "enabled": True,
+                }
+        if isinstance(extra, dict):
+            for command, text in extra.items():
+                command = Config.normalize_seller_command(command)
+                if command and str(text).strip():
+                    items[command] = {"text": str(text), "enabled": True}
+        if not items:
+            items["/готово"] = {"text": order_done, "enabled": True}
+        data["seller_command_items"] = items
+    # 1.8.0: рабочий процесс Maxim одним разом (дальше тумблеры его):
+    # приветствие любому покупателю, кулдаун 1 день, системные игнорим;
+    # после оплаты не дублируем сообщение лота; после подтверждения —
+    # спасибо+отзыв; ответ на отзыв выключен; напоминание через 12 ч.
+    try:
+        panel_version = int(raw.get("panel_version") or 0)
+    except (TypeError, ValueError):
+        panel_version = 0
+    if panel_version < 180:
+        modules = data.setdefault("modules", {})
+        modules["greeting"] = True
+        modules["order_confirm_reply"] = True
+        modules["after_payment_message"] = False
+        modules["review_reply"] = False
+        greeting = data.setdefault("greeting", {})
+        greeting["cooldown_days"] = 1
+        greeting["only_new_chats"] = False
+        greeting["ignore_system"] = True
+        native = data.setdefault("native", {})
+        confirm = native.setdefault("confirm_reminder", {})
+        if isinstance(confirm, dict):
+            confirm["enabled"] = True
+            confirm["delay_hours"] = 12
+        data["panel_version"] = 180
 
 
 # Ключи, которые нельзя отдавать в экспорте конфига открытым текстом.

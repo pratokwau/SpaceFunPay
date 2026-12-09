@@ -372,6 +372,7 @@ class TestEngineChains(BaseCase):
         self.assertEqual(account.sent, [])
 
     def test_message_autoresponse_and_notification(self):
+        self.config.set_module("greeting", False)
         self.config.section("auto_response")["rules"] = [
             {"trigger": "привет", "mode": "exact",
              "response": "Здравствуйте, $username!", "enabled": True}]

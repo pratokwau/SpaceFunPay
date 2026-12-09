@@ -116,9 +116,9 @@ class TestOneMessagePanel(Base):
         panel.show_main_menu(111)
         self.assertEqual(len(panel.bot.sent), 1)
         panel_id = panel.bot.sent[0][3]
-        for data in ("menu:delivery", "menu:main", "menu:modules",
-                     "menu:templates", "menu:settings", "menu:main",
-                     "menu:stats", "menu:system", "menu:blacklist",
+        for data in ("menu:delivery", "menu:main", "menu:greeting",
+                     "menu:orders", "menu:settings", "menu:main",
+                     "menu:status", "menu:system", "menu:blacklist",
                      "menu:users", "menu:notify", "menu:raise",
                      "menu:funpay", "menu:answers", "menu:main"):
             panel._handle_callback(self.call(data))
@@ -144,7 +144,7 @@ class TestOneMessagePanel(Base):
         self.assertNotEqual(self.config.module_enabled("greeting"), before)
         self.assertEqual(len(panel.bot.sent), 1)
         self.assertTrue(panel.bot.toasts)
-        self.assertIn("Модули", panel.bot.edited[-1][2])
+        self.assertIn("Приветствие покупателя", panel.bot.edited[-1][2])
 
     def test_pagination_and_back_same_message(self):
         panel = self.panel

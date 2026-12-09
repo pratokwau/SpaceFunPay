@@ -179,7 +179,9 @@ class PluginManager:
         disabled = {str(name) for name in self._disabled()}
         seen_uuids: dict[str, str] = {}
         for path in sorted(self.plugins_dir.glob("*.py")):
-            if path.name.startswith("_"):
+            if path.name.startswith("_") or path.stem == "example_plugin":
+                # Пример плагина из поставки убран в 1.8.0: даже если файл
+                # остался от старой установки, не загружаем и не показываем.
                 continue
             # Файл с "# noplug" в первой строке не загружается (как у Cardinal).
             try:

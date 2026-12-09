@@ -412,6 +412,7 @@ class TestEngineV120(Base):
         self.assertFalse(handler.blacklist_blocks("bad", None, "delivery"))
 
     def test_command_notification(self):
+        self.config.set_module("greeting", False)
         account = FakeAccount()
         handler = EventHandler(self.config, self.base, self.state, self.notifier)
         handler.account = account

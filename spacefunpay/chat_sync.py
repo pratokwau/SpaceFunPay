@@ -1323,24 +1323,41 @@ class ChatSyncService:
     def _topic_message(self, message: Any, funpay_chat_id: str) -> None:
         text = str(getattr(message, "text", "") or "")
         stripped = text.strip()
-        # /готово в теме: шаблон покупателю, сама команда не уходит.
-        if stripped.casefold() in self.config.seller_done_commands():
-            template = self.config.template("order_done")
-            if not template:
-                logger.warning("Синхронизация чатов: /готово в чате %s, но "
-                               "шаблон «Заказ выполнен» пустой",
-                               funpay_chat_id)
-                self._reply(message, "❌ Шаблон «Заказ выполнен» пустой, "
-                                     "покупателю ничего не отправлено. "
-                                     "Заполните его в /menu → ✏️ Шаблоны.")
+        # Команда продавца в теме (/готово и все остальные из «Автоответов»):
+        # покупателю уходит заготовка, сама команда в FunPay не пишется.
+        if self.config.module_enabled("seller_done_command"):
+            command_map = self.config.seller_command_map()
+            exact = bool(self.config.section("seller_commands")
+                         .get("exact", True))
+            lowered = stripped.casefold()
+            matched = lowered if lowered in command_map else None
+            if matched is None and not exact:
+                for cmd in sorted(command_map, key=len, reverse=True):
+                    if lowered.startswith(cmd + " ") or \
+                            lowered.startswith(cmd + "\n"):
+                        matched = cmd
+                        break
+            if matched is not None:
+                template = command_map.get(matched) or ""
+                if not template.strip():
+                    logger.warning("Синхронизация чатов: команда %s в чате "
+                                   "%s, но её текст пустой",
+                                   matched, funpay_chat_id)
+                    self._reply(message, f"❌ Текст команды {matched} "
+                                         "пустой, покупателю ничего не "
+                                         "отправлено. Заполните его в "
+                                         "/menu → 💬 Автоответы → "
+                                         "⌨️ Команды продавца.")
+                    return
+                rendered = templates.render(template, {
+                    "username": self._chat_names.get(funpay_chat_id, ""),
+                    "chat_id": funpay_chat_id,
+                    "chat_name": self._chat_names.get(funpay_chat_id, ""),
+                    "seller": getattr(self.engine, "username", ""),
+                    "message_text": stripped,
+                })
+                self._send_text_to_buyer(funpay_chat_id, rendered, message)
                 return
-            rendered = templates.render(template, {
-                "username": self._chat_names.get(funpay_chat_id, ""),
-                "chat_id": funpay_chat_id,
-                "seller": getattr(self.engine, "username", ""),
-            })
-            self._send_text_to_buyer(funpay_chat_id, rendered, message)
-            return
         if stripped.startswith("/"):
             command = stripped.split()[0].lstrip("/").split("@")[0] \
                 .casefold()
@@ -1352,7 +1369,8 @@ class ChatSyncService:
                 self._reply(message, "❌ Неизвестная команда, покупателю "
                                      "она не отправлена. Команды темы: "
                                      "/watch, /history, /full_history, "
-                                     "/templates, /link, /готово")
+                                     "/templates, /link и команды продавца "
+                                     "из /menu → 💬 Автоответы")
             return
         # Заготовка с reply-клавиатуры: «<невидимый>N)<невидимый> текст».
         if stripped.startswith(SPECIAL_SYMBOL):

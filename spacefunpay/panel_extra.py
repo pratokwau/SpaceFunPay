@@ -25,7 +25,7 @@ from .lots import format_eta
 logger = logging.getLogger("spacefunpay.telegram")
 
 TEMPLATE_TITLES = {
-    "greeting": "👋 Приветствие нового чата",
+    "greeting": "👋 Приветствие покупателя",
     "order_done": "✅ Заказ выполнен (команда /готово)",
     "order_confirm": "🙏 Спасибо + отзыв после подтверждения",
     "delivery": "🚀 Выдача товара (шаблон по умолчанию)",
@@ -108,18 +108,24 @@ class PanelExtraMixin:
         data = self.bot.download_file(file_info.file_path)
         return str(getattr(document, "file_name", "") or "file"), bytes(data)
 
-    # --- шаблоны ------------------------------------------------------------------
+    # --- шаблоны (живут на экранах своих функций, раздела-дубля нет) -------------
+    TEMPLATE_OWNERS = {
+        "greeting": "menu:greeting",
+        "order_done": "ans:commands",
+        "order_confirm": "ord:confirm_reply",
+        "delivery": "menu:delivery",
+        "out_of_stock": "menu:delivery",
+        "thank_you": "del:thankyou",
+        "after_payment": "ord:after_payment",
+        "review_reply": "ord:review_reply",
+    }
+
+    def _template_owner(self, name: str) -> str:
+        return self.TEMPLATE_OWNERS.get(name, "menu:main")
+
     def _show_templates(self, chat_id: int, message_id: int | None = None) -> None:
-        rows = [[(title, f"tpl:edit:{name}")] for name, title in TEMPLATE_TITLES.items()]
-        rows.append(self._back_row())
-        self._show(
-            chat_id,
-            "✏️ <b>Шаблоны сообщений</b>\n\n"
-            "Нажмите шаблон, чтобы посмотреть и изменить. Переменные: "
-            "$username, $order_id, $lot_name, $subcategory, $price, $amount, "
-            "$goods, $chat_id, $seller, $date, $buyer_id, $currency, "
-            "$rating, $review_text.",
-            rows, message_id)
+        # Совместимость со старыми кнопками: отдельного раздела шаблонов нет.
+        self.show_main_menu(chat_id, message_id)
 
     def _callback_templates(self, data: str, chat_id: int, message_id: int,
                             user_id: int) -> None:
@@ -127,7 +133,7 @@ class PanelExtraMixin:
         action = parts[1] if len(parts) > 1 else ""
         name = parts[2] if len(parts) > 2 else ""
         if name not in TEMPLATE_TITLES:
-            self._show_templates(chat_id, message_id)
+            self.show_main_menu(chat_id, message_id)
             return
         if action == "edit":
             current = self.config.template(name)
@@ -144,7 +150,7 @@ class PanelExtraMixin:
                 f"{TEMPLATE_TITLES[name]}\n\n<b>Сейчас:</b>\n<code>{_esc(current)}</code>\n\n"
                 f"<b>Пример:</b>\n{_esc(preview)}",
                 [[("✏️ Изменить", f"tpl:set:{name}")],
-                 [("⬅️ К шаблонам", "menu:templates")]],
+                 [("⬅️ Назад", self._template_owner(name))]],
                 message_id)
         elif action == "set":
             self._pending[user_id] = {"action": "set_template_event",
@@ -180,13 +186,7 @@ class PanelExtraMixin:
                         user_id: int) -> None:
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else ""
-        if action == "toggle":
-            key = parts[2]
-            section = self.config.section("blacklist")
-            section[key] = not bool(section.get(key))
-            self.config.save()
-            self._show_blacklist(chat_id, message_id)
-        elif action == "add":
+        if action == "add":
             self._pending[user_id] = {"action": "add_admin", "data": {}}
             self._screen(
                 chat_id,
@@ -218,6 +218,14 @@ class PanelExtraMixin:
         entries += [str(i) for i in blacklist.get("user_ids") or []]
         return entries
 
+    BLOCK_TITLES = {
+        "block_delivery": "Не выдавать товар",
+        "block_response": "Не отвечать автоответами",
+        "block_notify_messages": "Не уведомлять о сообщениях",
+        "block_notify_orders": "Не уведомлять о заказах",
+        "block_notify_commands": "Не уведомлять о командах",
+    }
+
     def _show_blacklist(self, chat_id: int, message_id: int | None = None,
                         page: int = 0) -> None:
         entries = self._blacklist_entries()
@@ -230,15 +238,20 @@ class PanelExtraMixin:
         if nav:
             rows.append(nav)
         enabled = self.config.module_enabled("blacklist")
+        section = self.config.section("blacklist")
         rows.append([("➕ Добавить", "blk:add"),
-                     (f"{'✅' if enabled else '⬜'} Модуль чёрного списка", "blk:toggle")])
+                     (f"{'✅' if enabled else '⬜'} Чёрный список", "blk:toggle")])
+        for key, title in self.BLOCK_TITLES.items():
+            rows.append([(f"{'✅' if section.get(key) else '⬜'} {title}",
+                          f"blk:block:{key}")])
+        rows.append([("♻️ Авто-возврат и ЧС за отзыв", "nat:refund")])
         rows.append(self._back_row())
         self._show(
             chat_id,
             "🚫 <b>Чёрный список покупателей</b>\n\n"
-            "Покупателям из списка бот не отвечает автоответами и не выдаёт "
-            "товар автоматически (уведомление вам придёт). "
-            "Нажмите запись, чтобы убрать её.\n\n"
+            f"Состояние: {'✅ включён' if enabled else '⬜ выключен'}. "
+            "Нажмите запись, чтобы убрать её. Ниже — что именно "
+            "блокировать покупателям из списка.\n\n"
             + ("Список пуст." if not entries else f"Записей: {len(entries)}"),
             rows, message_id)
 
@@ -247,9 +260,13 @@ class PanelExtraMixin:
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else ""
         if action == "toggle":
-            key = parts[2]
+            self.config.set_module("blacklist",
+                                   not self.config.module_enabled("blacklist"))
+            self._show_blacklist(chat_id, message_id)
+        elif action == "block" and len(parts) > 2 \
+                and parts[2] in self.BLOCK_TITLES:
             section = self.config.section("blacklist")
-            section[key] = not bool(section.get(key))
+            section[parts[2]] = not bool(section.get(parts[2]))
             self.config.save()
             self._show_blacklist(chat_id, message_id)
         elif action == "add":
@@ -257,19 +274,6 @@ class PanelExtraMixin:
             self._screen(
                 chat_id,
                 "Пришлите ник покупателя на FunPay или его числовой ID. /cancel — отмена.")
-        elif action == "pin":
-            pinned = [str(x) for x in self.config.section("plugins").get("pinned") or []]
-            if stem in pinned:
-                pinned.remove(stem)
-            else:
-                pinned.append(stem)
-            self.config.section("plugins")["pinned"] = pinned
-            self.config.save()
-            self._show_plugin(chat_id, stem, message_id)
-        elif action == "toggle":
-            self.config.set_module("blacklist",
-                                   not self.config.module_enabled("blacklist"))
-            self._show_blacklist(chat_id, message_id)
         elif action == "page":
             self._show_blacklist(chat_id, message_id,
                                  int(parts[2]) if len(parts) > 2 else 0)
@@ -291,35 +295,21 @@ class PanelExtraMixin:
 
     # --- настройки и конфиг ---------------------------------------------------------------
     def _show_settings(self, chat_id: int, message_id: int | None = None) -> None:
-        delivery = self.config.section("delivery")
-        answers = self.config.section("auto_response")
+        """Только общие настройки панели; функции настраиваются у себя."""
         proxy = self.config.telegram_proxy
         text = (
             "🛠 <b>Настройки</b>\n\n"
             f"Язык панели: {'русский' if self._lang() == 'ru' else 'English'}\n"
-            f"Локаль FunPay: {self.config.locale}\n"
-            f"Задержка запросов к FunPay: {self.config.requests_delay:g} сек\n"
             f"Прокси Telegram: {_esc(proxy or 'нет')}\n"
-            f"Задержка автовыдачи: {delivery.get('delay_seconds', 0)} сек\n"
-            f"Порог низкого остатка: {delivery.get('low_stock_threshold', 3)} ед.\n"
-            f"Кулдаун автоответов: {answers.get('cooldown_seconds', 0)} сек\n"
-            f"Автоответ только на первое сообщение: "
-            f"{'да' if answers.get('only_first_message') else 'нет'}\n"
-            f"Подпись сообщений: {_esc(self.config.data.get('watermark') or 'нет')}"
+            f"Подпись сообщений покупателям: "
+            f"{_esc(self.config.data.get('watermark') or 'нет')}\n\n"
+            "Настройки каждой функции (приветствие, автовыдача, команды, "
+            "заказы и т.д.) живут в её собственном разделе главного меню."
         )
         rows = [
-            [("🌐 Язык панели", "set:lang"), ("🌍 Локаль FunPay", "set:locale")],
-            [("⏱ Задержка запросов", "set:req_delay"),
+            [("🌐 Язык панели", "set:lang"),
              ("🧦 Прокси Telegram", "set:tgproxy")],
-            [("⏳ Задержка автовыдачи", "set:delivery_delay"),
-             ("📉 Порог низкого остатка", "set:low_stock")],
-            [("💬 Кулдаун автоответов", "set:cooldown"),
-             ("1️⃣ Только первое сообщение", "set:only_first")],
-            [("✍️ Подпись сообщений", "set:watermark"),
-             ("👋 Приветствие", "set:greeting")],
-            [("⭐ Ответы на отзывы", "set:reviews"),
-             ("🧦 Прокси FunPay", "set:proxies")],
-            [("✅ Команда /готово в чате", "set:seller_done")],
+            [("✍️ Подпись сообщений", "set:watermark")],
             [("⬇️ Экспорт конфига", "set:export"),
              ("⬆️ Импорт конфига", "set:import")],
             [("🗄 Бэкап", "set:backup"), ("ℹ️ О боте", "set:about")],
@@ -354,7 +344,7 @@ class PanelExtraMixin:
             section = self.config.section("auto_response")
             section["only_first_message"] = not bool(section.get("only_first_message"))
             self.config.save()
-            self._show_settings(chat_id, message_id)
+            self._show_answer_rules(chat_id, message_id)
         elif action == "export":
             payload = json.dumps(self.config.export_masked(),
                                  ensure_ascii=False, indent=2).encode("utf-8")
@@ -379,25 +369,26 @@ class PanelExtraMixin:
                 "Подпись в начале каждого сообщения покупателям (например 🪐). "
                 "Слово «выкл» — убрать подпись. /cancel — отмена.")
         elif action == "greeting":
-            self._show_greeting_settings(chat_id, message_id)
+            self._show_greeting(chat_id, message_id)
         elif action in ("greet_only_new", "greet_ignore_system"):
             section = self.config.section("greeting")
             key = "only_new_chats" if action == "greet_only_new" else "ignore_system"
             section[key] = not bool(section.get(key, True))
             self.config.save()
-            self._show_greeting_settings(chat_id, message_id)
+            self._show_greeting(chat_id, message_id)
         elif action == "greet_cooldown":
             self._pending[user_id] = {"action": "set_greet_cooldown", "data": {}}
             self._screen(
-                chat_id, "Кулдаун приветствия в днях (0 — здороваться каждый раз, "
-                         "если выключено «только новые чаты»). /cancel — отмена.")
+                chat_id, "Кулдаун приветствия в днях: повторно в том же чате бот "
+                         "поздоровается не раньше этого срока (0 — каждый раз). "
+                         "/cancel — отмена.")
         elif action == "seller_done":
-            self._show_seller_done_settings(chat_id, message_id)
+            self._show_seller_commands(chat_id, message_id)
         elif action == "seller_exact":
             section = self.config.section("seller_commands")
             section["exact"] = not bool(section.get("exact", True))
             self.config.save()
-            self._show_seller_done_settings(chat_id, message_id)
+            self._show_seller_commands(chat_id, message_id)
         elif action == "seller_commands":
             self._pending[user_id] = {"action": "set_seller_commands", "data": {}}
             self._screen(
@@ -406,7 +397,7 @@ class PanelExtraMixin:
                 "Вы напишете команду в чат с покупателем на FunPay — бот сразу "
                 "отправит туда шаблон «Заказ выполнен». /cancel — отмена.")
         elif action == "reviews":
-            self._show_review_settings(chat_id, message_id)
+            self._show_review_reply(chat_id, message_id)
         elif action.startswith("review_star"):
             star = parts[2]
             per_star = self.config.data.setdefault("review_reply", {})
@@ -415,7 +406,7 @@ class PanelExtraMixin:
                 [("⬜ Выключить" if entry.get("enabled") else "✅ Включить",
                   f"set:review_toggle:{star}"),
                  ("✏️ Текст ответа", f"set:review_text:{star}")],
-                [("⬅️ К оценкам", "set:reviews")],
+                [("⬅️ Назад", "ord:review_reply")],
             ]
             self._show(chat_id,
                        f"⭐ <b>Ответ на отзыв {'⭐' * int(star)}</b>\n\n"
@@ -450,7 +441,7 @@ class PanelExtraMixin:
             idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
             if action == "proxy_check":
                 self._show(chat_id, "⏳ Проверяю прокси…",
-                           [[("⬅️ Назад", "menu:settings")]])
+                           [[("⬅️ Назад", "menu:funpay")]])
                 threading.Thread(target=lambda: self._check_proxies(chat_id),
                                  daemon=True).start()
                 return
@@ -466,14 +457,14 @@ class PanelExtraMixin:
                 self.config.section("funpay")["proxy"] = proxies[idx]
                 self.config.save()
                 self._show(chat_id, "🧦 Прокси выбран, переподключаюсь к FunPay…",
-                           [[("⬅️ Назад", "menu:settings")]])
+                           [[("⬅️ Назад", "menu:funpay")]])
                 threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                                  daemon=True).start()
         elif action == "proxy_off":
             self.config.section("funpay")["proxy"] = None
             self.config.save()
             self._show(chat_id, "🧦 Прокси FunPay выключен, переподключаюсь…",
-                           [[("⬅️ Назад", "menu:settings")]])
+                           [[("⬅️ Назад", "menu:funpay")]])
             threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                              daemon=True).start()
         elif action == "backup":
@@ -529,69 +520,113 @@ class PanelExtraMixin:
             }
             self._screen(chat_id, prompts[action] + " /cancel — отмена.")
 
-    def _show_seller_done_settings(self, chat_id: int,
-                                   message_id: int | None = None) -> None:
-        section = self.config.section("seller_commands")
-        commands = ", ".join(self.config.seller_done_commands())
+    # --- приветствие: тумблер, текст и кулдаун на одном экране -------------------
+    def _show_greeting(self, chat_id: int,
+                       message_id: int | None = None) -> None:
+        section = self.config.section("greeting")
+        enabled = self.config.module_enabled("greeting")
+        cooldown = section.get("cooldown_days", 1)
         rows = [
-            [(f"{'✅' if self.config.module_enabled('seller_done_command') else '⬜'} Команда в чате",
-              "mod:seller_done_command")],
-            [(f"⌨️ Команды: {commands}", "set:seller_commands")],
-            [(f"{'✅' if section.get('exact', True) else '⬜'} Только точное совпадение",
-              "set:seller_exact"),
-             ("✏️ Текст «Заказ выполнен»", "tpl:edit:order_done")],
-            [(f"{'✅' if self.config.module_enabled('order_confirm_reply') else '⬜'} Спасибо+отзыв после подтверждения",
-              "mod:order_confirm_reply")],
-            [("✏️ Текст после подтверждения", "tpl:edit:order_confirm")],
-            [("⬅️ Назад", "menu:settings")],
+            [(f"{'✅' if enabled else '⬜'} Приветствие", "mod:greeting")],
+            [("✏️ Текст приветствия", "tpl:edit:greeting")],
+            [(f"⏳ Кулдаун: {cooldown:g} дн.", "set:greet_cooldown")],
+            self._back_row(),
         ]
         self._show(
             chat_id,
-            "✅ <b>Ручной донат: команда в чате</b>\n\n"
-            f"Вы пишете в чат с покупателем <b>{_esc(commands)}</b> — бот сразу "
-            "отправляет туда шаблон «Заказ выполнен» (проверьте товар и "
-            "подтвердите заказ). Когда покупатель подтвердит заказ, бот "
-            "напишет «спасибо + оставьте отзыв» (один раз на заказ).\n\n"
-            "Сообщение после оплаты бот не дублирует: оно уже настроено в "
-            "самом лоте на FunPay (своё можно включить модулем "
-            "«💳 Своё сообщение после оплаты», по умолчанию выключен).",
+            "👋 <b>Приветствие покупателя</b>\n\n"
+            f"Состояние: {'✅ включено' if enabled else '⬜ выключено'}\n"
+            "Покупатель пишет в чат (новый или старый) — бот отправляет "
+            "приветствие. Системные сообщения FunPay игнорируются. "
+            f"Повторно в том же чате — не чаще раза в {cooldown:g} дн.\n\n"
+            f"<b>Текст:</b>\n<code>{_esc(self.config.template('greeting'))}</code>",
             rows, message_id)
 
-    def _show_greeting_settings(self, chat_id: int,
-                                message_id: int | None = None) -> None:
-        section = self.config.section("greeting")
+    # --- заказы и отзывы: каждая функция своим экраном -----------------------------
+    def _show_orders(self, chat_id: int,
+                     message_id: int | None = None) -> None:
+        native = getattr(self, "native", None)
+        confirm = native.settings("confirm_reminder") if native else {}
+        review = native.settings("review_reminder") if native else {}
+        on = lambda v: "✅" if v else "⬜"  # noqa: E731
         rows = [
-            [(f"{'✅' if self.config.module_enabled('greeting') else '⬜'} Приветствие",
-              "mod:greeting")],
-            [(f"{'✅' if section.get('only_new_chats', True) else '⬜'} Только новые чаты",
-              "set:greet_only_new"),
-             (f"{'✅' if section.get('ignore_system', True) else '⬜'} Игнорировать системные",
-              "set:greet_ignore_system")],
-            [(f"⏳ Кулдаун: {section.get('cooldown_days', 2)} дн.", "set:greet_cooldown"),
-             ("✏️ Текст", "tpl:edit:greeting")],
-            [("⬅️ Назад", "menu:settings")],
+            [(f"{on(self.config.module_enabled('after_payment_message'))} "
+              "Сообщение после оплаты", "ord:after_payment")],
+            [(f"{on(self.config.module_enabled('order_confirm_reply'))} "
+              "После подтверждения заказа", "ord:confirm_reply")],
+            [(f"{on(confirm.get('enabled'))} Напоминание подтвердить "
+              f"({confirm.get('delay_hours', 12)} ч)", "nat:confirm")],
+            [(f"{on(self.config.module_enabled('review_reply'))} "
+              "Ответ на отзыв", "ord:review_reply")],
+            [(f"{on(review.get('enabled'))} Повторные напоминания об отзыве",
+              "nat:review")],
+            self._back_row(),
         ]
-        self._show(chat_id,
-                   "👋 <b>Приветственное сообщение</b>\n\n"
-                   "Здороваемся с новыми собеседниками; повторно — только после "
-                   "кулдауна и если выключено «только новые чаты».",
-                   rows, message_id)
+        self._show(
+            chat_id,
+            "📦 <b>Заказы и отзывы</b>\n\n"
+            "Сообщение после оплаты обычно уже настроено в самом лоте на "
+            "FunPay и отправляется самим FunPay — бот его не дублирует. "
+            "После подтверждения заказа (покупателем или поддержкой) бот "
+            "пишет «спасибо + отзыв», а если заказ не подтверждён — через "
+            "12 часов напоминает со ссылкой на заказ.",
+            rows, message_id)
 
-    def _show_review_settings(self, chat_id: int,
-                              message_id: int | None = None) -> None:
+    def _callback_orders(self, data: str, chat_id: int,
+                         message_id: int | None, user_id: int) -> None:
+        action = data.split(":", 1)[1] if ":" in data else ""
+        if action == "after_payment":
+            enabled = self.config.module_enabled("after_payment_message")
+            self._show(
+                chat_id,
+                "💳 <b>Своё сообщение после оплаты</b>\n\n"
+                f"Состояние: {'✅ включено' if enabled else '⬜ выключено'}\n"
+                "Обычно выключено: сообщение после оплаты уже задано в "
+                "поле лота на FunPay и приходит покупателю от FunPay "
+                "сразу после оплаты. Включайте, только если хотите "
+                "дополнительное сообщение от бота.\n\n"
+                f"<b>Текст:</b>\n<code>{_esc(self.config.template('after_payment'))}</code>",
+                [[(f"{'✅' if enabled else '⬜'} Своё сообщение после оплаты",
+                   "mod:after_payment_message")],
+                 [("✏️ Текст", "tpl:edit:after_payment")],
+                 [("⬅️ Назад", "menu:orders")]], message_id)
+        elif action == "confirm_reply":
+            enabled = self.config.module_enabled("order_confirm_reply")
+            self._show(
+                chat_id,
+                "🙏 <b>После подтверждения заказа</b>\n\n"
+                f"Состояние: {'✅ включено' if enabled else '⬜ выключено'}\n"
+                "Покупатель подтвердил заказ (или поддержка подтвердила "
+                "за него) — бот один раз пишет это сообщение.\n\n"
+                f"<b>Текст:</b>\n<code>{_esc(self.config.template('order_confirm'))}</code>",
+                [[(f"{'✅' if enabled else '⬜'} После подтверждения",
+                   "mod:order_confirm_reply")],
+                 [("✏️ Текст", "tpl:edit:order_confirm")],
+                 [("⬅️ Назад", "menu:orders")]], message_id)
+        elif action == "review_reply":
+            self._show_review_reply(chat_id, message_id)
+        else:
+            self._show_orders(chat_id, message_id)
+
+    def _show_review_reply(self, chat_id: int,
+                           message_id: int | None = None) -> None:
         per_star = self.config.data.get("review_reply") or {}
-        rows = [[(f"{'✅' if self.config.module_enabled('review_reply') else '⬜'} Автоответ на отзывы",
+        enabled = self.config.module_enabled("review_reply")
+        rows = [[(f"{'✅' if enabled else '⬜'} Ответ на отзыв",
                   "mod:review_reply")]]
         for star in range(1, 6):
             entry = per_star.get(str(star)) or {}
             mark = "✅" if entry.get("enabled") else "⬜"
-            rows.append([(f"{mark} {'⭐' * star}", f"set:review_star:{star}")])
-        rows.append([("✏️ Общий шаблон", "tpl:edit:review_reply")])
-        rows.append([("⬅️ Назад", "menu:settings")])
+            rows.append([(f"{mark} Ответ на {'⭐' * star}",
+                          f"set:review_star:{star}")])
+        rows.append([("✏️ Общий текст", "tpl:edit:review_reply")])
+        rows.append([("⬅️ Назад", "menu:orders")])
         self._show(chat_id,
-                   "⭐ <b>Ответы на отзывы</b>\n\n"
-                   "Отдельный текст и тумблер для каждой оценки; если для оценки "
-                   "текст не задан — используется общий шаблон.",
+                   "⭐ <b>Ответ на отзыв</b>\n\n"
+                   f"Состояние: {'✅ включён' if enabled else '⬜ выключен'}\n"
+                   "Сообщение покупателю после оставления отзыва. Отдельный "
+                   "текст и тумблер для каждой оценки; если для оценки текст "
+                   "не задан — используется общий.",
                    rows, message_id)
 
     def _mask_proxy(self, proxy: str) -> str:
@@ -609,7 +644,7 @@ class PanelExtraMixin:
                      ("🔎 Проверить все", "set:proxy_check")])
         if active:
             rows.append([("⬜ Выключить прокси", "set:proxy_off")])
-        rows.append([("⬅️ Назад", "menu:settings")])
+        rows.append([("⬅️ Назад", "menu:funpay")])
         self._show(chat_id,
                    "🧦 <b>Прокси FunPay</b>\n\n"
                    f"Активный: {_esc(self._mask_proxy(active) if active else 'нет')}\n"
@@ -619,7 +654,7 @@ class PanelExtraMixin:
     def _check_proxies(self, chat_id: int) -> None:
         proxies = [str(x) for x in self.config.data.get("proxies") or []]
         if not proxies:
-            if self._on_panel_screen(chat_id, "menu:settings", "set:"):
+            if self._on_panel_screen(chat_id, "menu:funpay", "set:"):
                 self._screen(chat_id, "Список прокси пуст.")
             return
         lines = []
@@ -634,7 +669,7 @@ class PanelExtraMixin:
             except Exception:
                 ok = False
             lines.append(f"{'🟢' if ok else '🔴'} {_esc(self._mask_proxy(proxy))}")
-        if self._on_panel_screen(chat_id, "menu:settings", "set:"):
+        if self._on_panel_screen(chat_id, "menu:funpay", "set:"):
             self._screen(chat_id, "🧦 <b>Проверка прокси</b>\n" + "\n".join(lines))
 
     # --- статистика ---------------------------------------------------------------------------
@@ -670,12 +705,8 @@ class PanelExtraMixin:
         return "\n".join(lines)
 
     def _show_stats(self, chat_id: int, message_id: int | None = None) -> None:
-        self._show(chat_id, self._stats_text(),
-                   [[("🔁 Обновить", "menu:stats"),
-                     ("📊 Полная статистика FunPay", "nat:stats")],
-                    [("🕰 Старые заказы", "nat:old"),
-                     ("⭐ Ограничения SRAS", "nat:sras_show")],
-                    self._back_row()], message_id)
+        # Статус и статистика — один экран (1.8.0).
+        self.show_status(chat_id, message_id)
 
     # --- система и логи ---------------------------------------------------------------------------
     def _show_system(self, chat_id: int, message_id: int | None = None) -> None:
@@ -1051,70 +1082,36 @@ class PanelExtraMixin:
         else:
             self._show_chat_sync(chat_id, message_id)
 
-    # --- встроенные модули (бывшие плагины) ------------------------------------------------------
+    # --- встроенные функции: каждая на экране своего раздела -------------------
+    NATIVE_OWNERS = {
+        "confirm": "menu:orders", "review": "menu:orders",
+        "refund": "menu:blacklist", "price": "menu:main",
+        "sras": "menu:funpay", "old": "menu:status", "stats": "menu:status",
+    }
+
     def _show_native(self, chat_id: int, message_id: int | None = None) -> None:
-        native = getattr(self, "native", None)
-        if native is None:
-            self._show(chat_id, "🧩 Встроенные модули недоступны.",
-                       [self._back_row()], message_id)
-            return
-        confirm = native.settings("confirm_reminder")
-        review = native.settings("review_reminder")
-        refund = native.settings("auto_refund")
-        sras = native.settings("sras")
-        price = native.settings("price_optimizer")
-        rules = native.price_rules()
-        active_rules = sum(1 for r in rules.values()
-                           if isinstance(r, dict) and r.get("active", True))
-        on = lambda v: "✅" if v else "⬜"  # noqa: E731
-        lines = [
-            "🧩 <b>Встроенные модули</b>",
-            "Бывшие плагины, теперь внутри SpaceFunPay. Всё, что трогает "
-            "деньги и цены, включается только вручную.",
-            "",
-            f"{on(confirm.get('enabled'))} Напоминание подтвердить заказ "
-            f"(через {confirm.get('delay_hours')} ч, в очереди "
-            f"{len(native.state['confirm_queue'])})",
-            f"{on(review.get('enabled'))} Повторные напоминания об отзыве "
-            f"({review.get('attempts')} раз, каждые "
-            f"{review.get('interval_hours')} ч)",
-            f"{on(refund.get('enabled') and refund.get('blacklist_refund'))} "
-            "Авто-возврат заказа покупателя из ЧС"
-            + (f" (потолок {refund.get('blacklist_max_amount'):g})"
-               if refund.get("blacklist_max_amount") else " (потолок не задан)"),
-            f"{on(refund.get('add_blacklist_max_stars'))} ЧС за отзыв "
-            f"≤ {refund.get('add_blacklist_max_stars') or '—'}★",
-            f"{on(sras.get('notify'))} Уведомления об ограничениях рейтинга SRAS",
-            f"{on(price.get('enabled'))} Демпинг цен: правил {len(rules)} "
-            f"(активных {active_rules}), режим "
-            + ("🔴 автоцены" if price.get("mode") == "auto"
-               else "только уведомления")
-            + f", интервал {price.get('interval_minutes')} мин",
-        ]
-        rows = [
-            [("⏰ Напоминание подтвердить", "nat:confirm"),
-             ("⭐ Напоминания об отзыве", "nat:review")],
-            [("♻️ Авто-возврат / ЧС", "nat:refund"),
-             ("📉 Демпинг цен", "nat:price")],
-            [("⭐ Ограничения SRAS", "nat:sras"),
-             ("🕰 Старые заказы", "nat:old")],
-            [("📊 Полная статистика", "nat:stats")],
-            self._back_row(),
-        ]
-        self._show(chat_id, "\n".join(lines), rows, message_id)
+        # Совместимость: раздела «Встроенные модули» больше нет.
+        self._show_orders(chat_id, message_id)
 
     def _callback_native(self, data: str, chat_id: int,
                          message_id: int | None, user_id: int) -> None:
         native = getattr(self, "native", None)
         if native is None:
-            self._show_native(chat_id, message_id)
+            self._show(chat_id, "Функция недоступна.",
+                       [self._back_row()], message_id)
             return
         action = data.split(":", 1)[1] if ":" in data else ""
         on = lambda v: "✅ Включено" if v else "⬜ Выключено"  # noqa: E731
+        owner = self.NATIVE_OWNERS.get(action.split("_")[0].split(":")[0],
+                                       "menu:main")
+        # price_* / confirm_* и т.п. относятся к той же функции.
+        for prefix, target in self.NATIVE_OWNERS.items():
+            if action.startswith(prefix):
+                owner = target
+                break
 
         def screen(text: str, rows: list) -> None:
-            self._show(chat_id, text, rows + [[("⬅️ К модулям",
-                                                "menu:native")]],
+            self._show(chat_id, text, rows + [[("⬅️ Назад", owner)]],
                        message_id)
 
         if action == "confirm":
@@ -1125,14 +1122,32 @@ class PanelExtraMixin:
                 f"Задержка после оплаты: {cfg.get('delay_hours')} ч\n"
                 f"В очереди заказов: {len(native.state['confirm_queue'])}\n\n"
                 "Если заказ к сроку не подтверждён, покупателю уйдёт "
-                "напоминание со ссылкой на заказ (один раз).",
-                [[("Вкл/выкл", "nat:confirm_toggle")],
+                "напоминание со ссылкой на заказ (один раз). После "
+                "подтверждения покупателем или поддержкой напоминание "
+                "не отправляется.\n\n"
+                f"<b>Текст:</b>\n<code>{_esc(cfg.get('template') or '')}</code>",
+                [[(f"{'✅' if cfg.get('enabled') else '⬜'} Напоминание",
+                   "nat:confirm_toggle"),
+                  ("✏️ Текст", "nat:confirm_text")],
                  [("12 ч", "nat:confirm_delay:12"),
                   ("24 ч", "nat:confirm_delay:24"),
-                  ("48 ч", "nat:confirm_delay:48")]])
+                  ("48 ч", "nat:confirm_delay:48")],
+                 [(f"{'✅' if cfg.get('notify_admin') else '⬜'} "
+                   "Уведомлять меня", "nat:confirm_notify")]])
         elif action == "confirm_toggle":
             native.toggle("confirm_reminder")
             self._callback_native("nat:confirm", chat_id, message_id, user_id)
+        elif action == "confirm_notify":
+            native.toggle("confirm_reminder", "notify_admin")
+            self._callback_native("nat:confirm", chat_id, message_id, user_id)
+        elif action == "confirm_text":
+            self._pending[user_id] = {
+                "action": "native_text",
+                "data": {"module": "confirm_reminder", "key": "template",
+                         "back": "nat:confirm"}}
+            self._screen(chat_id, "Текст напоминания подтвердить заказ. "
+                                  "Переменные: $username, $order_id, "
+                                  "$delay, $lot_name. /cancel — отмена.")
         elif action.startswith("confirm_delay:"):
             native.set_setting("confirm_reminder", "delay_hours",
                                int(action.rsplit(":", 1)[1]))
@@ -1144,15 +1159,33 @@ class PanelExtraMixin:
                 f"Состояние: {on(cfg.get('enabled'))}\n"
                 f"Повторов: {cfg.get('attempts')}, интервал "
                 f"{cfg.get('interval_hours')} ч\n\n"
-                "Первая просьба об отзыве — модуль «спасибо + отзыв после "
-                "подтверждения» в ⚙️ Модулях. Здесь только повторы, если "
-                "отзыва так и нет.",
-                [[("Вкл/выкл", "nat:review_toggle")],
+                "Первая просьба об отзыве — «После подтверждения заказа» "
+                "в этом же разделе. Здесь только повторы, если отзыва "
+                "так и нет.\n\n"
+                f"<b>Текст:</b>\n<code>{_esc(cfg.get('template') or '')}</code>",
+                [[(f"{'✅' if cfg.get('enabled') else '⬜'} Повторные "
+                   "напоминания", "nat:review_toggle"),
+                  ("✏️ Текст", "nat:review_text")],
                  [("1 повтор", "nat:review_attempts:1"),
                   ("2 повтора", "nat:review_attempts:2"),
-                  ("3 повтора", "nat:review_attempts:3")]])
+                  ("3 повтора", "nat:review_attempts:3")],
+                 [("Каждые 24 ч", "nat:review_interval:24"),
+                  ("Каждые 48 ч", "nat:review_interval:48"),
+                  ("Каждые 72 ч", "nat:review_interval:72")]])
         elif action == "review_toggle":
             native.toggle("review_reminder")
+            self._callback_native("nat:review", chat_id, message_id, user_id)
+        elif action == "review_text":
+            self._pending[user_id] = {
+                "action": "native_text",
+                "data": {"module": "review_reminder", "key": "template",
+                         "back": "nat:review"}}
+            self._screen(chat_id, "Текст повторного напоминания об отзыве. "
+                                  "Переменные: $username, $order_id. "
+                                  "/cancel — отмена.")
+        elif action.startswith("review_interval:"):
+            native.set_setting("review_reminder", "interval_hours",
+                               int(action.rsplit(":", 1)[1]))
             self._callback_native("nat:review", chat_id, message_id, user_id)
         elif action.startswith("review_attempts:"):
             native.set_setting("review_reminder", "attempts",
@@ -1168,14 +1201,34 @@ class PanelExtraMixin:
                 f"ЧС за отзыв ≤ {cfg.get('add_blacklist_max_stars') or '—'}★\n\n"
                 "⚠️ Возврат за плохой отзыв автоматически не делается — "
                 "кнопка возврата есть в уведомлении об отзыве.",
-                [[("Модуль вкл/выкл", "nat:refund_toggle")],
-                 [("Возврат из ЧС вкл/выкл", "nat:refund_bl_toggle")],
+                [[(f"{'✅' if cfg.get('enabled') else '⬜'} Модуль",
+                   "nat:refund_toggle"),
+                  ("💰 Потолок суммы", "nat:refund_cap")],
+                 [(f"{'✅' if cfg.get('blacklist_refund') else '⬜'} "
+                   "Возврат заказа из ЧС", "nat:refund_bl_toggle"),
+                  ("✏️ Текст покупателю", "nat:refund_text")],
                  [("ЧС за ≤3★", "nat:refund_stars:3"),
                   ("ЧС за ≤4★", "nat:refund_stars:4"),
                   ("ЧС за отзыв выкл", "nat:refund_stars:0")]])
         elif action == "refund_toggle":
             native.toggle("auto_refund")
             self._callback_native("nat:refund", chat_id, message_id, user_id)
+        elif action == "refund_cap":
+            self._pending[user_id] = {
+                "action": "native_number",
+                "data": {"module": "auto_refund",
+                         "key": "blacklist_max_amount",
+                         "back": "nat:refund"}}
+            self._screen(chat_id, "Потолок суммы авто-возврата заказа "
+                                  "покупателя из ЧС (0 — авто-возврат не "
+                                  "делается). /cancel — отмена.")
+        elif action == "refund_text":
+            self._pending[user_id] = {
+                "action": "native_text",
+                "data": {"module": "auto_refund",
+                         "key": "blacklist_message", "back": "nat:refund"}}
+            self._screen(chat_id, "Текст покупателю после авто-возврата "
+                                  "заказа из ЧС. /cancel — отмена.")
         elif action == "refund_bl_toggle":
             native.toggle("auto_refund", "blacklist_refund")
             self._callback_native("nat:refund", chat_id, message_id, user_id)
@@ -1195,12 +1248,25 @@ class PanelExtraMixin:
                 "Правило лота: ключевые слова конкурентов, мин/макс цена, "
                 "шаг подрезания, мин. рейтинг конкурента. Цена никогда не "
                 "уходит ниже мин. цены правила.",
-                [[("Вкл/выкл", "nat:price_toggle")],
+                [[(f"{'✅' if cfg.get('enabled') else '⬜'} Демпинг",
+                   "nat:price_toggle"),
+                  (f"{'✅' if cfg.get('notify_admin') else '⬜'} "
+                   "Уведомлять меня", "nat:price_notify")],
                  [("Режим: уведомления", "nat:price_mode:notify"),
                   ("Режим: автоцены", "nat:price_mode:auto")],
+                 [("Каждые 30 мин", "nat:price_interval:30"),
+                  ("Каждые 60 мин", "nat:price_interval:60"),
+                  ("Каждые 180 мин", "nat:price_interval:180")],
                  [("▶️ Цикл сейчас", "nat:price_run")]])
         elif action == "price_toggle":
             native.toggle("price_optimizer")
+            self._callback_native("nat:price", chat_id, message_id, user_id)
+        elif action == "price_notify":
+            native.toggle("price_optimizer", "notify_admin")
+            self._callback_native("nat:price", chat_id, message_id, user_id)
+        elif action.startswith("price_interval:"):
+            native.set_setting("price_optimizer", "interval_minutes",
+                               int(action.rsplit(":", 1)[1]))
             self._callback_native("nat:price", chat_id, message_id, user_id)
         elif action.startswith("price_mode:"):
             native.set_setting("price_optimizer", "mode",
@@ -1223,7 +1289,7 @@ class PanelExtraMixin:
             self._callback_native("nat:sras", chat_id, message_id, user_id)
         elif action in ("sras_show", "old", "stats"):
             self._show(chat_id, "⏳ Загружаю с FunPay…",
-                       [[("⬅️ К модулям", "menu:native")]], message_id)
+                       [[("⬅️ Назад", owner)]], message_id)
 
             def _work() -> None:
                 if action == "sras_show":
@@ -1233,10 +1299,10 @@ class PanelExtraMixin:
                 else:
                     text = native.full_stats_text()
                 self._show(chat_id, text,
-                           [[("⬅️ К модулям", "menu:native")]], message_id)
+                           [[("⬅️ Назад", owner)]], message_id)
             threading.Thread(target=_work, daemon=True).start()
         else:
-            self._show_native(chat_id, message_id)
+            self.show_main_menu(chat_id, message_id)
 
     # --- документы и текстовый ввод новых разделов ------------------------------------------------------
     def _handle_document(self, message: Any) -> bool:
@@ -1337,6 +1403,120 @@ class PanelExtraMixin:
         def done() -> None:
             self._pending.pop(user_id, None)
 
+        if action == "seller_command_name":
+            command = self.config.normalize_seller_command(text)
+            if not command or " " in command or len(command) < 2:
+                self._screen(chat_id, "Команда должна быть одним словом со "
+                                      "слэшем, например /готово. Ещё раз "
+                                      "или /cancel.")
+                return True
+            if command in self.config.seller_command_map() or any(
+                    i["command"] == command
+                    for i in self.config.seller_command_items()):
+                self._screen(chat_id, f"Команда {command} уже есть — "
+                                      "измените её текст в списке команд. "
+                                      "/cancel — отмена.")
+                return True
+            pending["action"] = "seller_command_text"
+            pending["data"] = {"command": command, "new": True}
+            self._screen(chat_id, f"Текст команды <b>{_esc(command)}</b> "
+                                  "покупателю. Переменные: $username, "
+                                  "$chat_id, $seller. /cancel — отмена.")
+            return True
+        if action == "seller_command_text":
+            command = str(data.get("command") or "")
+            if not command or not (message.text or "").strip():
+                self._screen(chat_id, "Пустой текст. Пришлите текст команды "
+                                      "или /cancel.")
+                return True
+            existing = {i["command"]: i
+                        for i in self.config.seller_command_items()}
+            enabled = existing.get(command, {}).get("enabled", True)
+            self.config.set_seller_command(command, message.text, enabled)
+            done()
+            self._note(chat_id, f"✅ Команда {_esc(command)} сохранена.")
+            items = self.config.seller_command_items()
+            index = next((i for i, item in enumerate(items)
+                          if item["command"] == command), 0)
+            self._show_seller_command(chat_id, index)
+            return True
+        if action in ("native_text", "native_number"):
+            native = getattr(self, "native", None)
+            if native is None:
+                done()
+                return True
+            if action == "native_number":
+                try:
+                    value = float(text.replace(",", "."))
+                    if value < 0:
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Нужно число не меньше нуля. "
+                                          "Ещё раз или /cancel.")
+                    return True
+                native.set_setting(str(data.get("module")),
+                                   str(data.get("key")), value)
+            else:
+                if not (message.text or "").strip():
+                    self._screen(chat_id, "Пустой текст. Ещё раз или /cancel.")
+                    return True
+                native.set_setting(str(data.get("module")),
+                                   str(data.get("key")), message.text)
+            done()
+            self._note(chat_id, "✅ Сохранено.")
+            self._callback_native(str(data.get("back") or "nat:confirm"),
+                                  chat_id, None, user_id)
+            return True
+        if action == "set_watermark":
+            self.config.data["watermark"] = "" if text.casefold() in (
+                "выкл", "нет", "-", "off") else (message.text or "").strip()
+            self.config.save()
+            done()
+            self._note(chat_id, "✅ Подпись сохранена.")
+            self._show_settings(chat_id)
+            return True
+        if action == "set_greet_cooldown":
+            try:
+                days = float(text.replace(",", "."))
+                if days < 0:
+                    raise ValueError
+            except ValueError:
+                self._screen(chat_id, "Нужно число дней, например 1. "
+                                      "Ещё раз или /cancel.")
+                return True
+            self.config.section("greeting")["cooldown_days"] = days
+            self.config.save()
+            done()
+            self._note(chat_id, "✅ Кулдаун приветствия сохранён.")
+            self._show_greeting(chat_id)
+            return True
+        if action == "set_review_text":
+            star = str(data.get("star") or "")
+            entry = self.config.data.setdefault("review_reply", {}) \
+                .setdefault(star, {"enabled": False, "text": ""})
+            entry["text"] = message.text or ""
+            self.config.save()
+            done()
+            self._note(chat_id, "✅ Текст ответа на отзыв сохранён.")
+            self._callback_settings(f"set:review_star:{star}", chat_id,
+                                    None, user_id)
+            return True
+        if action == "proxy_add":
+            if not text.startswith(("http://", "https://", "socks5://",
+                                    "socks5h://")):
+                self._screen(chat_id, "Не похоже на прокси. Формат: "
+                                      "http://хост:порт или "
+                                      "socks5://хост:порт. /cancel — отмена.")
+                return True
+            proxies = [str(x) for x in self.config.data.get("proxies") or []]
+            if text not in proxies:
+                proxies.append(text)
+                self.config.data["proxies"] = proxies
+                self.config.save()
+            done()
+            self._note(chat_id, "✅ Прокси добавлен.")
+            self._show_proxies(chat_id)
+            return True
         if action == "set_template_event":
             name = str(data.get("name") or "")
             if name not in TEMPLATE_TITLES:
@@ -1352,7 +1532,8 @@ class PanelExtraMixin:
             })
             self._note(
                 chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
-            self._show_templates(chat_id)
+            self._callback_templates(f"tpl:edit:{name}", chat_id, None,
+                                     user_id)
             return True
         if action == "sync_add_bot":
             sync = getattr(self, "chat_sync", None)
@@ -1407,20 +1588,37 @@ class PanelExtraMixin:
             self.config.save()
             done()
             self._note(chat_id, f"✅ Сохранено. {note}")
-            self._show_settings(chat_id)
+            if action == "set_req_delay":
+                self._show_funpay(chat_id)
+            elif action == "set_cooldown":
+                self._show_answer_rules(chat_id)
+            else:
+                self._show_delivery(chat_id)
             return True
         if action == "set_seller_commands":
             if not text:
                 self._screen(chat_id, "Пустая команда. Попробуйте ещё раз или /cancel.")
                 return True
-            self.config.section("seller_commands")["commands"] = text
-            self.config.save()
+            items = {i["command"]: i
+                     for i in self.config.seller_command_items()}
+            wanted = [self.config.normalize_seller_command(part)
+                      for part in text.replace(";", ",").split(",")
+                      if part.strip()]
+            new_items = []
+            for command in wanted:
+                item = items.get(command) or {
+                    "command": command,
+                    "text": self.config.template("order_done"),
+                    "enabled": True}
+                item = dict(item, enabled=True)
+                new_items.append(item)
+            self.config.save_seller_command_items(new_items)
             done()
             self._note(
                 chat_id,
                 "✅ Команды сохранены: "
                 + _esc(", ".join(self.config.seller_done_commands())))
-            self._show_seller_done_settings(chat_id)
+            self._show_seller_commands(chat_id)
             return True
         if action == "set_tgproxy":
             if text.casefold() in ("выкл", "нет", "-", "off"):

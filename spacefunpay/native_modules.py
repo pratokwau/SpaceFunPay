@@ -35,13 +35,13 @@ logger = logging.getLogger("spacefunpay.native")
 
 DEFAULT_NATIVE: dict[str, Any] = {
     "confirm_reminder": {
-        "enabled": False,
+        "enabled": True,
         "delay_hours": 12,
         "template": (
-            "⚠️ ▸ Напоминание: заказ всё ещё не подтверждён!\n\n"
+            "⚠️ Напоминание: заказ всё ещё не подтверждён!\n\n"
             "Прошло более $delay часов с момента выполнения вашего заказа.\n"
             "Пожалуйста, подтвердите получение, чтобы сделка успешно завершилась.\n\n"
-            "🔗 ▸ Подтвердить заказ: https://funpay.com/orders/$order_id/\n\n"
+            "🔗 Подтвердить заказ: https://funpay.com/orders/$order_id\n\n"
             "Если всё в порядке — просто нажмите «Подтвердить выполнение "
             "заказа», это займёт пару секунд 🙌🏻"
         ),
@@ -478,11 +478,20 @@ class NativeModules:
                    if float(item.get("due") or 0) <= now]
         for order_id, item in due:
             status = self._order_status(order_id)
+            if status is None:
+                # Статус проверить не удалось: не спамим вслепую,
+                # попробуем ещё раз через 15 минут.
+                with self._lock:
+                    entry = self.state["confirm_queue"].get(order_id)
+                    if entry is not None:
+                        entry["due"] = now + 900
+                        self.save_state()
+                continue
             with self._lock:
                 self.state["confirm_queue"].pop(order_id, None)
                 self.save_state()
-            if status is not None and status != "PAID":
-                continue  # уже подтверждён/возвращён — не спамим
+            if status != "PAID":
+                continue  # уже подтверждён (в т.ч. поддержкой)/возвращён
             text = templates.render(str(cfg.get("template") or ""), {
                 "username": item.get("buyer", ""),
                 "order_id": order_id,

@@ -274,6 +274,7 @@ class TestSellerDone(Base):
         self.assertIn("Подтвердить выполнение заказа", account.sent[0][1])
 
     def test_only_seller_exact_and_antiloop_antidupe(self):
+        self.config.set_module("greeting", False)
         account = FakeAccount()
         handler = self.handler(account)
         handler.on_new_message(self.message(author_id=555))  # покупатель
@@ -445,13 +446,15 @@ class TestPanelLots(Base):
 
     def test_templates_and_seller_settings_screens(self):
         panel = self.panel(FakeAccount())
-        panel._show_templates(111)
+        # 1.8.0: шаблонов отдельным разделом нет, тексты у своих функций.
+        panel._show_orders(111)
         buttons = self.buttons(panel)
-        self.assertTrue(any(data == "tpl:edit:order_done" for _t, data in buttons))
-        self.assertTrue(any(data == "tpl:edit:order_confirm" for _t, data in buttons))
-        panel._show_seller_done_settings(111)
+        self.assertTrue(any(data == "ord:confirm_reply"
+                            for _t, data in buttons))
+        panel._show_seller_commands(111)
         buttons = self.buttons(panel)
-        self.assertTrue(any(data == "set:seller_commands" for _t, data in buttons))
+        self.assertTrue(any(data == "ans:cmd:0" for _t, data in buttons))
+        self.assertTrue(any(data == "ans:cmd_add" for _t, data in buttons))
         for _text, data in buttons:
             self.assertLessEqual(len(data.encode("utf-8")), 64, data)
 

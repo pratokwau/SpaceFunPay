@@ -536,26 +536,39 @@ class TelegramPanel(PanelExtraMixin):
         )
 
     def main_menu_rows(self) -> list[list[tuple[str, str]]]:
+        """Главное меню 1.8.0: каждая функция в своём разделе, без дублей.
+
+        Нет отдельных «Модулей», «Шаблонов» и «Встроенных модулей»:
+        тумблер и все настройки функции живут на её собственном экране.
+        """
         lang = self.config.language
         return [
-            [(tr(lang, "status"), "menu:status"), (tr(lang, "stats"), "menu:stats")],
-            [(tr(lang, "delivery"), "menu:delivery"), (tr(lang, "answers"), "menu:answers")],
+            [(tr(lang, "status"), "menu:status"),
+             (tr(lang, "greeting"), "menu:greeting")],
+            [(tr(lang, "answers"), "menu:answers"),
+             (tr(lang, "delivery"), "menu:delivery")],
             [(tr(lang, "lots"), "menu:lots"), (tr(lang, "raise"), "menu:raise")],
-            [(tr(lang, "templates"), "menu:templates"), (tr(lang, "modules"), "menu:modules")],
-            [(tr(lang, "funpay"), "menu:funpay"), (tr(lang, "notify"), "menu:notify")],
-            [(tr(lang, "chatsync"), "menu:chatsync"), (tr(lang, "blacklist"), "menu:blacklist")],
-            [(tr(lang, "users"), "menu:users"),
-             (tr(lang, "native"), "menu:native")],
-            [(tr(lang, "plugins"), "menu:plugins"), (tr(lang, "settings"), "menu:settings")],
-            [(tr(lang, "system"), "menu:system"), (tr(lang, "update"), "menu:update")],
+            [(tr(lang, "orders"), "menu:orders"),
+             (tr(lang, "chatsync"), "menu:chatsync")],
+            [(tr(lang, "blacklist"), "menu:blacklist"),
+             (tr(lang, "demping"), "menu:demping")],
+            [(tr(lang, "notify"), "menu:notify"), (tr(lang, "funpay"), "menu:funpay")],
+            [(tr(lang, "users"), "menu:users"), (tr(lang, "plugins"), "menu:plugins")],
+            [(tr(lang, "settings"), "menu:settings"),
+             (tr(lang, "system"), "menu:system")],
+            [(tr(lang, "update"), "menu:update")],
         ]
 
     def show_status(self, chat_id: int,
                     message_id: int | None = None) -> None:
-        """Экран статуса: edit текущего панельного сообщения, кнопка назад."""
+        """Статус и статистика одним экраном, edit текущего сообщения."""
         self._panel_screen[chat_id] = "menu:status"
-        self._show(chat_id, self.status_text(),
-                   [[("🔁 Обновить", "menu:status")],
+        text = ("📊 <b>Статус и статистика</b>\n\n" + self.status_text()
+                + "\n\n" + self._stats_text())
+        self._show(chat_id, text,
+                   [[("🔁 Обновить", "menu:status"),
+                     ("📊 Полная статистика FunPay", "nat:stats")],
+                    [("🕰 Старые заказы", "nat:old")],
                     [("⬅️ Назад", "menu:main")]], message_id)
 
     def show_main_menu(self, chat_id: int, message_id: int | None = None) -> None:
@@ -593,7 +606,9 @@ class TelegramPanel(PanelExtraMixin):
         # /готово прямо в теме синк-группы: шаблон «Заказ выполнен»
         # покупателю, сама команда покупателю не уходит.
         text = str(getattr(message, "text", "") or "").strip()
-        if text.casefold() in self.config.seller_done_commands():
+        command_map = self.config.seller_command_map() \
+            if self.config.module_enabled("seller_done_command") else {}
+        if text.casefold() in command_map:
             ready, sync_chat_id, sync_obj = compat.sync_plugin_state()
             thread_id = getattr(message, "message_thread_id", None)
             threads = getattr(sync_obj, "threads", {}) or {}
@@ -602,7 +617,7 @@ class TelegramPanel(PanelExtraMixin):
                  if str(tid) == str(thread_id)), None)
             if ready and str(message.chat.id) == str(sync_chat_id) \
                     and funpay_chat_id is not None:
-                template = self.config.template("order_done")
+                template = command_map.get(text.casefold()) or ""
                 if template:
                     try:
                         self.engine.handler.send_to_buyer(
@@ -1168,21 +1183,43 @@ class TelegramPanel(PanelExtraMixin):
 
         if data == "menu:main":
             self.show_main_menu(chat_id, message_id)
-        elif data == "menu:status":
+        elif data in ("menu:status", "menu:stats"):
             self.show_status(chat_id, message_id)
-        elif data == "menu:modules":
-            rows = [[(f"{'✅' if self.config.module_enabled(name) else '⬜'} {title}",
-                      f"mod:{name}")] for name, title in MODULE_TITLES.items()]
-            rows.append([("⬅️ Назад", "menu:main")])
-            self._show(chat_id, "⚙️ <b>Модули</b> (нажмите, чтобы включить/выключить):",
-                       rows, message_id)
+        elif data == "menu:greeting":
+            self._show_greeting(chat_id, message_id)
+        elif data == "menu:orders":
+            self._show_orders(chat_id, message_id)
+        elif data == "menu:demping":
+            self._callback_native("nat:price", chat_id, message_id, user_id)
+        elif data in ("menu:modules", "menu:templates", "menu:native"):
+            # Старые кнопки из сообщения прошлой версии: разделов-дублей
+            # больше нет, ведём в главное меню новой структуры.
+            self.show_main_menu(chat_id, message_id)
         elif data.startswith("mod:"):
             name = data.split(":", 1)[1]
             if name in MODULE_TITLES:
                 self.config.set_module(name, not self.config.module_enabled(name))
                 self._toast(chat_id, "✅ Включено" if self.config.module_enabled(name)
                             else "⬜ Выключено")
-            self._handle_callback(_FakeCall(call, "menu:modules"))
+            # Возврат на экран самой функции, а не в общий список модулей.
+            owner = {
+                "greeting": "menu:greeting",
+                "auto_delivery": "menu:delivery",
+                "multi_delivery": "menu:delivery",
+                "restore_lots": "menu:delivery",
+                "deactivate_empty": "menu:delivery",
+                "thank_you": "del:thankyou",
+                "low_stock": "menu:delivery",
+                "auto_response": "ans:rules",
+                "seller_done_command": "ans:commands",
+                "auto_raise": "menu:raise",
+                "always_online": "menu:funpay",
+                "after_payment_message": "ord:after_payment",
+                "order_confirm_reply": "ord:confirm_reply",
+                "review_reply": "ord:review_reply",
+                "blacklist": "menu:blacklist",
+            }.get(name, "menu:main")
+            self._handle_callback(_FakeCall(call, owner))
         elif data == "menu:funpay":
             self._show_funpay(chat_id, message_id)
         elif data == "menu:delivery":
@@ -1203,12 +1240,8 @@ class TelegramPanel(PanelExtraMixin):
             self._show_chat_sync(chat_id, message_id)
         elif data.startswith("csync:"):
             self._callback_chat_sync(data, chat_id, message_id, user_id)
-        elif data == "menu:native":
-            self._show_native(chat_id, message_id)
         elif data.startswith("nat:"):
             self._callback_native(data, chat_id, message_id, user_id)
-        elif data == "menu:templates":
-            self._show_templates(chat_id, message_id)
         elif data.startswith("tpl:"):
             self._callback_templates(data, chat_id, message_id, user_id)
         elif data == "menu:users":
@@ -1219,12 +1252,12 @@ class TelegramPanel(PanelExtraMixin):
             self._show_blacklist(chat_id, message_id)
         elif data.startswith("blk:"):
             self._callback_blacklist(data, chat_id, message_id, user_id)
+        elif data.startswith("ord:"):
+            self._callback_orders(data, chat_id, message_id, user_id)
         elif data == "menu:settings":
             self._show_settings(chat_id, message_id)
         elif data.startswith("set:"):
             self._callback_settings(data, chat_id, message_id, user_id)
-        elif data == "menu:stats":
-            self._show_stats(chat_id, message_id)
         elif data == "menu:system":
             self._show_system(chat_id, message_id)
         elif data.startswith("sys:"):
@@ -1256,11 +1289,21 @@ class TelegramPanel(PanelExtraMixin):
             f"Состояние: {'🟢 подключён как ' + _esc(self.engine.username) if self.engine.running else '🔴 не подключён'}\n"
             f"golden_key: {golden}\n"
             f"user-agent: {_esc((self.config.user_agent or 'не задан')[:60])}\n"
-            f"прокси: {_esc(proxy['https'] if proxy else 'нет')}"
+            f"прокси: {_esc(proxy['https'] if proxy else 'нет')}\n"
+            f"Локаль FunPay: {self.config.locale}\n"
+            f"Задержка запросов: {self.config.requests_delay:g} сек\n"
+            f"Вечный онлайн: "
+            f"{'✅ включён' if self.config.module_enabled('always_online') else '⬜ выключен'}"
         )
         rows = [
             [("🔑 Сменить golden_key", "funpay:golden")],
-            [("🌐 Сменить user-agent", "funpay:ua"), ("🧦 Прокси", "funpay:proxy")],
+            [("🌐 Сменить user-agent", "funpay:ua"),
+             ("🧦 Прокси FunPay", "set:proxies")],
+            [(f"{'✅' if self.config.module_enabled('always_online') else '⬜'} "
+              "Вечный онлайн", "mod:always_online"),
+             ("🌍 Локаль FunPay", "set:locale")],
+            [("⏱ Задержка запросов", "set:req_delay"),
+             ("⭐ Ограничения SRAS", "nat:sras")],
             [("🔌 Проверить подключение", "funpay:test"),
              ("♻️ Переподключиться", "funpay:restart")],
             [("⬅️ Назад", "menu:main")],
@@ -1316,10 +1359,29 @@ class TelegramPanel(PanelExtraMixin):
             rows.append(nav)
         rows.append([("➕ Правило по моему лоту", "del:add_lot")])
         rows.append([("➕ Правило вручную", "del:add_manual")])
-        rows.append([("✏️ Текст при пустом складе", "del:outofstock"),
+        section = self.config.section("delivery")
+        enabled = self.config.module_enabled("auto_delivery")
+        rows.append([(f"{'✅' if enabled else '⬜'} Автовыдача",
+                      "mod:auto_delivery"),
+                     ("✏️ Текст при пустом складе", "del:outofstock")])
+        rows.append([(f"⏳ Задержка выдачи: {section.get('delay_seconds', 0)} сек",
+                      "set:delivery_delay"),
+                     (f"📉 Порог остатка: {section.get('low_stock_threshold', 3)}",
+                      "set:low_stock")])
+        rows.append([(f"{'✅' if self.config.module_enabled('multi_delivery') else '⬜'} "
+                      "Мультивыдача", "mod:multi_delivery"),
+                     (f"{'✅' if self.config.module_enabled('restore_lots') else '⬜'} "
+                      "Восстановление лотов", "mod:restore_lots")])
+        rows.append([(f"{'✅' if self.config.module_enabled('deactivate_empty') else '⬜'} "
+                      "Деактивация пустого", "mod:deactivate_empty"),
+                     (f"{'✅' if self.config.module_enabled('low_stock') else '⬜'} "
+                      "Предупреждение об остатке", "mod:low_stock")])
+        rows.append([(f"{'✅' if self.config.module_enabled('thank_you') else '⬜'} "
+                      "Благодарность после выдачи", "del:thankyou"),
                      ("🧪 Тест автовыдачи", "del:test_info")])
         rows.append([("⬅️ Назад", "menu:main")])
         text = ("🚀 <b>Автовыдача</b>\n\n"
+                f"Состояние: {'✅ включена' if enabled else '⬜ выключена'}. "
                 + ("Правил пока нет. Добавьте правило по вашему лоту — "
                    "бот сам подтянет лоты с FunPay." if not rules
                    else "Нажмите на правило, чтобы управлять складом и шаблоном."))
@@ -1459,6 +1521,21 @@ class TelegramPanel(PanelExtraMixin):
                 "ничего не списывая и никому не отправляя.")
             return
 
+        if action == "thankyou":
+            enabled = self.config.module_enabled("thank_you")
+            self._show(
+                chat_id,
+                "🙏 <b>Благодарность после автовыдачи</b>\n\n"
+                f"Состояние: {'✅ включена' if enabled else '⬜ выключена'}\n"
+                "Отправляется покупателю сразу после автоматической "
+                "выдачи товара.\n\n"
+                f"<b>Текст:</b>\n<code>{_esc(self.config.template('thank_you'))}</code>",
+                [[(f"{'✅' if enabled else '⬜'} Благодарность",
+                   "mod:thank_you")],
+                 [("✏️ Текст", "tpl:edit:thank_you")],
+                 [("⬅️ Назад", "menu:delivery")]], message_id)
+            return
+
         if action == "add_manual":
             self._pending[user_id] = {"action": "manual_rule_name", "data": {}}
             self._screen(chat_id, "Название правила (для себя, например «Ключи Steam»):")
@@ -1582,26 +1659,105 @@ class TelegramPanel(PanelExtraMixin):
     # --- автоответы ---------------------------------------------------------------
     def _show_answers(self, chat_id: int, message_id: int | None = None,
                       page: int = 0) -> None:
+        """Автоответы: команды продавца, правила покупателям, заготовки."""
+        commands = self.config.seller_command_items()
         rules = self._answer_rules()
-        greeting_on = self.config.module_enabled("greeting")
+        templates_list = self.config.data.get("reply_templates") or []
+        rows = [
+            [(f"⌨️ Команды продавца ({len(commands)})", "ans:commands")],
+            [(f"💬 Автоответы покупателям ({len(rules)})", "ans:rules")],
+            [(f"📝 Заготовки ответов ({len(templates_list)})", "ans:tpl_list")],
+            [("⬅️ Назад", "menu:main")],
+        ]
+        self._show(
+            chat_id,
+            "💬 <b>Автоответы</b>\n\n"
+            "⌨️ <b>Команды продавца</b> — вы пишете /готово или другую "
+            "команду в чат FunPay или в тему синк-группы, бот сразу "
+            "отправляет покупателю её заготовку (сама команда не уходит).\n"
+            "💬 <b>Автоответы покупателям</b> — бот сам отвечает на фразы "
+            "покупателя, включая «продавец вернул деньги».\n"
+            "📝 <b>Заготовки</b> — готовые тексты для отправки кнопкой.",
+            rows, message_id)
+
+    def _show_seller_commands(self, chat_id: int,
+                              message_id: int | None = None,
+                              page: int = 0) -> None:
+        items = self.config.seller_command_items()
+        page_items, page, total = paginate(list(enumerate(items)), page)
+        rows: list[list[tuple[str, str]]] = []
+        for index, item in page_items:
+            mark = "✅" if item["enabled"] else "⬜"
+            rows.append([(f"{mark} {item['command']}", f"ans:cmd:{index}")])
+        nav = page_nav_row("ans:cmd_page", page, total)
+        if nav:
+            rows.append(nav)
+        enabled = self.config.module_enabled("seller_done_command")
+        exact = bool(self.config.section("seller_commands").get("exact", True))
+        rows.append([("➕ Добавить команду", "ans:cmd_add")])
+        rows.append([(f"{'✅' if enabled else '⬜'} Команды продавца",
+                      "mod:seller_done_command"),
+                     (f"{'✅' if exact else '⬜'} Только точное совпадение",
+                      "ans:cmd_exact")])
+        rows.append([("⬅️ Назад", "menu:answers")])
+        self._show(
+            chat_id,
+            "⌨️ <b>Команды продавца</b>\n\n"
+            f"Состояние: {'✅ включены' if enabled else '⬜ выключены'}. "
+            "Вы пишете команду в чат с покупателем на FunPay или в тему "
+            "синк-группы — бот сразу отправляет покупателю текст команды, "
+            "сама команда ему не уходит. Нажмите команду, чтобы изменить "
+            "текст, выключить или удалить.",
+            rows, message_id)
+
+    def _show_seller_command(self, chat_id: int, index: int,
+                             message_id: int | None = None) -> None:
+        items = self.config.seller_command_items()
+        if not (0 <= index < len(items)):
+            self._show_seller_commands(chat_id, message_id)
+            return
+        item = items[index]
+        self._show(
+            chat_id,
+            f"⌨️ <b>{_esc(item['command'])}</b>\n\n"
+            f"Состояние: {'✅ включена' if item['enabled'] else '⬜ выключена'}\n\n"
+            f"<b>Текст покупателю:</b>\n<code>{_esc(item['text'] or '— пустой —')}</code>",
+            [[("✏️ Текст", f"ans:cmd_text:{index}"),
+              (f"{'⬜ Выключить' if item['enabled'] else '✅ Включить'}",
+               f"ans:cmd_toggle:{index}")],
+             [("🗑 Удалить команду", f"ans:cmd_del:{index}")],
+             [("⬅️ К командам", "ans:commands")]],
+            message_id)
+
+    def _show_answer_rules(self, chat_id: int,
+                           message_id: int | None = None,
+                           page: int = 0) -> None:
+        rules = self._answer_rules()
         page_rules, page, total = paginate(list(enumerate(rules)), page)
         rows: list[list[tuple[str, str]]] = []
         for index, rule in page_rules:
             mark = "✅" if rule.enabled else "⬜"
             mode = "точно" if rule.mode == "exact" else "содержит"
-            rows.append([(f"{mark} «{rule.trigger}» ({mode})", f"ans:rule:{index}")])
+            rows.append([(f"{mark} «{rule.trigger}» ({mode})",
+                          f"ans:rule:{index}")])
         nav = page_nav_row("ans:page", page, total)
         if nav:
             rows.append(nav)
-        rows.append([("➕ Добавить автоответ", "ans:add"),
-                     ("📝 Заготовки ответов", "ans:tpl_list")])
-        rows.append([(f"{'✅' if greeting_on else '⬜'} Приветствие нового чата",
-                      "ans:greeting_toggle"),
-                     ("✏️ Текст приветствия", "ans:greeting_text")])
-        rows.append([("⬅️ Назад", "menu:main")])
-        text = ("💬 <b>Автоответы</b>\n\n"
+        section = self.config.section("auto_response")
+        enabled = self.config.module_enabled("auto_response")
+        rows.append([("➕ Добавить автоответ", "ans:add")])
+        rows.append([(f"{'✅' if enabled else '⬜'} Автоответчик",
+                      "mod:auto_response"),
+                     (f"⏱ Кулдаун: {section.get('cooldown_seconds', 0)} сек",
+                      "ans:global_cooldown")])
+        rows.append([(f"{'✅' if section.get('only_first_message') else '⬜'} "
+                      "Только первое сообщение", "ans:only_first")])
+        rows.append([("⬅️ Назад", "menu:answers")])
+        text = ("💬 <b>Автоответы покупателям</b>\n\n"
+                f"Состояние: {'✅ включён' if enabled else '⬜ выключен'}. "
                 + ("Правил пока нет." if not rules
-                   else "Нажмите на правило, чтобы включить/выключить или удалить."))
+                   else "Нажмите на правило, чтобы изменить, включить/"
+                        "выключить или удалить."))
         self._show(chat_id, text, rows, message_id)
 
     def _callback_answers(self, data: str, chat_id: int, message_id: int, user_id: int) -> None:
@@ -1609,6 +1765,77 @@ class TelegramPanel(PanelExtraMixin):
         action = parts[1]
         rules = self._answer_rules()
 
+        # --- команды продавца (/готово и остальные) ---
+        if action == "commands":
+            self._show_seller_commands(chat_id, message_id)
+            return
+        if action == "cmd_page":
+            self._show_seller_commands(
+                chat_id, message_id,
+                int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0)
+            return
+        if action == "cmd_exact":
+            section = self.config.section("seller_commands")
+            section["exact"] = not bool(section.get("exact", True))
+            self.config.save()
+            self._show_seller_commands(chat_id, message_id)
+            return
+        if action == "cmd_add":
+            self._pending[user_id] = {"action": "seller_command_name",
+                                      "data": {}}
+            self._screen(chat_id, "Новая команда продавца, например "
+                                  "<code>/готово</code> или "
+                                  "<code>/готовомлбб</code>. /cancel — отмена.")
+            return
+        if action in ("cmd", "cmd_toggle", "cmd_text", "cmd_del",
+                      "cmd_del_yes"):
+            items = self.config.seller_command_items()
+            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            if not (0 <= idx < len(items)):
+                self._show_seller_commands(chat_id, message_id)
+                return
+            item = items[idx]
+            if action == "cmd":
+                self._show_seller_command(chat_id, idx, message_id)
+            elif action == "cmd_toggle":
+                item["enabled"] = not item["enabled"]
+                self.config.save_seller_command_items(items)
+                self._show_seller_command(chat_id, idx, message_id)
+            elif action == "cmd_text":
+                self._pending[user_id] = {
+                    "action": "seller_command_text",
+                    "data": {"command": item["command"]}}
+                self._screen(
+                    chat_id,
+                    f"Текст команды <b>{_esc(item['command'])}</b> покупателю. "
+                    "Переменные: $username, $chat_id, $seller.\n\n"
+                    f"Сейчас:\n<code>{_esc(item['text'])}</code>\n\n"
+                    "Пришлите новый текст. /cancel — отмена.")
+            elif action == "cmd_del":
+                self._show(chat_id,
+                           f"Удалить команду <b>{_esc(item['command'])}</b>?",
+                           [[("🗑 Да, удалить", f"ans:cmd_del_yes:{idx}"),
+                             ("⬅️ Нет", f"ans:cmd:{idx}")]], message_id)
+            else:
+                self.config.delete_seller_command(item["command"])
+                self._note(chat_id, f"✅ Команда {_esc(item['command'])} удалена.")
+                self._show_seller_commands(chat_id, message_id)
+            return
+        if action == "rules":
+            self._show_answer_rules(chat_id, message_id)
+            return
+        if action == "global_cooldown":
+            self._pending[user_id] = {"action": "set_cooldown", "data": {}}
+            self._screen(chat_id, "Кулдаун автоответов в одном чате в "
+                                  "секундах (0 — без кулдауна). /cancel — отмена.")
+            return
+        if action == "only_first":
+            section = self.config.section("auto_response")
+            section["only_first_message"] = not bool(
+                section.get("only_first_message"))
+            self.config.save()
+            self._show_answer_rules(chat_id, message_id)
+            return
         if action == "add":
             self._pending[user_id] = {"action": "ans_trigger", "data": {}}
             self._screen(
@@ -1625,22 +1852,13 @@ class TelegramPanel(PanelExtraMixin):
                 chat_id,
                 "Теперь текст ответа. Переменные: $username, $seller, $date. /cancel — отмена.")
             return
-        if action == "greeting_toggle":
-            self.config.set_module("greeting", not self.config.module_enabled("greeting"))
-            self._show_answers(chat_id, message_id)
-            return
-        if action == "greeting_text":
-            current = self.config.section("auto_response").get("greeting_text") or ""
-            self._pending[user_id] = {"action": "greeting_text", "data": {}}
-            self._screen(
-                chat_id,
-                f"Приветствие при первом сообщении покупателя. Сейчас:\n"
-                f"<code>{_esc(current)}</code>\n\nПришлите новый текст "
-                "(переменные: $username, $seller). /cancel — отмена.")
+        if action in ("greeting_toggle", "greeting_text"):
+            # Приветствие живёт в своём разделе главного меню.
+            self._show_greeting(chat_id, message_id)
             return
 
         if action == "page":
-            self._show_answers(chat_id, message_id,
+            self._show_answer_rules(chat_id, message_id,
                                int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0)
             return
         if action == "tpl_list":
@@ -1673,7 +1891,7 @@ class TelegramPanel(PanelExtraMixin):
 
         index = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
         if not (0 <= index < len(rules)):
-            self._show_answers(chat_id, message_id)
+            self._show_answer_rules(chat_id, message_id)
             return
         rule = rules[index]
         if action in ("edit_trigger", "edit_response", "notify_text", "cooldown"):
@@ -1717,16 +1935,16 @@ class TelegramPanel(PanelExtraMixin):
                  [("⏱ Кулдаун", f"ans:cooldown:{index}")],
                  [("⬜ Выключить" if rule.enabled else "✅ Включить", f"ans:toggle:{index}"),
                   ("🗑 Удалить", f"ans:delete:{index}")],
-                 [("⬅️ К списку", "menu:answers")]],
+                 [("⬅️ К списку", "ans:rules")]],
                 message_id)
         elif action == "toggle":
             rule.enabled = not rule.enabled
             self._save_answer_rules(rules)
-            self._show_answers(chat_id, message_id)
+            self._show_answer_rules(chat_id, message_id)
         elif action == "delete":
             del rules[index]
             self._save_answer_rules(rules)
-            self._show_answers(chat_id, message_id)
+            self._show_answer_rules(chat_id, message_id)
 
     def _show_reply_templates(self, chat_id: int,
                               message_id: int | None = None) -> None:
@@ -1735,7 +1953,7 @@ class TelegramPanel(PanelExtraMixin):
         for i, text in enumerate(templates_list):
             rows.append([(f"📝 {text[:50]}", f"ans:tpl_del:{i}")])
         rows.append([("➕ Добавить заготовку", "ans:tpl_add")])
-        rows.append([("⬅️ К автоответам", "menu:answers")])
+        rows.append([("⬅️ Назад", "menu:answers")])
         self._show(
             chat_id,
             "📝 <b>Заготовки ответов</b>\n\n"
@@ -1834,6 +2052,8 @@ class TelegramPanel(PanelExtraMixin):
                 lines.append(f"…и ещё {len(status) - 15} категорий")
             text += "\n\n" + "\n".join(lines)
         rows = [
+            [(f"{'✅' if self.config.module_enabled('auto_raise') else '⬜'} "
+              "Автоподнятие", "mod:auto_raise")],
             [("⬆️ Поднять сейчас", "raise:now"),
              ("🔄 Обновить категории", "raise:refresh")],
             [("⏱ Интервал проверки", "raise:check"),
@@ -2131,13 +2351,13 @@ class TelegramPanel(PanelExtraMixin):
             self._save_answer_rules(rules)
             done()
             self._note(chat_id, "✅ Автоответ добавлен и уже работает.")
-            self._show_answers(chat_id)
+            self._show_answer_rules(chat_id)
         elif action == "greeting_text":
             self.config.section("auto_response")["greeting_text"] = message.text
             self.config.save()
             done()
             self._note(chat_id, "✅ Приветствие сохранено.")
-            self._show_answers(chat_id)
+            self._show_greeting(chat_id)
         elif action == "add_notify_chat":
             try:
                 target = int(text)

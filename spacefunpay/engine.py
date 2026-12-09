@@ -429,19 +429,17 @@ class EventHandler:
         text = str(getattr(message, "text", "") or "").strip()
         if not text:
             return False
-        commands = self.config.seller_done_commands()
-        extra_templates = {
-            str(k).casefold(): str(v) for k, v in
-            (self.config.data.get("seller_command_templates") or {}).items()
-            if str(v).strip()}
+        command_map = self.config.seller_command_map()
         exact = bool(self.config.section("seller_commands").get("exact", True))
         lowered = text.casefold()
-        matched = lowered in commands or lowered in extra_templates
-        if not matched and not exact:
-            matched = any(lowered == cmd or lowered.startswith(cmd + " ")
-                          or lowered.startswith(cmd + "\n")
-                          for cmd in commands)
-        if not matched:
+        matched_command = lowered if lowered in command_map else None
+        if matched_command is None and not exact:
+            for cmd in sorted(command_map, key=len, reverse=True):
+                if lowered.startswith(cmd + " ") or \
+                        lowered.startswith(cmd + "\n"):
+                    matched_command = cmd
+                    break
+        if matched_command is None:
             return False
         chat_id = getattr(message, "chat_id", None)
         if chat_id is None or self.account is None:
@@ -449,7 +447,7 @@ class EventHandler:
         message_id = getattr(message, "id", None)
         if message_id is not None and self.state.is_seller_command_seen(message_id):
             return True  # дубль события: второй раз не шлём
-        text_template = extra_templates.get(lowered) or \
+        text_template = command_map.get(matched_command) or \
             self.config.template("order_done")
         if not text_template or text_template.strip().casefold() == lowered:
             return False  # антипетля: шаблон не равен команде
@@ -800,8 +798,8 @@ class EventHandler:
         greeting_cfg = self.config.section("greeting")
         greeting_due = chat_id is not None and self.state.greeting_due(
             chat_id,
-            cooldown_days=float(greeting_cfg.get("cooldown_days", 2) or 0),
-            only_new_chats=bool(greeting_cfg.get("only_new_chats", True)))
+            cooldown_days=float(greeting_cfg.get("cooldown_days", 1) or 0),
+            only_new_chats=bool(greeting_cfg.get("only_new_chats", False)))
         greeted_now = False
         if (
             not block_response
@@ -814,9 +812,9 @@ class EventHandler:
                 try:
                     self.send_to_buyer(chat_id, templates.render(greeting, values))
                     greeted_now = True
+                    self.state.mark_greeting_sent(chat_id)
                 except Exception:
                     logger.exception("Не удалось отправить приветствие в чат %s", chat_id)
-            self.state.mark_greeted(chat_id)
 
         if (not block_response and self.config.module_enabled("auto_response")
                 and not greeted_now):

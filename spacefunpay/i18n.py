@@ -9,7 +9,8 @@ from __future__ import annotations
 STRINGS: dict[str, dict[str, str]] = {
     "ru": {
         "menu_title": "🪐 <b>SpaceFunPay — панель управления</b>\nВыберите раздел:",
-        "status": "📊 Статус", "modules": "⚙️ Модули",
+        "status": "📊 Статус и статистика", "greeting": "👋 Приветствие",
+        "orders": "📦 Заказы и отзывы", "demping": "📉 Демпинг цен",
         "delivery": "🚀 Автовыдача", "answers": "💬 Автоответы",
         "templates": "✏️ Шаблоны", "lots": "🏷 Мои лоты",
         "stats": "📈 Статистика", "users": "👥 Пользователи",
@@ -24,7 +25,8 @@ STRINGS: dict[str, dict[str, str]] = {
     },
     "en": {
         "menu_title": "🪐 <b>SpaceFunPay — control panel</b>\nChoose a section:",
-        "status": "📊 Status", "modules": "⚙️ Modules",
+        "status": "📊 Status & statistics", "greeting": "👋 Greeting",
+        "orders": "📦 Orders & reviews", "demping": "📉 Price demping",
         "delivery": "🚀 Auto-delivery", "answers": "💬 Auto-replies",
         "templates": "✏️ Templates", "lots": "🏷 My lots",
         "stats": "📈 Statistics", "users": "👥 Users",

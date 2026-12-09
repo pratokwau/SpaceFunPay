@@ -168,27 +168,41 @@ class StateStore:
             return str(chat_id) in self._data["greeted_chats"]
 
     def mark_greeted(self, chat_id: object, ts: float | None = None) -> None:
+        """Зафиксировать контакт с чатом.
+
+        Время приветствия пишется только при явном ts (реально отправленное
+        приветствие): сам факт первого сообщения кулдаун не запускает.
+        """
         with self._lock:
             chats = self._data["greeted_chats"]
             if str(chat_id) not in chats:
                 chats.append(str(chat_id))
                 del chats[:-5000]
-            greeted_at = self._data.setdefault("greeted_at", {})
-            greeted_at[str(chat_id)] = float(ts if ts is not None else time.time())
+            if ts is not None:
+                greeted_at = self._data.setdefault("greeted_at", {})
+                greeted_at[str(chat_id)] = float(ts)
             self._save_locked()
 
-    def greeting_due(self, chat_id: object, cooldown_days: float = 2,
-                     only_new_chats: bool = True,
+    def mark_greeting_sent(self, chat_id: object,
+                           ts: float | None = None) -> None:
+        self.mark_greeted(chat_id, ts=time.time() if ts is None else ts)
+
+    def greeting_due(self, chat_id: object, cooldown_days: float = 1,
+                     only_new_chats: bool = False,
                      now: float | None = None) -> bool:
-        """Пора ли здороваться: новый чат или кулдаун в днях истёк."""
+        """Пора ли здороваться: кулдаун от прошлого приветствия истёк.
+
+        По умолчанию чат не обязан быть новым: здороваемся с любым
+        покупателем, но не чаще раза в cooldown_days.
+        """
         now = time.time() if now is None else now
         with self._lock:
             seen = str(chat_id) in self._data.get("greeted_chats", [])
             last = float((self._data.get("greeted_at") or {}).get(str(chat_id)) or 0)
-        if not seen:
-            return True
-        if only_new_chats:
+        if only_new_chats and seen:
             return False
+        if not last:
+            return True
         if cooldown_days <= 0:
             return True
         return now - last >= cooldown_days * 86400

@@ -18,9 +18,8 @@ venv/
 .venv/
 *.egg-info/
 
-# Пользовательские плагины (пример в репозитории остаётся)
+# Пользовательские плагины
 plugins/*
-!plugins/example_plugin.py
 !plugins/.gitkeep
 
 .env

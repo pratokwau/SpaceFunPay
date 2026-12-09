@@ -18,11 +18,11 @@
     "auto_response": true,
     "auto_raise": true,
     "always_online": true,
-    "greeting": false,
+    "greeting": true,
     "restore_lots": true,
     "deactivate_empty": true,
     "thank_you": false,
-    "order_confirm_reply": false,
+    "order_confirm_reply": true,
     "seller_done_command": true,
     "after_payment_message": false,
     "multi_delivery": true,
@@ -80,8 +80,8 @@
   },
   "watermark": "",
   "greeting": {
-    "cooldown_days": 2,
-    "only_new_chats": true,
+    "cooldown_days": 1,
+    "only_new_chats": false,
     "ignore_system": true
   },
   "proxies": [],
@@ -101,5 +101,12 @@
     "system": true,
     "command": true,
     "bot_start": true
-  }
+  },
+  "seller_command_items": {
+    "/готово": {
+      "text": "✅ ▸ Заказ успешно выполнен! Пожалуйста, проверьте наличие товара в игре, затем зайдите в раздел «Покупки», выберите заказ в списке и нажмите кнопку «Подтвердить выполнение заказа», чтобы завершить процесс\n➡️ ▸ Войдите в игру, чтобы проверить купленные предметы. Если они не доставлены, перезапустите игру и проверьте ещё раз",
+      "enabled": true
+    }
+  },
+  "panel_version": 180
 }

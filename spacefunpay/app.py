@@ -202,23 +202,16 @@ class SpaceFunPayApp:
         if self.config.golden_key:
             ok, message = self.engine.start()
             if not ok:
+                # Ошибка попадёт в единственное стартовое сообщение
+                # (greet_admins читает engine.last_error), отдельным
+                # уведомлением админа не дёргаем.
                 logger.error("FunPay не подключился: %s", message)
-                self.panel.notify(
-                    f"❌ SpaceFunPay не смог подключиться к FunPay: {message}\n"
-                    "Проверьте настройки: /menu → 🔑 FunPay.")
         else:
             logger.info("golden_key не задан — жду мастера настройки в Telegram")
 
+        # Одно стартовое сообщение: версия, аккаунт, /menu и отчёт
+        # об обновлении, если запуск после обновления кнопкой.
         self.panel.greet_admins()
-
-        # Уведомление о запуске (тип bot_start) с аккаунтом и балансом.
-        if self.config.notification_enabled("bot_start"):
-            account_line = (f"Аккаунт FunPay: {self.engine.username}"
-                            if self.engine.username else
-                            "FunPay ещё не подключён — /start для настройки")
-            self.panel.notify(
-                f"🪐 <b>SpaceFunPay {__version__} запущен</b>\n{account_line}",
-                kind="bot_start")
         stop_event.wait()
 
         self.shutdown()

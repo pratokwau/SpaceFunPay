@@ -323,49 +323,64 @@ class TelegramPanel(PanelExtraMixin):
                 logger.exception("Не удалось отправить уведомление в чат %s", chat_id)
 
     def greet_admins(self) -> None:
-        """Первое сообщение админам после установки/запуска."""
-        self._report_pending_update()
+        """Единственное стартовое сообщение админам.
+
+        Версия, аккаунт FunPay, панель /menu и — если запуск после
+        обновления кнопкой — коммиты до/после: всё в одном сообщении,
+        дублей при рестарте/обновлении нет.
+        """
+        update_line, update_chat_id = self._pending_update_line()
+        if (self.config.golden_key and not update_line
+                and not self.config.notification_enabled("bot_start")):
+            return  # стартовые уведомления выключены в настройках
         if not self.config.golden_key:
-            text = ("🪐 <b>SpaceFunPay установлен!</b>\n\n"
+            text = (f"🪐 <b>SpaceFunPay {__version__} установлен!</b>\n\n"
                     "Осталось подключить FunPay. Нажмите /start — проведу по настройке "
                     "прямо здесь, в Telegram.")
         elif self.engine.running:
-            text = (f"🪐 <b>SpaceFunPay запущен</b> и подключён к FunPay "
-                    f"как {_esc(self.engine.username)}.\nПанель управления: /menu")
+            text = (f"🪐 <b>SpaceFunPay {__version__} запущен</b> и подключён "
+                    f"к FunPay как {_esc(self.engine.username)}.\n"
+                    "Панель управления: /menu")
         else:
-            text = ("🪐 <b>SpaceFunPay запущен</b>, но к FunPay пока не подключён.\n"
+            text = (f"🪐 <b>SpaceFunPay {__version__} запущен</b>, но к FunPay "
+                    "пока не подключён.\n"
                     "Откройте /menu → FunPay и проверьте golden_key.")
-        for admin_id in self.config.admin_ids:
+            error = str(getattr(self.engine, "last_error", "") or "").strip()
+            if error:
+                text += f"\nОшибка подключения: {_esc(error)}"
+        if update_line:
+            text += f"\n{update_line}"
+        targets = list(self.config.admin_ids)
+        if update_chat_id and update_chat_id not in targets:
+            targets.append(update_chat_id)
+        for admin_id in targets:
             try:
                 self.bot.send_message(admin_id, text)
             except Exception:
                 logger.exception("Не удалось написать админу %s", admin_id)
 
-    def _report_pending_update(self) -> None:
-        """После перезапуска с обновлением: «✅ Обновлён: старый → новый»."""
+    def _pending_update_line(self) -> tuple[str, int | None]:
+        """Строка про обновление для стартового сообщения.
+
+        Возвращает (строка, chat_id нажавшего обновление) и очищает
+        update_pending.json, чтобы отчёт не повторялся при рестартах.
+        """
         try:
             pending = self.updater.read_and_clear_pending()
         except Exception:
             logger.exception("Не удалось прочитать update_pending.json")
-            return
-        if not pending or self.bot is None:
-            return
+            return "", None
+        if not pending:
+            return "", None
         from_commit = str(pending.get("from_commit") or "")[:7] or "—"
         to_commit = str(pending.get("to_commit") or "")[:7] or "—"
         if from_commit == to_commit:
-            text = (f"♻️ <b>SpaceFunPay перезапущен</b> и работает.\n"
-                    f"Версия {__version__}, коммит <code>{to_commit}</code>.")
+            line = f"♻️ Перезапуск выполнен, коммит <code>{to_commit}</code>."
         else:
-            text = (f"✅ <b>SpaceFunPay обновлён:</b> "
-                    f"<code>{from_commit}</code> → <code>{to_commit}</code>\n"
-                    f"Версия {__version__}, бот перезапущен и работает.")
+            line = (f"✅ Обновлён: <code>{from_commit}</code> → "
+                    f"<code>{to_commit}</code>.")
         chat_id = pending.get("chat_id")
-        targets = [int(chat_id)] if chat_id else list(self.config.admin_ids)
-        for target in targets:
-            try:
-                self.bot.send_message(target, text)
-            except Exception:
-                logger.exception("Не удалось сообщить об обновлении в чат %s", target)
+        return line, int(chat_id) if chat_id else None
 
     # ----------------------------------------------------------------- хелперы
     def _is_admin(self, user_id: int | None) -> bool:

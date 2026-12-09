@@ -367,9 +367,45 @@ class TestUpdatePanel(UpdaterCase):
         self.updater_obj.write_pending(111, OLD_SHA, NEW_SHA, version="1.1.0")
         self.panel.greet_admins()
         texts = [text for _chat, text, _m in self.panel.bot.sent]
-        self.assertTrue(any("обновлён" in text and "aaaaaaa" in text
+        self.assertTrue(any("Обновлён" in text and "aaaaaaa" in text
                             and "bbbbbbb" in text for text in texts))
         self.assertIsNone(self.updater_obj.read_and_clear_pending())
+
+    def _connected(self):
+        self.config.section("funpay")["golden_key"] = "test-key"
+        self.panel.engine.running = True
+        self.panel.engine.account = SimpleNamespace(username="Scaryseller")
+
+    def test_greet_is_single_message_with_version_account_menu(self):
+        self._connected()
+        self.panel.greet_admins()
+        self.assertEqual(len(self.panel.bot.sent), 1)
+        text = self.panel.bot.sent[0][1]
+        self.assertIn(__version__, text)
+        self.assertIn("Scaryseller", text)
+        self.assertIn("/menu", text)
+
+    def test_greet_after_update_is_single_message(self):
+        self._connected()
+        self.updater_obj.write_pending(111, OLD_SHA, NEW_SHA, version="1.7.1")
+        self.panel.greet_admins()
+        self.assertEqual(len(self.panel.bot.sent), 1)
+        text = self.panel.bot.sent[0][1]
+        self.assertIn(__version__, text)
+        self.assertIn("Scaryseller", text)
+        self.assertIn("/menu", text)
+        self.assertIn("aaaaaaa", text)
+        self.assertIn("bbbbbbb", text)
+
+    def test_greet_respects_bot_start_toggle(self):
+        self._connected()
+        self.config.section("notifications")["bot_start"] = False
+        self.panel.greet_admins()
+        self.assertEqual(self.panel.bot.sent, [])
+        # Но отчёт об обновлении кнопкой приходит и при выключенном тумблере.
+        self.updater_obj.write_pending(111, OLD_SHA, NEW_SHA, version="1.7.1")
+        self.panel.greet_admins()
+        self.assertEqual(len(self.panel.bot.sent), 1)
 
 
 if __name__ == "__main__":

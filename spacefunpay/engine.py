@@ -932,6 +932,19 @@ class FunPayEngine:
         try:
             api = load_funpay_api()
             self.runner = api.Runner(self.account)
+            # FunPayAPI: все запросы через runner/ (события listen() и
+            # отправка сообщений account.send_message) кладутся в очередь
+            # Runner.payload_queue и выполняются только потоком
+            # runner.loop(). Без него get_result() ждёт вечно: события не
+            # приходят, а сообщения покупателям молча зависают в очереди
+            # (живой баг 1.6.1 — стэки висели в Runner.get_result).
+            loop = getattr(self.runner, "loop", None)
+            if callable(loop):
+                loop_thread = threading.Thread(
+                    target=loop, name="spacefunpay-runner-loop",
+                    daemon=True)
+                loop_thread.start()
+                self._threads.append(loop_thread)
             delay = self.config.requests_delay
             if not self.config.module_enabled("always_online"):
                 delay = max(delay, 30.0)

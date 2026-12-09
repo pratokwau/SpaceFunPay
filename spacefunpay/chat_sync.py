@@ -168,6 +168,12 @@ class ChatSyncService:
         self._chat_locks: dict[str, threading.RLock] = {}
         self._pool = ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="spacefunpay-chatsync")
+        # Исходящие из тем — отдельный пул и отдельные замки на чат:
+        # ответ админа покупателю не должен стоять в очереди за
+        # входящими, массовой синхронизацией и статистикой тем.
+        self._outgoing_locks: dict[str, threading.RLock] = {}
+        self._outgoing_pool = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="spacefunpay-chatsync-out")
         self._rotation = 0
         self._seen_messages: dict[Any, float] = {}
         self._recent_sent: dict[str, list[tuple[float, str]]] = {}
@@ -592,6 +598,29 @@ class ChatSyncService:
         except RuntimeError:  # пул закрыт при остановке
             pass
 
+    def _submit_outgoing(self, key: Any, fn: Callable[[], None]) -> None:
+        """Исходящая работа из темы: свой пул, порядок внутри чата сохранён,
+        входящие/статистика/sync_all её не задерживают."""
+        lock_key = str(key)
+        with self._lock:
+            lock = self._outgoing_locks.setdefault(
+                lock_key, threading.RLock())
+
+        def work() -> None:
+            with lock:
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001 - синк не роняет бота
+                    logger.exception(
+                        "Синхронизация чатов: ошибка исходящего чата %s",
+                        key)
+
+        try:
+            self._outgoing_pool.submit(work)
+        except RuntimeError:  # пул закрыт при остановке
+            logger.warning("Синхронизация чатов: исходящее сообщение чата "
+                           "%s не отправлено, бот останавливается", key)
+
     # --- входящие из FunPay -------------------------------------------------------
     def handle_funpay_message(self, message: Any) -> bool:
         """Новое сообщение FunPay → в тему. True — эхо, движку пропустить."""
@@ -977,10 +1006,11 @@ class ChatSyncService:
     def shutdown(self) -> None:
         """Быстрая остановка: пул не держит процесс при SIGTERM."""
         self._sync_stop.set()
-        try:
-            self._pool.shutdown(wait=False, cancel_futures=True)
-        except TypeError:  # старый Python без cancel_futures
-            self._pool.shutdown(wait=False)
+        for pool in (self._pool, self._outgoing_pool):
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:  # старый Python без cancel_futures
+                pool.shutdown(wait=False)
 
     # --- усыновление старых тем -------------------------------------------------
     @staticmethod
@@ -1120,8 +1150,9 @@ class ChatSyncService:
             command = text.strip().split()[0].lstrip("/").split("@")[0] \
                 .casefold()
         if command in GROUP_COMMANDS:
-            self._submit(chat_id or "group",
-                         lambda: self._group_command(command, message))
+            self._submit_outgoing(
+                chat_id or "group",
+                lambda: self._group_command(command, message))
             return True
         if self.group_id is None or str(chat_id) != str(self.group_id):
             return False
@@ -1136,7 +1167,7 @@ class ChatSyncService:
                 thread_id, self._topic_title_from_message(message))
         if funpay_chat_id is None:
             if command == "link":
-                self._submit(
+                self._submit_outgoing(
                     f"thread:{thread_id}",
                     lambda: self._link_command(message, thread_id))
                 return True
@@ -1144,7 +1175,7 @@ class ChatSyncService:
                     or getattr(message, "forum_topic_edited", None) \
                     is not None:
                 return True  # служебное сообщение темы, не покупателю
-            self._submit(
+            self._submit_outgoing(
                 f"thread:{thread_id}",
                 lambda: self._reply(
                     message,
@@ -1156,8 +1187,9 @@ class ChatSyncService:
         if getattr(message, "forum_topic_created", None) is not None \
                 or getattr(message, "forum_topic_edited", None) is not None:
             return True  # служебное сообщение темы, привязка уже есть
-        self._submit(funpay_chat_id,
-                     lambda: self._topic_message(message, funpay_chat_id))
+        self._submit_outgoing(
+            funpay_chat_id,
+            lambda: self._topic_message(message, funpay_chat_id))
         return True
 
     def _link_command(self, message: Any, thread_id: Any) -> None:
@@ -1275,7 +1307,7 @@ class ChatSyncService:
                         "chat_id": funpay_chat_id,
                         "seller": getattr(self.engine, "username", ""),
                     })
-                    self._submit(
+                    self._submit_outgoing(
                         funpay_chat_id,
                         lambda: self._send_text_to_buyer(
                             funpay_chat_id, text, message))
@@ -1294,13 +1326,20 @@ class ChatSyncService:
         # /готово в теме: шаблон покупателю, сама команда не уходит.
         if stripped.casefold() in self.config.seller_done_commands():
             template = self.config.template("order_done")
-            if template:
-                rendered = templates.render(template, {
-                    "username": self._chat_names.get(funpay_chat_id, ""),
-                    "chat_id": funpay_chat_id,
-                    "seller": getattr(self.engine, "username", ""),
-                })
-                self._send_text_to_buyer(funpay_chat_id, rendered, message)
+            if not template:
+                logger.warning("Синхронизация чатов: /готово в чате %s, но "
+                               "шаблон «Заказ выполнен» пустой",
+                               funpay_chat_id)
+                self._reply(message, "❌ Шаблон «Заказ выполнен» пустой, "
+                                     "покупателю ничего не отправлено. "
+                                     "Заполните его в /menu → ✏️ Шаблоны.")
+                return
+            rendered = templates.render(template, {
+                "username": self._chat_names.get(funpay_chat_id, ""),
+                "chat_id": funpay_chat_id,
+                "seller": getattr(self.engine, "username", ""),
+            })
+            self._send_text_to_buyer(funpay_chat_id, rendered, message)
             return
         if stripped.startswith("/"):
             command = stripped.split()[0].lstrip("/").split("@")[0] \
@@ -1318,9 +1357,15 @@ class ChatSyncService:
         # Заготовка с reply-клавиатуры: «<невидимый>N)<невидимый> текст».
         if stripped.startswith(SPECIAL_SYMBOL):
             parsed = self._parse_template_button(stripped)
-            if parsed is not None:
-                self._send_text_to_buyer(funpay_chat_id, parsed, message)
+            if parsed is None:
+                logger.warning("Синхронизация чатов: заготовка в чате %s "
+                               "не распознана, не отправлена",
+                               funpay_chat_id)
+                self._reply(message, "❌ Заготовка не распознана, "
+                                     "покупателю ничего не отправлено.")
                 return
+            self._send_text_to_buyer(funpay_chat_id, parsed, message)
+            return
         photo = getattr(message, "photo", None)
         document = getattr(message, "document", None)
         sticker = getattr(message, "sticker", None)
@@ -1332,6 +1377,13 @@ class ChatSyncService:
             return
         if stripped:
             self._send_text_to_buyer(funpay_chat_id, text, message)
+            return
+        logger.warning("Синхронизация чатов: сообщение в теме чата %s не "
+                       "отправлено — неподдерживаемый тип содержимого",
+                       funpay_chat_id)
+        self._reply(message, "❌ Такое сообщение покупателю не отправлено: "
+                             "поддерживаются текст, фото, документ-картинка "
+                             "и стикер.")
 
     def _parse_template_button(self, text: str) -> str | None:
         match = re.match(rf"^{SPECIAL_SYMBOL}(\d+)\){SPECIAL_SYMBOL}\s*(.*)$",
@@ -1351,26 +1403,42 @@ class ChatSyncService:
                             message: Any = None) -> bool:
         handler = getattr(self.engine, "handler", None)
         if handler is None:
+            logger.warning("Синхронизация чатов: сообщение в FunPay-чат %s "
+                           "не ушло — движок FunPay не подключён",
+                           funpay_chat_id)
+            if message is not None:
+                self._reply(message, "❌ Сообщение покупателю не "
+                                     "отправилось: FunPay не подключён. "
+                                     "Проверьте /menu → 🔑 FunPay.")
             return False
         # Эхо запоминаем до отправки: событие FunPay может прийти раньше,
         # чем send_to_buyer вернётся.
         self._remember_sent(funpay_chat_id, text)
         try:
             handler.send_to_buyer(int(funpay_chat_id), text)
-            return True
         except Exception as exc:  # noqa: BLE001
+            reason = str(exc).strip()[:200] or type(exc).__name__
             logger.warning("Синхронизация чатов: сообщение в FunPay-чат %s "
-                           "не ушло (%s)", funpay_chat_id,
-                           type(exc).__name__)
+                           "не ушло (%s: %s)", funpay_chat_id,
+                           type(exc).__name__, reason)
             if message is not None:
                 self._reply(message, "❌ Сообщение покупателю не "
-                                     "отправилось, попробуйте ещё раз.")
+                                     f"отправилось: {_esc(reason)}")
             return False
+        logger.info("Синхронизация чатов: сообщение из темы отправлено "
+                    "покупателю в FunPay-чат %s (%s симв.)",
+                    funpay_chat_id, len(str(text or "")))
+        return True
 
     def _send_image_to_buyer(self, message: Any,
                              funpay_chat_id: str) -> None:
         main = self.main_bot
         if main is None:
+            logger.warning("Синхронизация чатов: картинка в FunPay-чат %s "
+                           "не ушла — основной бот недоступен",
+                           funpay_chat_id)
+            self._reply(message, "❌ Картинка покупателю не отправилась: "
+                                 "основной бот недоступен.")
             return
         photo = getattr(message, "photo", None)
         document = getattr(message, "document", None)
@@ -1389,10 +1457,15 @@ class ChatSyncService:
             image_id = self.engine.upload_image(payload, "chat")
             self.engine.send_image_to_buyer(int(funpay_chat_id), image_id)
         except Exception as exc:  # noqa: BLE001
+            reason = str(exc).strip()[:200] or type(exc).__name__
             logger.warning("Синхронизация чатов: картинка в FunPay-чат %s "
-                           "не ушла (%s)", funpay_chat_id,
-                           type(exc).__name__)
-            self._reply(message, "❌ Картинка покупателю не отправилась.")
+                           "не ушла (%s: %s)", funpay_chat_id,
+                           type(exc).__name__, reason)
+            self._reply(message, "❌ Картинка покупателю не отправилась: "
+                                 f"{_esc(reason)}")
+            return
+        logger.info("Синхронизация чатов: картинка из темы отправлена "
+                    "покупателю в FunPay-чат %s", funpay_chat_id)
 
     @staticmethod
     def _webp_to_jpeg(payload: bytes) -> bytes:

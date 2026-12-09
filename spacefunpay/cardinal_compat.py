@@ -25,7 +25,14 @@ import types as pytypes
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
+from . import (
+    GITHUB_SHORT,
+    GITHUB_URL,
+    MAIN_BOT_DESCRIPTION,
+    MAIN_BOT_SHORT_DESCRIPTION,
+    PROJECT_NAME,
+    __version__,
+)
 from .system_info import redact
 
 logger = logging.getLogger("spacefunpay.cardinal_compat")
@@ -35,11 +42,29 @@ _AD_MARKERS = (
     "sidor0912", "sidor_donate", "funpaycardinal", "funpay_cardinal",
     "fpc_plugins", "fpc_updates", "github.com/sidor",
 )
-NEUTRAL_BOT_SHORT = "SpaceFunPay · синхронизация чатов FunPay"
-NEUTRAL_BOT_DESCRIPTION = (
-    "SpaceFunPay · синхронизация чатов FunPay с Telegram.\n"
-    "Бот плагина синхронизации чатов."
+# Описания дополнительных ботов плагина: название проекта + ссылка на
+# GitHub (лимиты Telegram: short — 120 символов, description — 512).
+NEUTRAL_BOT_SHORT = (
+    f"🪐 {PROJECT_NAME} · синхронизация чатов FunPay · {GITHUB_SHORT}"
 )
+NEUTRAL_BOT_DESCRIPTIONS = {
+    "ru": (
+        f"🪐 {PROJECT_NAME} — синхронизация чатов FunPay с Telegram.\n"
+        "Бот плагина синхронизации чатов.\n\n"
+        f"GitHub: {GITHUB_URL}"
+    ),
+    "uk": (
+        f"🪐 {PROJECT_NAME} — синхронізація чатів FunPay з Telegram.\n"
+        "Бот плагіна синхронізації чатів.\n\n"
+        f"GitHub: {GITHUB_URL}"
+    ),
+    "en": (
+        f"🪐 {PROJECT_NAME} — syncing FunPay chats with Telegram.\n"
+        "Chat sync plugin bot.\n\n"
+        f"GitHub: {GITHUB_URL}"
+    ),
+}
+NEUTRAL_BOT_DESCRIPTION = NEUTRAL_BOT_DESCRIPTIONS["ru"]
 
 
 def mask_tokens(text: Any) -> str:
@@ -80,24 +105,41 @@ def install_log_masking() -> None:
                 handler.addFilter(flt)
 
 
-def sanitize_bot_description(text: Any) -> str:
-    """Нейтральное описание вместо рекламы Cardinal в ботах плагина."""
+def sanitize_bot_description(text: Any,
+                             language: str | None = None) -> str:
+    """Описание бота плагина: название проекта + ссылка на GitHub.
+
+    Реклама Cardinal и текст, собранный плагином из нашего
+    adv_description, заменяются каноническим описанием на языке
+    запроса; номер бота плагина («Бот плагина #chat_sync №2»)
+    сохраняется. Описание основного бота и нейтральные тексты
+    не трогаем.
+    """
     raw = str(text or "")
+    if raw.strip() == MAIN_BOT_DESCRIPTION:
+        return raw
     lowered = raw.lower()
-    if any(marker in lowered for marker in _AD_MARKERS):
-        # Номер бота плагина («Бот плагина #chat_sync №2») сохраняем.
+    if (any(marker in lowered for marker in _AD_MARKERS)
+            or PROJECT_NAME.lower() in lowered):
         match = re.search(r"(Бот плагина[^\n]*|Bot of plugin[^\n]*|"
                           r"Бот плагіна[^\n]*)", raw)
         suffix = f"\n\n{match.group(1)}" if match else ""
-        return NEUTRAL_BOT_DESCRIPTION + suffix
-    return raw
+        base = NEUTRAL_BOT_DESCRIPTIONS.get(
+            str(language or "ru"), NEUTRAL_BOT_DESCRIPTION)
+        return (base + suffix)[:512]
+    return raw[:512]
 
 
 def sanitize_bot_short_description(text: Any) -> str:
+    """Короткое описание бота плагина: проект + GitHub, до 120 символов."""
     raw = str(text or "")
-    if any(marker in raw.lower() for marker in _AD_MARKERS):
-        return NEUTRAL_BOT_SHORT
-    return raw
+    if raw.strip() == MAIN_BOT_SHORT_DESCRIPTION:
+        return raw
+    lowered = raw.lower()
+    if (any(marker in lowered for marker in _AD_MARKERS)
+            or PROJECT_NAME.lower() in lowered):
+        return NEUTRAL_BOT_SHORT[:120]
+    return raw[:120]
 
 
 _telebot_patched = False
@@ -127,8 +169,10 @@ def _patch_telebot_descriptions() -> None:
         telebot_cls.set_my_short_description = set_my_short_description
     if callable(orig_desc):
         def set_my_description(self, description=None, *a, **kw):
+            language = kw.get("language_code") or (a[0] if a else None)
             return orig_desc(
-                self, sanitize_bot_description(description), *a, **kw)
+                self, sanitize_bot_description(description, language),
+                *a, **kw)
         telebot_cls.set_my_description = set_my_description
     telebot_cls._spacefunpay_ad_patch = True
     _telebot_patched = True
@@ -145,7 +189,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "gl_yes": "✅ Да",
         "gl_no": "❌ Нет",
         "mv_show_image_name": "{0} Показывать название изображения",
-        "adv_description": "SpaceFunPay {0}\n🌟 Бот синхронизации чатов FunPay с Telegram.",
+        "adv_description": "SpaceFunPay {0}\n🌟 Бот синхронизации чатов FunPay с Telegram.\nGitHub: https://github.com/pratokwau/SpaceFunPay",
         "you": "Вы",
         "photo": "Фото",
         "support": "поддержка",
@@ -162,7 +206,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "gl_yes": "✅ Так",
         "gl_no": "❌ Ні",
         "mv_show_image_name": "{0} Показувати назву зображення",
-        "adv_description": "SpaceFunPay {0}\n🌟 Бот синхронізації чатів FunPay з Telegram.",
+        "adv_description": "SpaceFunPay {0}\n🌟 Бот синхронізації чатів FunPay з Telegram.\nGitHub: https://github.com/pratokwau/SpaceFunPay",
         "you": "Ви",
         "photo": "Фото",
         "support": "підтримка",
@@ -179,7 +223,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "gl_yes": "✅ Yes",
         "gl_no": "❌ No",
         "mv_show_image_name": "{0} Show image name",
-        "adv_description": "SpaceFunPay {0}\n🌟 Bot syncing FunPay chats with Telegram.",
+        "adv_description": "SpaceFunPay {0}\n🌟 Bot syncing FunPay chats with Telegram.\nGitHub: https://github.com/pratokwau/SpaceFunPay",
         "you": "You",
         "photo": "Photo",
         "support": "support",

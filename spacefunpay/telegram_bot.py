@@ -17,7 +17,12 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import __version__, templates
+from . import (
+    MAIN_BOT_DESCRIPTION,
+    MAIN_BOT_SHORT_DESCRIPTION,
+    __version__,
+    templates,
+)
 from .autoresponse import AutoResponseRule
 from .config import Config
 from .delivery import DEFAULT_TEMPLATE, DeliveryRule
@@ -139,8 +144,41 @@ class TelegramPanel(PanelExtraMixin):
         self.bot = telebot.TeleBot(self.config.telegram_token, parse_mode="HTML")
         self._register_handlers()
 
+    def ensure_bot_profile(self) -> None:
+        """Описание основного бота: название проекта + ссылка на GitHub.
+
+        Сравниваем текущее с нужным и ставим только при отличии, чтобы
+        не дёргать Telegram API на каждом старте. Имя бота не трогаем,
+        ошибка API запуск не роняет.
+        """
+        if self.bot is None:
+            return
+        try:
+            current_short = ""
+            getter = getattr(self.bot, "get_my_short_description", None)
+            if callable(getter):
+                current_short = str(
+                    getattr(getter(), "short_description", "") or "")
+            if current_short != MAIN_BOT_SHORT_DESCRIPTION:
+                self.bot.set_my_short_description(
+                    MAIN_BOT_SHORT_DESCRIPTION)
+        except Exception:  # noqa: BLE001
+            logger.debug("Не удалось обновить short description бота",
+                         exc_info=True)
+        try:
+            current = ""
+            getter = getattr(self.bot, "get_my_description", None)
+            if callable(getter):
+                current = str(getattr(getter(), "description", "") or "")
+            if current != MAIN_BOT_DESCRIPTION:
+                self.bot.set_my_description(MAIN_BOT_DESCRIPTION)
+        except Exception:  # noqa: BLE001
+            logger.debug("Не удалось обновить описание бота",
+                         exc_info=True)
+
     def start_polling(self) -> None:
         self.refresh_bot_commands()
+        self.ensure_bot_profile()
         thread = threading.Thread(
             target=self._poll, name="spacefunpay-telegram", daemon=True
         )

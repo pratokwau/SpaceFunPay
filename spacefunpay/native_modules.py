@@ -163,7 +163,8 @@ def trigger_matches(triggers: str, title: str) -> bool:
 # Поля правила демпинга 1.9.0. «Друзья», «Мин. 1₽» и «Автоключи» из
 # старого плагина Maxim убрал — при сохранении правила они вычищаются.
 DEMPING_RULE_FIELDS = (
-    "active", "triggers", "min_price", "max_price", "price_step",
+    "active", "triggers", "min_price", "min_base_price", "max_price",
+    "price_step",
     "rounding", "min_rating", "skip_no_rating", "outbid_offline",
     "subcategory_id", "title",
 )
@@ -178,6 +179,10 @@ def normalize_demping_rule(rule: dict[str, Any]) -> dict[str, Any]:
     out.setdefault("active", True)
     out.setdefault("triggers", "")
     out.setdefault("min_price", 0)
+    # 1.9.1: просто цена, которую Maxim хочет получать; min_price —
+    # производный пол в СБП-цене покупателя (min_base_price * ставка
+    # категории), пересчитывается при смене ставки.
+    out.setdefault("min_base_price", 0)
     out.setdefault("max_price", 99999)
     out.setdefault("price_step", 0.01)
     out.setdefault("rounding", 0.01)
@@ -253,7 +258,9 @@ def build_rule_from_lot(lot: dict[str, Any], template: dict[str, Any],
     price = float(lot.get("price") or 0)
     percent = float(template.get("tpl_min_percent") or 0)
     min_price = 0.0
+    min_base_price = 0.0
     if price > 0:
+        min_base_price = round(price * (1 - percent / 100), 2)
         buyer_price = price * sbp_coef if sbp_coef else price
         min_price = round(buyer_price * (1 - percent / 100), 2)
     return normalize_demping_rule({
@@ -261,6 +268,7 @@ def build_rule_from_lot(lot: dict[str, Any], template: dict[str, Any],
         "triggers": auto_triggers(title, str(lot.get("subcategory_name")
                                              or "")),
         "min_price": min_price,
+        "min_base_price": min_base_price,
         "max_price": template.get("tpl_max_price", 99999),
         "price_step": template.get("tpl_price_step", 0.01),
         "rounding": template.get("tpl_rounding", 0.01),
@@ -360,6 +368,7 @@ class NativeModules:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_price_cycle = 0.0
+        self._last_sbp_check = 0.0
         self._last_sras_check = 0.0
         self._old_orders_cache: tuple[float, str] | None = None
         self._stats_cache: tuple[float, str] | None = None
@@ -370,6 +379,9 @@ class NativeModules:
             "sras_snapshot": None,
             "price_last": {},        # lot_id -> {price, competitor, at}
             "sbp_coef": {},          # subcategory_id -> {coef, at}
+            "sbp_notified": {},      # subcategory_id -> coef из уведомления
+            "sbp_backoff_until": 0,
+            "sbp_backoff_step": 0,
             "price_backoff_until": 0,
             "price_backoff_step": 0,
         }
@@ -708,6 +720,12 @@ class NativeModules:
                 and now - self._last_sras_check >= 900:
             self._last_sras_check = now
             self.check_sras(notify=True)
+        # Ставки СБП по категориям перепроверяем раз в час: они разные
+        # у игр и меняются в течение дня. Работает и при выключенном
+        # демпинге (режим уведомлений), цены при этом не трогаются.
+        if self.account is not None and now - self._last_sbp_check >= 3600:
+            self._last_sbp_check = now
+            self.refresh_sbp_rates(now=now)
         cfg = self.settings("price_optimizer")
         # Интервал задаёт Maxim в панели (минуты, можно дробный, напр. 0.5);
         # применяется сразу, без рестарта. Минимум 30 секунд.
@@ -968,52 +986,241 @@ class NativeModules:
         return text
 
     # --- демпинг / оптимизатор цен ------------------------------------------------------
-    def sbp_coefficient(self, subcategory_id: int) -> float | None:
-        """Коэффициент СБП-цены покупателя к базовой цене раздела.
+    # Ставка СБП живёт час: у игр она разная и меняется в течение дня.
+    SBP_TTL = 3600
 
-        Берётся из FunPayAPI calc() по разделу и кэшируется на сутки:
-        один запрос на раздел, а не на каждый лот. None — коэффициент
-        узнать не удалось, автоцены по такому разделу не трогаем.
-        """
-        key = str(int(subcategory_id))
-        cached = (self.state.get("sbp_coef") or {}).get(key) or {}
+    def _cached_sbp_coef(self, subcategory_id: int) -> float:
+        cached = (self.state.get("sbp_coef") or {}).get(
+            str(int(subcategory_id))) or {}
         try:
-            coef = float(cached.get("coef") or 0)
+            return float(cached.get("coef") or 0)
         except (TypeError, ValueError):
-            coef = 0.0
-        if coef > 0 and time.time() - float(cached.get("at") or 0) < 86400:
-            return coef
+            return 0.0
+
+    def _fetch_sbp_coef(self, subcategory_id: int) -> float | None:
+        """Свежая ставка СБП категории из calc(); 429 пробрасываем."""
         account = self.account
         calc = getattr(account, "calc", None)
         if not callable(calc):
-            return coef or None
+            return None
         try:
-            try:
-                from FunPayAPI.common.enums import SubCategoryTypes
-                common = SubCategoryTypes.COMMON
-            except ImportError:
-                common = "COMMON"  # тесты без FunPayAPI
-            result = calc(common, int(subcategory_id), price=1000)
-        except Exception:  # noqa: BLE001
-            logger.warning("Демпинг: calc раздела %s не удался",
-                           subcategory_id, exc_info=True)
-            return coef or None
+            from FunPayAPI.common.enums import SubCategoryTypes
+            common = SubCategoryTypes.COMMON
+        except ImportError:
+            common = "COMMON"  # тесты без FunPayAPI
+        result = calc(common, int(subcategory_id), price=1000)
         coef = sbp_coefficient_from_methods(
-            getattr(result, "methods", None),
-            1000.0) or 0.0
-        if coef > 0:
+            getattr(result, "methods", None), 1000.0)
+        if coef and coef > 0:
             with self._lock:
-                self.state.setdefault("sbp_coef", {})[key] = {
-                    "coef": coef, "at": time.time()}
+                self.state.setdefault("sbp_coef", {})[
+                    str(int(subcategory_id))] = {
+                        "coef": coef, "at": time.time()}
                 self.save_state()
             return coef
         return None
 
+    def sbp_coefficient(self, subcategory_id: int,
+                        force: bool = False) -> float | None:
+        """Коэффициент СБП-цены покупателя к базовой цене категории.
+
+        Берётся из FunPayAPI calc() по категории и кэшируется на час:
+        один запрос на категорию, а не на каждый лот. None — ставку
+        узнать не удалось, автоцены по такой категории не трогаем.
+        """
+        key = str(int(subcategory_id))
+        cached = (self.state.get("sbp_coef") or {}).get(key) or {}
+        coef = self._cached_sbp_coef(subcategory_id)
+        if not force and coef > 0 and time.time() - float(
+                cached.get("at") or 0) < self.SBP_TTL:
+            return coef
+        if time.time() < float(self.state.get("sbp_backoff_until") or 0):
+            return coef or None
+        try:
+            fresh = self._fetch_sbp_coef(subcategory_id)
+        except Exception as exc:  # noqa: BLE001
+            if "429" in str(exc):
+                self._sbp_backoff(subcategory_id)
+            else:
+                logger.warning("Демпинг: calc категории %s не удался",
+                               subcategory_id, exc_info=True)
+            return coef or None
+        return fresh or (coef or None)
+
+    def _sbp_backoff(self, subcategory_id: Any) -> float:
+        step = int(self.state.get("sbp_backoff_step") or 0) + 1
+        pause = min(3600, 300 * (2 ** (step - 1)))
+        with self._lock:
+            self.state["sbp_backoff_step"] = step
+            self.state["sbp_backoff_until"] = time.time() + pause
+            self.save_state()
+        logger.warning("Демпинг: 429 на calc категории %s, ставки СБП "
+                       "на паузе %s сек", subcategory_id, pause)
+        return pause
+
+    @staticmethod
+    def effective_min_price(rule: dict[str, Any],
+                            coef: float | None) -> float:
+        """Пол правила в СБП-цене покупателя.
+
+        Maxim указывает просто цену (min_base_price), бот сам ставит
+        мин. цену по СБП = цена * ставка категории. Без ставки или без
+        базовой цены — сохранённый min_price как раньше.
+        """
+        base = float(rule.get("min_base_price") or 0)
+        if base > 0 and coef:
+            return round(base * coef, 2)
+        return float(rule.get("min_price") or 0)
+
+    def set_rule_min_base_price(self, lot_id: Any,
+                                base_price: float) -> dict[str, Any]:
+        """Maxim ввёл просто цену: пол по СБП ставит бот по ставке."""
+        rules = self.price_rules()
+        rule = normalize_demping_rule(rules.get(str(lot_id)) or {})
+        rule["min_base_price"] = round(float(base_price), 2)
+        sub_id = rule.get("subcategory_id")
+        coef = self.sbp_coefficient(int(sub_id)) if sub_id else None
+        if coef:
+            rule["min_price"] = round(rule["min_base_price"] * coef, 2)
+        elif rule["min_base_price"] > 0 and not rule.get("min_price"):
+            # Ставка пока неизвестна: пол временно равен введённой цене,
+            # ежечасная проверка пересчитает по настоящей ставке.
+            rule["min_price"] = rule["min_base_price"]
+        rules[str(lot_id)] = rule
+        self.save_price_rules(rules)
+        return rule
+
+    def _rule_subcategory(self, lot_id: str, rule: dict[str, Any],
+                          cache: dict[str, Any]) -> int | None:
+        sub_id = rule.get("subcategory_id") or \
+            (cache.get(str(lot_id)) or {}).get("subcategory_id")
+        return int(sub_id) if sub_id else None
+
+    def refresh_sbp_rates(self, now: float | None = None) -> dict[str, int]:
+        """Ежечасная перепроверка ставок СБП по категориям правил.
+
+        Один calc на категорию с активными правилами, паузы между
+        категориями, при 429 — бэкофф и стоп. Существующие правила без
+        min_base_price мигрируют: базовая цена выводится обратным
+        пересчётом из текущего пола по СБП, эффективный пол при
+        миграции не меняется и цены лотов не двигаются. Если ставка
+        поменялась, полы по СБП пересчитываются от базовой цены;
+        в режиме уведомлений админу уходит одно уведомление на
+        категорию на новое значение ставки (дедуп), в автоценах
+        целевые цены скорректирует следующий цикл демпинга.
+        """
+        stats = {"categories": 0, "changed": 0, "migrated": 0,
+                 "notified": 0, "errors": 0}
+        now = time.time() if now is None else now
+        if self.account is None:
+            return stats
+        if now < float(self.state.get("sbp_backoff_until") or 0):
+            return stats
+        rules = self.price_rules()
+        if not rules:
+            return stats
+        cache: dict[str, Any] = {}
+        if self.engine is not None:
+            try:
+                cache = {str(lot.get("id")): lot
+                         for lot in self.engine.cached_lots()}
+            except Exception:  # noqa: BLE001
+                cache = {}
+        by_sub: dict[int, list[str]] = {}
+        for lot_id, rule in rules.items():
+            if not isinstance(rule, dict) or not rule.get("active", True):
+                continue
+            sub_id = self._rule_subcategory(str(lot_id), rule, cache)
+            if sub_id:
+                by_sub.setdefault(sub_id, []).append(str(lot_id))
+        cfg = self.settings("price_optimizer")
+        rules_dirty = False
+        for sub_id, lot_ids in sorted(by_sub.items()):
+            old_coef = self._cached_sbp_coef(sub_id) or None
+            try:
+                new_coef = self._fetch_sbp_coef(sub_id)
+            except Exception as exc:  # noqa: BLE001
+                stats["errors"] += 1
+                if "429" in str(exc):
+                    self._sbp_backoff(sub_id)
+                    break
+                logger.warning("Демпинг: calc категории %s не удался",
+                               sub_id, exc_info=True)
+                continue
+            if not new_coef:
+                stats["errors"] += 1
+                continue
+            stats["categories"] += 1
+            # Миграция: базовая цена из текущего пола по СБП. Если старая
+            # ставка известна, делим на неё — пол после пересчёта по
+            # новой ставке честно следует за ставкой; если нет, делим
+            # на новую, и эффективный пол не меняется вовсе.
+            migrate_coef = old_coef or new_coef
+            for lot_id in lot_ids:
+                rule = normalize_demping_rule(rules[lot_id])
+                if not float(rule.get("min_base_price") or 0) \
+                        and float(rule.get("min_price") or 0) > 0:
+                    rule["min_base_price"] = round(
+                        float(rule["min_price"]) / migrate_coef, 4)
+                    rules[lot_id] = rule
+                    rules_dirty = True
+                    stats["migrated"] += 1
+            changed = old_coef is not None and \
+                abs(new_coef - old_coef) > 1e-6
+            if changed:
+                stats["changed"] += 1
+                for lot_id in lot_ids:
+                    rule = normalize_demping_rule(rules[lot_id])
+                    base = float(rule.get("min_base_price") or 0)
+                    if base > 0:
+                        new_floor = round(base * new_coef, 2)
+                        if abs(new_floor - float(
+                                rule.get("min_price") or 0)) >= 0.005:
+                            rule["min_price"] = new_floor
+                            rules[lot_id] = rule
+                            rules_dirty = True
+                logger.info(
+                    "Демпинг: ставка СБП категории %s %.4f → %.4f, "
+                    "мин. цены по СБП пересчитаны для %s правил",
+                    sub_id, old_coef, new_coef, len(lot_ids))
+                notified = (self.state.get("sbp_notified") or {}).get(
+                    str(sub_id))
+                if (str(cfg.get("mode") or "notify") != "auto"
+                        and cfg.get("notify_admin", True)
+                        and (notified is None or abs(
+                            float(notified) - new_coef) > 1e-6)):
+                    with self._lock:
+                        self.state.setdefault("sbp_notified", {})[
+                            str(sub_id)] = new_coef
+                        self.save_state()
+                    stats["notified"] += 1
+                    self._notify_admin(
+                        f"📉 <b>Ставка СБП изменилась</b>: категория "
+                        f"{sub_id}: +{(old_coef - 1) * 100:.2f}% → "
+                        f"<b>+{(new_coef - 1) * 100:.2f}%</b>\n"
+                        f"Мин. цены по СБП пересчитаны автоматически "
+                        f"для {len(lot_ids)} правил от введённой цены. "
+                        f"Цены лотов в режиме уведомлений не изменены.",
+                        kind="system")
+            self._sleep(0.5)  # пауза между категориями, бережём 429
+        else:
+            with self._lock:
+                if self.state.get("sbp_backoff_step"):
+                    self.state["sbp_backoff_step"] = 0
+                    self.save_state()
+        if rules_dirty:
+            self.save_price_rules(rules)
+        if stats["categories"]:
+            logger.info("Демпинг: ставки СБП проверены %s", stats)
+        return stats
+
     def price_cycle(self) -> dict[str, int]:
         """Один цикл демпинга по логике Maxim.
 
-        Цены конкурентов из списка раздела — цены покупателя; мин/макс/шаг
-        правила тоже в цене покупателя по СБП. Базовая цена лота для
+        Цены конкурентов из списка раздела — цены покупателя; макс/шаг
+        правила в цене покупателя по СБП, мин. цена выводится из просто
+        цены Maxim (min_base_price) по текущей ставке СБП категории.
+        Базовая цена лота для
         установки = целевая цена покупателя / коэффициент СБП раздела.
         В режиме notify цены не трогаем, только уведомления о новой цели.
         Один запрос списка на раздел на цикл, паузы между разделами,
@@ -1110,7 +1317,13 @@ class NativeModules:
                 best_lot = competitors[0] if competitors[:limit] else None
                 best = float(getattr(best_lot, "price", 0)) \
                     if best_lot is not None else None
-                target = target_price(best, rule, current)
+                # Пол ведётся от просто цены Maxim и текущей ставки
+                # категории: ставка поменялась — пол пересчитан здесь
+                # и ежечасной проверкой, даже между её запусками.
+                effective = dict(rule)
+                effective["min_price"] = self.effective_min_price(
+                    rule, coef)
+                target = target_price(best, effective, current)
                 if target is None:
                     continue
                 last = (self.state.get("price_last") or {}).get(lot_id) or {}

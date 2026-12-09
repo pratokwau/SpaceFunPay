@@ -1114,9 +1114,10 @@ class PanelExtraMixin:
         interval = cfg.get("interval_minutes", 1)
         interval_label = (f"{interval:g} мин" if isinstance(interval, (int, float))
                           else f"{interval} мин")
-        items = sorted(rules.items(),
-                       key=lambda kv: (not kv[1].get("active", True),
-                                       self._demp_lot_title(kv[0], kv[1]).casefold()))
+        # Иерархия как «Мои лоты»: игра → раздел → лоты-правила.
+        games = self._demp_hierarchy(rules)
+        items = sorted(games.items(),
+                       key=lambda kv: kv[1]["name"].casefold())
         page_items, page, total = paginate(items, page, per_page=10)
         rows = [
             [(f"{'✅' if cfg.get('enabled') else '⬜'} Демпинг",
@@ -1132,11 +1133,12 @@ class PanelExtraMixin:
             [("🔄 Обновить (цикл сейчас)", "nat:price_run"),
              ("ℹ️ Инструкция", "nat:demp_help")],
         ]
-        for lot_id, rule in page_items:
-            mark = "🟢" if rule.get("active", True) else "🔴"
-            title = self._demp_lot_title(str(lot_id), rule)
-            rows.append([(f"{mark} #{lot_id} · {title[:44]}",
-                          f"nat:demp_rule:{lot_id}")])
+        for cat_key, game in page_items:
+            rows.append([(
+                f"🎮 {game['name'][:36]} · 🟢{game['active']} "
+                f"🔴{game['total'] - game['active']} · "
+                f"разделов: {len(game['sections'])}",
+                f"nat:demp_game:{cat_key}:0")])
         nav = page_nav_row("nat:demp_page", page, total)
         if nav:
             rows.append(nav)
@@ -1156,14 +1158,128 @@ class PanelExtraMixin:
             f"📦 Лоты: {active}/{len(rules)} активных\n"
             f"Состояние: {'✅ включён' if cfg.get('enabled') else '⬜ выключен'} · "
             f"Режим: {mode}\n\n"
-            "Выбери лот для настройки или добавь новый. Мин/макс цены — "
-            "цена покупателя по СБП (оплата по QR).\n"
+            "Выбери игру → раздел → лот. Мин. цена задаётся просто "
+            "ценой, пол по СБП бот ставит сам по ставке категории и "
+            "перепроверяет её раз в час.\n"
             + (f"Правил уже {len(rules)} — вручную вбивать ничего не "
                "надо, правки только точечно по лоту. Новые лоты "
                "добавляются массово, ключи и мин. цена заполняются сами."
                if rules else
                "Лоты добавляются массово в один тап: ключи и мин. цена "
                "заполняются автоматически из лота и шаблона."),
+            rows, message_id)
+
+    def _demp_hierarchy(self, rules: dict) -> dict:
+        """Правила демпинга деревом: игра → раздел → лоты.
+
+        Игра/раздел берутся из кэша своих лотов; правило, чей лот не в
+        кэше, попадает в «Без игры» / «Раздел <id>» по subcategory_id
+        из импортированных правил.
+        """
+        cache = {}
+        try:
+            cache = {str(lot.get("id")): lot
+                     for lot in self.engine.cached_lots()}
+        except Exception:  # noqa: BLE001
+            cache = {}
+        games: dict[str, dict] = {}
+        for lot_id, rule in rules.items():
+            if not isinstance(rule, dict):
+                continue
+            cached = cache.get(str(lot_id)) or {}
+            cat_id = cached.get("category_id")
+            cat_key = str(cat_id) if cat_id else "none"
+            sub_id = rule.get("subcategory_id") or \
+                cached.get("subcategory_id")
+            sub_key = str(sub_id) if sub_id else "none"
+            game = games.setdefault(cat_key, {
+                "name": cached.get("category_name") or "Без игры",
+                "sections": {}, "active": 0, "total": 0})
+            if cached.get("category_name"):
+                game["name"] = cached["category_name"]
+            section = game["sections"].setdefault(sub_key, {
+                "name": cached.get("subcategory_name")
+                        or (f"Раздел {sub_id}" if sub_id else "Без раздела"),
+                "items": [], "active": 0, "total": 0})
+            if cached.get("subcategory_name"):
+                section["name"] = cached["subcategory_name"]
+            section["items"].append((str(lot_id), rule))
+            game["total"] += 1
+            section["total"] += 1
+            if rule.get("active", True):
+                game["active"] += 1
+                section["active"] += 1
+        return games
+
+    def _show_demp_game(self, chat_id: int, cat_key: str,
+                        message_id: int | None = None,
+                        page: int = 0) -> None:
+        games = self._demp_hierarchy(self.native.price_rules())
+        game = games.get(str(cat_key))
+        if game is None:
+            self._show_demping(chat_id, message_id)
+            return
+        items = sorted(game["sections"].items(),
+                       key=lambda kv: kv[1]["name"].casefold())
+        page_items, page, total = paginate(items, page, per_page=10)
+        rows = [[(f"📂 {section['name'][:36]} · 🟢{section['active']} "
+                  f"🔴{section['total'] - section['active']} · "
+                  f"лотов: {section['total']}",
+                  f"nat:demp_section:{cat_key}:{sub_key}:0")]
+                for sub_key, section in page_items]
+        nav = page_nav_row(f"nat:demp_game:{cat_key}", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("⬅️ Назад", "nat:price")])
+        self._show(
+            chat_id,
+            f"🎮 <b>{_esc(game['name'])}</b>\n"
+            f"Правил: {game['total']} · 🟢{game['active']} "
+            f"🔴{game['total'] - game['active']} · "
+            f"разделов: {len(game['sections'])}\n\nВыбери раздел.",
+            rows, message_id)
+
+    def _show_demp_section(self, chat_id: int, cat_key: str,
+                           sub_key: str,
+                           message_id: int | None = None,
+                           page: int = 0) -> None:
+        games = self._demp_hierarchy(self.native.price_rules())
+        game = games.get(str(cat_key)) or {}
+        section = (game.get("sections") or {}).get(str(sub_key))
+        if section is None:
+            self._show_demping(chat_id, message_id)
+            return
+        items = sorted(
+            section["items"],
+            key=lambda kv: (not kv[1].get("active", True),
+                            self._demp_lot_title(kv[0], kv[1]).casefold()))
+        page_items, page, total = paginate(items, page, per_page=10)
+        rows = []
+        for lot_id, rule in page_items:
+            mark = "🟢" if rule.get("active", True) else "🔴"
+            title = self._demp_lot_title(lot_id, rule)
+            rows.append([(f"{mark} #{lot_id} · {title[:44]}",
+                          f"nat:demp_rule:{lot_id}")])
+        nav = page_nav_row(
+            f"nat:demp_section:{cat_key}:{sub_key}", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("⬅️ Назад", f"nat:demp_game:{cat_key}:0")])
+        coef_line = ""
+        if str(sub_key).isdigit():
+            coef = (self.native.state.get("sbp_coef") or {}).get(
+                str(sub_key)) or {}
+            if coef.get("coef"):
+                coef_line = (f"\nСтавка СБП категории: "
+                             f"+{(float(coef['coef']) - 1) * 100:.2f}% "
+                             f"(перепроверка раз в час)")
+        self._show(
+            chat_id,
+            f"📂 <b>{_esc(game.get('name') or '')} → "
+            f"{_esc(section['name'])}</b>\n"
+            f"Правил: {section['total']} · 🟢{section['active']} "
+            f"🔴{section['total'] - section['active']}{coef_line}"
+            "\n\nВыбери лот для настройки.",
             rows, message_id)
 
     def _show_demp_rule(self, chat_id: int, lot_id: str,
@@ -1181,7 +1297,6 @@ class PanelExtraMixin:
             last_line = (f"\nПоследняя цель: {float(last['price']):.2f} ₽"
                          + (f", конкурент {float(last['competitor']):.2f} ₽"
                             if last.get("competitor") is not None else ""))
-        coef_line = ""
         sub_id = rule.get("subcategory_id")
         if not sub_id:
             try:
@@ -1189,19 +1304,26 @@ class PanelExtraMixin:
                 sub_id = cached.get("subcategory_id")
             except Exception:  # noqa: BLE001
                 sub_id = None
+        coef = None
         if sub_id:
-            coef = (native.state.get("sbp_coef") or {}).get(str(sub_id)) or {}
-            if coef.get("coef"):
-                coef_line = (f"\nКоэффициент СБП раздела: "
-                             f"{float(coef['coef']):.4f} "
-                             f"(базовая цена = цена покупателя / коэф.)")
+            coef = (native.state.get("sbp_coef") or {}).get(
+                str(sub_id)) or {}
+            coef = float(coef["coef"]) if coef.get("coef") else None
+        base_price = float(rule.get("min_base_price") or 0)
+        floor = native.effective_min_price(rule, coef)
+        coef_line = (
+            f"\n💵 Цена: {base_price:.2f} ₽ · ставка СБП категории: "
+            + (f"+{(coef - 1) * 100:.2f}%" if coef else "ещё не проверена")
+            + f" · мин. цена по СБП: {floor:.2f} ₽"
+            "\nСтавка перепроверяется раз в час, мин. по СБП "
+            "пересчитывается сама.")
         rows = [
             [(f"🔍 Ключи: {str(rule.get('triggers') or '—')[:34]}",
               f"nat:demp_r_edit:{lot_id}:triggers")],
             [(f"🆔 ID: {lot_id}", f"nat:demp_r_edit:{lot_id}:offer_id"),
              (f"{'🟢 Активно' if rule.get('active', True) else '🔴 Выключено'}",
               f"nat:demp_r_toggle:{lot_id}")],
-            [(f"💵 Мин: {rule.get('min_price', 0)} ₽",
+            [(f"💵 Цена: {base_price:.2f} ₽ (мин СБП {floor:.2f})",
               f"nat:demp_r_edit:{lot_id}:min_price"),
              (f"💰 Макс: {rule.get('max_price', 99999)} ₽",
               f"nat:demp_r_edit:{lot_id}:max_price")],
@@ -1222,7 +1344,8 @@ class PanelExtraMixin:
             chat_id,
             f"📉 <b>Настройки лота #{_esc(lot_id)}</b>\n"
             f"{_esc(title[:90])}\n"
-            "Мин/макс — цена покупателя по СБП, ниже мин демпинг не уйдёт."
+            "Указывай просто цену — пол по СБП бот ставит сам по "
+            "ставке категории. Макс — цена покупателя по СБП."
             f"{coef_line}{last_line}\n\nВыбери параметр ниже.",
             rows, message_id)
 
@@ -1406,6 +1529,14 @@ class PanelExtraMixin:
         elif action.startswith("demp_page:"):
             self._show_demping(chat_id, message_id,
                                int(action.rsplit(":", 1)[1] or 0))
+        elif action.startswith("demp_game:"):
+            _, cat_key, page = action.split(":", 2)
+            self._show_demp_game(chat_id, cat_key, message_id,
+                                 int(page or 0))
+        elif action.startswith("demp_section:"):
+            _, cat_key, sub_key, page = action.split(":", 3)
+            self._show_demp_section(chat_id, cat_key, sub_key,
+                                    message_id, int(page or 0))
         elif action == "price_toggle":
             native.toggle("price_optimizer")
             self._show_demping(chat_id, message_id)
@@ -1436,8 +1567,9 @@ class PanelExtraMixin:
                   ("60 мин", "nat:price_interval:60")],
                  [("⬅️ Отмена", "nat:price")]])
         elif action == "demp_currency":
-            self._note(chat_id, "💱 Цены демпинга считаются в рублях: "
-                                "мин/макс — цена покупателя по СБП.")
+            self._note(chat_id, "💱 Цены демпинга в рублях: мин. цена "
+                                "задаётся просто ценой, пол по СБП бот "
+                                "считает по ставке категории.")
             self._show_demping(chat_id, message_id)
         elif action == "price_run":
             if not native.settings("price_optimizer").get("enabled"):
@@ -1455,9 +1587,12 @@ class PanelExtraMixin:
                 "1. Лоты добавляются массово (все/по игре/по разделу) или по одному — offer id, ключевые слова и мин. цена заполняются автоматически из лота и шаблона. Вручную вбивать по каждому не надо.\n"
                 "2. Ключевые слова через «|»: бот ищет в разделе лоты "
                 "конкурентов с таким описанием.\n"
-                "3. Мин/макс — цена покупателя по СБП (оплата по QR), "
-                "а не базовая цена лота. Ниже мин демпинг не опустит, "
-                "выше макс не поднимет, даже если конкурентов нет.\n"
+                "3. Мин. цена задаётся просто ценой, которую хочешь "
+                "получать: бот сам проверяет ставку СБП категории лота "
+                "и ставит пол по СБП. Ставки у игр разные и меняются, "
+                "поэтому бот перепроверяет их раз в час и сам "
+                "пересчитывает полы. Макс — цена покупателя по СБП, "
+                "выше неё бот не поднимет, даже если конкурентов нет.\n"
                 "4. Шаг — на сколько подрезаем самого дешёвого "
                 "подходящего конкурента.\n"
                 "5. Мин. рейтинг: демпим только продавцов не ниже него; "
@@ -1605,9 +1740,12 @@ class PanelExtraMixin:
                 "offer_id": ("🆔 Offer id",
                              "Пришли новый offer id лота (число). Правило "
                              "переедет на этот лот."),
-                "min_price": ("💵 Мин. цена (СБП)",
-                              "Пришли мин. цену покупателя по СБП в рублях. "
-                              "Ниже неё демпинг цену не опустит."),
+                "min_price": ("💵 Цена",
+                              "Пришли просто цену в рублях, которую хочешь "
+                              "получать. Бот сам проверит ставку СБП "
+                              "категории этого лота и поставит мин. цену "
+                              "по СБП; ставка перепроверяется раз в час, "
+                              "пол пересчитывается сам."),
                 "max_price": ("💰 Макс. цена (СБП)",
                               "Пришли макс. цену покупателя по СБП в рублях. "
                               "Выше неё бот не поднимет, даже без конкурентов."),
@@ -1618,7 +1756,9 @@ class PanelExtraMixin:
             }
             label, hint = labels.get(field, (field, "Пришли значение."))
             rule = native.price_rules().get(lot_id) or {}
-            current = lot_id if field == "offer_id" else rule.get(field, "")
+            current = lot_id if field == "offer_id" else (
+                rule.get("min_base_price") or rule.get("min_price", "")
+                if field == "min_price" else rule.get(field, ""))
             self._pending[user_id] = {
                 "action": "demp_rule_field",
                 "data": {"lot_id": lot_id, "field": field}}
@@ -2091,7 +2231,11 @@ class PanelExtraMixin:
                     self._screen(chat_id, "Нужно число не меньше нуля. "
                                           "Ещё раз или /cancel.")
                     return True
-                native.update_price_rule(lot_id, **{field: value})
+                if field == "min_price":
+                    # Maxim указывает просто цену, пол по СБП — на боте.
+                    native.set_rule_min_base_price(lot_id, value)
+                else:
+                    native.update_price_rule(lot_id, **{field: value})
             done()
             self._note(chat_id, "✅ Сохранено.")
             self._show_demp_rule(chat_id, lot_id)

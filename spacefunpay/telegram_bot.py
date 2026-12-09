@@ -22,6 +22,8 @@ from .autoresponse import AutoResponseRule
 from .config import Config
 from .delivery import DEFAULT_TEMPLATE, DeliveryRule
 from .engine import FunPayEngine, test_connection
+from .i18n import tr
+from .panel_extra import PanelExtraMixin, page_nav_row, paginate
 from .plugins import PluginManager
 from .storage import GoodsStock, StateStore
 from .updater import BotUpdater, UpdateCheck
@@ -41,6 +43,12 @@ MODULE_TITLES = {
     "greeting": "👋 Приветствие",
     "restore_lots": "♻️ Восстановление лотов",
     "deactivate_empty": "⏸ Деактивация при пустом складе",
+    "thank_you": "🙏 Благодарность после выдачи",
+    "review_reply": "⭐ Автоответ на отзыв",
+    "blacklist": "🚫 Чёрный список",
+    "low_stock": "📉 Предупреждение о низком остатке",
+    "order_confirm_reply": "✅ Ответ на подтверждение заказа",
+    "multi_delivery": "📦 Мультивыдача по количеству",
 }
 
 NOTIFICATION_TITLES = {
@@ -49,6 +57,11 @@ NOTIFICATION_TITLES = {
     "delivery": "🚀 Выдача товара",
     "raise": "⬆️ Поднятие лотов",
     "order_status": "📦 Смена статуса заказа",
+    "review": "⭐ Новые отзывы",
+    "low_stock": "📉 Низкий остаток товара",
+    "system": "🖥 Системные события",
+    "command": "🤖 Команды автоответчика",
+    "bot_start": "🪐 Запуск бота",
 }
 
 
@@ -61,7 +74,7 @@ def _slug(text: str) -> str:
     return slug[:40] or "goods"
 
 
-class TelegramPanel:
+class TelegramPanel(PanelExtraMixin):
     def __init__(
         self,
         config: Config,
@@ -71,6 +84,7 @@ class TelegramPanel:
         plugins: PluginManager | None = None,
         updater: BotUpdater | None = None,
         restart_argv: list[str] | None = None,
+        on_stop=None,
     ):
         self.config = config
         self.base_dir = Path(base_dir)
@@ -80,6 +94,7 @@ class TelegramPanel:
         self.updater = updater or BotUpdater(self.base_dir)
         # Аргументы исходного запуска для execv-перезапуска после обновления.
         self.restart_argv = restart_argv
+        self.on_stop = on_stop
         self._update_in_progress = False
         self.bot: Any = None
         self._pending: dict[int, dict[str, Any]] = {}
@@ -92,6 +107,11 @@ class TelegramPanel:
     def start(self) -> None:
         import telebot  # pyTelegramBotAPI, импорт здесь — чтобы тесты жили без него
 
+        proxy = self.config.telegram_proxy
+        if proxy:
+            from telebot import apihelper
+            apihelper.proxy = {"http": proxy, "https": proxy}
+            logger.info("Telegram API через прокси")
         self.bot = telebot.TeleBot(self.config.telegram_token, parse_mode="HTML")
         self._register_handlers()
         thread = threading.Thread(
@@ -114,12 +134,19 @@ class TelegramPanel:
                 pass
 
     # ------------------------------------------------------------- уведомления
-    def notify(self, text: str, funpay_chat_id: Any = None, kind: str | None = None) -> None:
+    def notify(self, text: str, funpay_chat_id: Any = None,
+               kind: str | None = None, order_id: Any = None) -> None:
         """Отправить уведомление во все чаты уведомлений (+кнопка «Ответить»)."""
         if self.bot is None:
             logger.info("Уведомление (Telegram ещё не запущен): %s", text)
             return
         markup = None
+        if funpay_chat_id is None and order_id:
+            from telebot import types
+
+            markup = types.InlineKeyboardMarkup()
+            markup.row(types.InlineKeyboardButton(
+                "💸 Вернуть деньги", callback_data=f"refund:{order_id}"))
         if funpay_chat_id is not None:
             from telebot import types
 
@@ -130,9 +157,20 @@ class TelegramPanel:
                 if len(self._reply_tokens) > 500:
                     self._reply_tokens.pop(next(iter(self._reply_tokens)))
             markup = types.InlineKeyboardMarkup()
-            markup.add(types.InlineKeyboardButton(
-                "✉️ Ответить покупателю", callback_data=f"reply:{token}"))
+            markup.row(
+                types.InlineKeyboardButton(
+                    "✉️ Ответить", callback_data=f"reply:{token}"),
+                types.InlineKeyboardButton(
+                    "📝 Заготовки", callback_data=f"replytpl:{token}"),
+                types.InlineKeyboardButton(
+                    "🕘 История", callback_data=f"replyhist:{token}"),
+            )
+            if order_id:
+                markup.row(types.InlineKeyboardButton(
+                    "💸 Вернуть деньги", callback_data=f"refund:{order_id}"))
         for chat_id in self.config.notification_chat_ids:
+            if not self.config.notification_enabled_for_chat(chat_id, kind):
+                continue
             try:
                 self.bot.send_message(chat_id, text, reply_markup=markup)
             except Exception:
@@ -255,16 +293,20 @@ class TelegramPanel:
         )
 
     def main_menu_rows(self) -> list[list[tuple[str, str]]]:
+        lang = self.config.language
         return [
-            [("📊 Статус", "menu:status"), ("⚙️ Модули", "menu:modules")],
-            [("🚀 Автовыдача", "menu:delivery"), ("💬 Автоответы", "menu:answers")],
-            [("🔑 FunPay", "menu:funpay"), ("🔔 Уведомления", "menu:notify")],
-            [("⬆️ Поднятие лотов", "menu:raise"), ("🧩 Плагины", "menu:plugins")],
-            [("🔄 Обновить бота", "menu:update")],
+            [(tr(lang, "status"), "menu:status"), (tr(lang, "stats"), "menu:stats")],
+            [(tr(lang, "delivery"), "menu:delivery"), (tr(lang, "answers"), "menu:answers")],
+            [(tr(lang, "lots"), "menu:lots"), (tr(lang, "raise"), "menu:raise")],
+            [(tr(lang, "templates"), "menu:templates"), (tr(lang, "modules"), "menu:modules")],
+            [(tr(lang, "funpay"), "menu:funpay"), (tr(lang, "notify"), "menu:notify")],
+            [(tr(lang, "users"), "menu:users"), (tr(lang, "blacklist"), "menu:blacklist")],
+            [(tr(lang, "plugins"), "menu:plugins"), (tr(lang, "settings"), "menu:settings")],
+            [(tr(lang, "system"), "menu:system"), (tr(lang, "update"), "menu:update")],
         ]
 
     def show_main_menu(self, chat_id: int, message_id: int | None = None) -> None:
-        self._show(chat_id, "🪐 <b>SpaceFunPay — панель управления</b>\nВыберите раздел:",
+        self._show(chat_id, tr(self.config.language, "menu_title"),
                    self.main_menu_rows(), message_id)
 
     # --------------------------------------------------------------- обработчики
@@ -310,11 +352,43 @@ class TelegramPanel:
                 message.chat.id,
                 "🪐 <b>SpaceFunPay</b>\n"
                 "/menu — панель управления (всё настраивается там)\n"
-                "/status — состояние бота\n"
+                "/status — состояние бота, /profile — баланс FunPay\n"
+                "/ban ник, /unban ник, /black_list — чёрный список\n"
+                "/logs — логи файлом, /sys — система, /about — о боте\n"
+                "/watermark текст — подпись сообщений («-» убрать)\n"
+                "/upload_chat_img, /upload_offer_img — загрузить картинку на FunPay\n"
+                "/create_backup — бэкап, /check_updates — обновления\n"
+                "/restart — перезапуск, /power_off — остановка\n"
                 "/cancel — отменить текущий ввод\n\n"
                 "На уведомление о сообщении покупателя можно ответить прямо "
                 "кнопкой «Ответить покупателю» или reply на само уведомление — "
                 "текст уйдёт покупателю в FunPay.")
+
+        @bot.message_handler(commands=[
+            "profile", "logs", "sys", "ban", "unban", "black_list",
+            "watermark", "restart", "power_off", "about",
+            "check_updates", "upload_plugin", "golden_key",
+            "upload_chat_img", "upload_offer_img", "del_logs",
+            "create_backup", "get_backup", "upload_backup", "test_lot",
+        ])
+        def _extra_commands(message: Any) -> None:
+            if not self._is_admin(message.from_user.id):
+                return
+            try:
+                self._handle_command(message)
+            except Exception:
+                logger.exception("Ошибка команды %s", message.text)
+                bot.send_message(message.chat.id, "❌ Ошибка, смотрите логи.")
+
+        @bot.message_handler(content_types=["photo"])
+        def _photo(message: Any) -> None:
+            if not self._is_admin(message.from_user.id):
+                return
+            try:
+                self._handle_photo(message)
+            except Exception:
+                logger.exception("Ошибка обработки фото")
+                bot.send_message(message.chat.id, "❌ Не удалось обработать фото.")
 
         @bot.callback_query_handler(func=lambda call: True)
         def _callback(call: Any) -> None:
@@ -331,6 +405,16 @@ class TelegramPanel:
                     bot.answer_callback_query(call.id)
                 except Exception:
                     pass
+
+        @bot.message_handler(content_types=["document"])
+        def _document(message: Any) -> None:
+            if not self._is_admin(message.from_user.id):
+                return
+            try:
+                self._handle_document(message)
+            except Exception:
+                logger.exception("Ошибка обработки документа")
+                bot.send_message(message.chat.id, "❌ Не удалось обработать файл, смотрите логи.")
 
         @bot.message_handler(content_types=["text"])
         def _text(message: Any) -> None:
@@ -354,6 +438,129 @@ class TelegramPanel:
                     self._send_reply_to_buyer(message, chat_id)
                     return
             self.show_main_menu(message.chat.id)
+
+    def _handle_command(self, message: Any) -> None:
+        chat_id = message.chat.id
+        user_id = message.from_user.id
+        parts = (message.text or "").split(maxsplit=1)
+        command = parts[0].lstrip("/").split("@")[0]
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if command == "profile":
+            def _work() -> None:
+                balance = self.engine.balance_text() or "не удалось получить"
+                self.bot.send_message(
+                    chat_id,
+                    f"👤 <b>{_esc(self.engine.username or 'FunPay не подключён')}</b>\n"
+                    f"💰 Баланс: {_esc(balance)}")
+            threading.Thread(target=_work, daemon=True).start()
+        elif command == "logs":
+            self._callback_system("sys:logs_file", chat_id, None, user_id)
+        elif command == "del_logs":
+            log_dir = self.base_dir / "logs"
+            removed = 0
+            for path in log_dir.glob("*.log*"):
+                if path.name == "spacefunpay.log":
+                    continue
+                path.unlink(missing_ok=True)
+                removed += 1
+            self.bot.send_message(chat_id, f"🧹 Удалено старых логов: {removed}")
+        elif command == "sys":
+            self._show_system(chat_id)
+        elif command in ("ban", "unban"):
+            if not arg:
+                self.bot.send_message(chat_id, f"Использование: /{command} ник_покупателя")
+                return
+            if command == "ban":
+                self.config.blacklist_add(arg)
+                self.bot.send_message(chat_id, f"🚫 {_esc(arg)} добавлен в чёрный список.")
+            else:
+                self.config.blacklist_remove(arg)
+                self.bot.send_message(chat_id, f"✅ {_esc(arg)} убран из чёрного списка.")
+        elif command == "black_list":
+            self._show_blacklist(chat_id)
+        elif command == "watermark":
+            self.config.data["watermark"] = "" if arg in ("", "-") else arg
+            self.config.save()
+            self.bot.send_message(
+                chat_id, "✍️ Подпись: " + (_esc(arg) if arg and arg != "-" else "убрана"))
+        elif command == "restart":
+            self._show(chat_id, "🔄 Перезапустить SpaceFunPay?",
+                       [[("🔄 Да, перезапустить", "sys:restart_yes"),
+                         ("⬅️ Нет", "menu:main")]])
+        elif command == "power_off":
+            self._show(chat_id,
+                       "⏻ <b>Остановить SpaceFunPay?</b>\n\nБот перестанет работать "
+                       "до ручного запуска на сервере (systemctl start spacefunpay).",
+                       [[("⏻ Да, остановить", "sys:stop_yes"),
+                         ("⬅️ Нет", "menu:main")]])
+        elif command == "about":
+            self._callback_settings("set:about", chat_id, None, user_id)
+        elif command == "check_updates":
+            self._callback_update("upd:check", chat_id, None, user_id)
+        elif command == "upload_plugin":
+            self._callback_plugins("plg:add", chat_id, None, user_id)
+        elif command == "golden_key":
+            self._show_funpay(chat_id)
+        elif command in ("upload_chat_img", "upload_offer_img"):
+            image_type = "chat" if command == "upload_chat_img" else "offer"
+            self._pending[user_id] = {"action": "upload_image",
+                                      "data": {"type": image_type}}
+            self.bot.send_message(
+                chat_id,
+                f"Пришлите фото — загружу на FunPay ({image_type}) и верну ID "
+                "для вставки $photo=ID в тексты. /cancel — отмена.")
+        elif command in ("create_backup", "get_backup"):
+            self._callback_settings("set:backup_get", chat_id, None, user_id)
+        elif command == "upload_backup":
+            self._callback_settings("set:backup_put", chat_id, None, user_id)
+        elif command == "test_lot":
+            self._show_delivery(chat_id)
+
+    def _handle_photo(self, message: Any) -> None:
+        chat_id = message.chat.id
+        user_id = message.from_user.id
+        pending = self._pending.get(user_id) or {}
+        action = pending.get("action")
+        photos = getattr(message, "photo", None) or []
+        if not photos:
+            return
+        file_id = photos[-1].file_id
+        if action == "reply_buyer":
+            funpay_chat_id = (pending.get("data") or {}).get("chat_id")
+            self._pending.pop(user_id, None)
+            def _send() -> None:
+                try:
+                    payload = self._download_file_id(file_id)
+                    image_id = self.engine.upload_image(payload, "chat")
+                    self.engine.send_image_to_buyer(funpay_chat_id, image_id)
+                    self.bot.send_message(chat_id, "✅ Фото отправлено покупателю в FunPay.")
+                except Exception as exc:
+                    self.bot.send_message(chat_id, f"❌ Фото не отправилось: {_esc(exc)}")
+            threading.Thread(target=_send, daemon=True).start()
+        elif action == "upload_image":
+            image_type = (pending.get("data") or {}).get("type", "chat")
+            self._pending.pop(user_id, None)
+            def _upload() -> None:
+                try:
+                    payload = self._download_file_id(file_id)
+                    image_id = self.engine.upload_image(payload, image_type)
+                    self.bot.send_message(
+                        chat_id,
+                        f"🖼 Картинка загружена на FunPay, ID: <code>{_esc(image_id)}</code>\n"
+                        f"Вставка в текст: <code>$photo={_esc(image_id)}</code>")
+                except Exception as exc:
+                    self.bot.send_message(chat_id, f"❌ Загрузка не удалась: {_esc(exc)}")
+            threading.Thread(target=_upload, daemon=True).start()
+        else:
+            self.bot.send_message(
+                chat_id,
+                "Фото получено, но непонятно, что с ним делать. Чтобы отправить "
+                "покупателю — нажмите «Ответить» под уведомлением и пришлите фото; "
+                "чтобы получить ID картинки — /upload_chat_img.")
+
+    def _download_file_id(self, file_id: str) -> bytes:
+        info = self.bot.get_file(file_id)
+        return self.bot.download_file(info.file_path)
 
     def _funpay_chat_from_notification(self, reply_message: Any) -> Any:
         """Достать FunPay chat_id из кнопок уведомления, на которое ответили."""
@@ -444,6 +651,78 @@ class TelegramPanel:
             self.bot.send_message(chat_id, "✉️ Напишите текст — отправлю покупателю в FunPay. /cancel — отмена.")
             return
 
+        if data.startswith(("replytpl:", "replyhist:")):
+            token = data.split(":", 1)[1]
+            funpay_chat_id = self._reply_tokens.get(token)
+            if funpay_chat_id is None:
+                self.bot.send_message(chat_id, "Это уведомление устарело.")
+                return
+            if data.startswith("replytpl:"):
+                templates_list = [str(t) for t in
+                                  self.config.data.get("reply_templates") or []]
+                if not templates_list:
+                    self.bot.send_message(
+                        chat_id, "Заготовок пока нет: /menu → 💬 Автоответы → 📝 Заготовки ответов.")
+                    return
+                rows = [[(f"📝 {text[:50]}", f"sendtpl:{token}:{i}")]
+                        for i, text in enumerate(templates_list)]
+                self._show(chat_id, "📝 Выберите заготовку — отправлю покупателю:", rows)
+            else:
+                def _hist() -> None:
+                    try:
+                        messages = self.engine.chat_history(funpay_chat_id)
+                    except Exception as exc:
+                        self.bot.send_message(chat_id, f"❌ История недоступна: {_esc(exc)}")
+                        return
+                    if not messages:
+                        self.bot.send_message(chat_id, "🕘 История чата пуста или недоступна.")
+                        return
+                    lines = []
+                    for msg in messages:
+                        author = getattr(msg, "author", "") or getattr(msg, "chat_name", "") or "?"
+                        text = getattr(msg, "text", "") or "[изображение]"
+                        lines.append(f"<b>{_esc(author)}</b>: {_esc(text)}")
+                    self.bot.send_message(chat_id, "🕘 <b>Последние сообщения чата</b>\n\n"
+                                          + "\n".join(lines))
+                threading.Thread(target=_hist, daemon=True).start()
+            return
+
+        if data.startswith("sendtpl:"):
+            _, token, idx = data.split(":", 2)
+            funpay_chat_id = self._reply_tokens.get(token)
+            templates_list = [str(t) for t in self.config.data.get("reply_templates") or []]
+            if funpay_chat_id is None or not idx.isdigit() or int(idx) >= len(templates_list):
+                self.bot.send_message(chat_id, "Заготовка или уведомление устарели.")
+                return
+            try:
+                self.engine.handler.send_to_buyer(
+                    funpay_chat_id, templates.render(templates_list[int(idx)], {}))
+                self.bot.send_message(chat_id, "✅ Заготовка отправлена покупателю.")
+            except Exception as exc:
+                self.bot.send_message(chat_id, f"❌ Не отправилось: {_esc(exc)}")
+            return
+
+        if data.startswith("refund:"):
+            order_id = data.split(":", 1)[1]
+            if order_id.endswith(":yes"):
+                real_id = order_id[:-4]
+                def _refund() -> None:
+                    try:
+                        self.engine.refund(real_id)
+                        self.bot.send_message(
+                            chat_id, f"💸 Деньги по заказу #{_esc(real_id)} возвращены покупателю.")
+                    except Exception as exc:
+                        self.bot.send_message(chat_id, f"❌ Возврат не удался: {_esc(exc)}")
+                threading.Thread(target=_refund, daemon=True).start()
+            else:
+                self._show(
+                    chat_id,
+                    f"💸 Вернуть деньги покупателю по заказу <b>#{_esc(order_id)}</b>?\n\n"
+                    "Действие необратимо.",
+                    [[("💸 Да, вернуть", f"refund:{order_id}:yes"),
+                      ("⬅️ Нет", "menu:main")]])
+            return
+
         if data == "wizard:ua_default":
             self.config.section("funpay")["user_agent"] = DEFAULT_USER_AGENT
             self.config.save()
@@ -485,12 +764,35 @@ class TelegramPanel:
         elif data.startswith("upd:"):
             self._callback_update(data, chat_id, message_id, user_id)
         elif data == "menu:plugins":
-            names = [name for name, _ in self.plugins.plugins] if self.plugins else []
-            text = ("🧩 <b>Плагины</b>\n\n" +
-                    ("\n".join(f"• {_esc(n)}" for n in names) if names
-                     else "Плагинов нет. Положите .py файл в папку plugins/ на сервере "
-                          "и перезапустите сервис. Пример — plugins/example_plugin.py."))
-            self._show(chat_id, text, [[("⬅️ Назад", "menu:main")]], message_id)
+            self._show_plugins(chat_id, message_id)
+        elif data == "menu:templates":
+            self._show_templates(chat_id, message_id)
+        elif data.startswith("tpl:"):
+            self._callback_templates(data, chat_id, message_id, user_id)
+        elif data == "menu:users":
+            self._show_users(chat_id, message_id, user_id)
+        elif data.startswith("usr:"):
+            self._callback_users(data, chat_id, message_id, user_id)
+        elif data == "menu:blacklist":
+            self._show_blacklist(chat_id, message_id)
+        elif data.startswith("blk:"):
+            self._callback_blacklist(data, chat_id, message_id, user_id)
+        elif data == "menu:settings":
+            self._show_settings(chat_id, message_id)
+        elif data.startswith("set:"):
+            self._callback_settings(data, chat_id, message_id, user_id)
+        elif data == "menu:stats":
+            self._show_stats(chat_id, message_id)
+        elif data == "menu:system":
+            self._show_system(chat_id, message_id)
+        elif data.startswith("sys:"):
+            self._callback_system(data, chat_id, message_id, user_id)
+        elif data.startswith("plg:"):
+            self._callback_plugins(data, chat_id, message_id, user_id)
+        elif data == "menu:lots":
+            self._show_lots(chat_id, message_id)
+        elif data.startswith("lot:"):
+            self._callback_lots(data, chat_id, message_id, user_id)
         elif data.startswith("funpay:"):
             self._callback_funpay(data, chat_id, message_id, user_id)
         elif data.startswith("del:"):
@@ -553,16 +855,23 @@ class TelegramPanel:
             threading.Thread(target=_work, daemon=True).start()
 
     # --- автовыдача ---------------------------------------------------------------
-    def _show_delivery(self, chat_id: int, message_id: int | None = None) -> None:
+    def _show_delivery(self, chat_id: int, message_id: int | None = None,
+                       page: int = 0) -> None:
         rules = self._delivery_rules()
+        page_rules, page, total = paginate(list(enumerate(rules)), page)
         rows: list[list[tuple[str, str]]] = []
-        for index, rule in enumerate(rules):
+        for index, rule in page_rules:
             mark = "✅" if rule.enabled else "⬜"
-            rows.append([(f"{mark} {rule.name} — на складе {self._stock(rule).count()}",
+            stock = "∞" if rule.infinite else str(self._stock(rule).count())
+            rows.append([(f"{mark} {rule.name} — на складе {stock}",
                           f"del:rule:{index}")])
+        nav = page_nav_row("del:page", page, total)
+        if nav:
+            rows.append(nav)
         rows.append([("➕ Правило по моему лоту", "del:add_lot")])
         rows.append([("➕ Правило вручную", "del:add_manual")])
-        rows.append([("✏️ Текст при пустом складе", "del:outofstock")])
+        rows.append([("✏️ Текст при пустом складе", "del:outofstock"),
+                     ("🧪 Тест автовыдачи", "del:test_info")])
         rows.append([("⬅️ Назад", "menu:main")])
         text = ("🚀 <b>Автовыдача</b>\n\n"
                 + ("Правил пока нет. Добавьте правило по вашему лоту — "
@@ -577,17 +886,33 @@ class TelegramPanel:
             self._show_delivery(chat_id, message_id)
             return
         rule = rules[index]
+        def _flag(value, global_name):
+            effective = value if value is not None else self.config.module_enabled(global_name)
+            return "✅" if effective else "⬜"
         text = (
             f"🚀 <b>{_esc(rule.name)}</b>\n\n"
             f"Состояние: {'✅ включено' if rule.enabled else '⬜ выключено'}\n"
-            f"На складе: <b>{self._stock(rule).count()}</b> ед.\n"
+            f"На складе: <b>{'∞ (без файла)' if rule.infinite else str(self._stock(rule).count()) + ' ед.'}</b>\n"
             f"Подкатегория: {rule.subcategory_id or 'любая'}\n"
-            f"Название лота содержит: {_esc(rule.description_contains or rule.description_exact or '—')}\n\n"
+            f"Название лота содержит: {_esc(rule.description_contains or rule.description_exact or '—')}\n"
+            f"Задержка выдачи: {rule.delay_seconds if rule.delay_seconds is not None else 'общая'} сек · "
+            f"порог низкого остатка: {rule.low_stock_threshold if rule.low_stock_threshold is not None else 'общий'}\n\n"
             f"<b>Шаблон сообщения:</b>\n<code>{_esc(rule.template)}</code>"
         )
         rows = [
             [("➕ Добавить товар", f"del:goods:{index}"),
-             ("✏️ Шаблон", f"del:template:{index}")],
+             ("📄 Товар файлом", f"del:goods_file:{index}")],
+            [("⬇️ Выгрузить склад", f"del:export:{index}"),
+             ("🔎 Поиск по складу", f"del:search:{index}")],
+            [("✏️ Шаблон", f"del:template:{index}"),
+             ("🏷 Переименовать", f"del:rename:{index}")],
+            [(f"{_flag(rule.multi_delivery, 'multi_delivery')} Мультивыдача", f"del:multi:{index}"),
+             (f"{'✅' if rule.infinite else '⬜'} Без файла (∞)", f"del:infinite:{index}")],
+            [(f"{_flag(rule.auto_restore, 'restore_lots')} Восстановление лота", f"del:restore:{index}"),
+             (f"{_flag(rule.auto_deactivate, 'deactivate_empty')} Деактивация пустого", f"del:deact:{index}")],
+            [("⏳ Задержка", f"del:delay:{index}"),
+             ("📉 Порог остатка", f"del:lowstock:{index}")],
+            [("🧪 Тестовая выдача", f"del:test:{index}")],
             [("⬜ Выключить" if rule.enabled else "✅ Включить", f"del:toggle:{index}"),
              ("🗑 Удалить правило", f"del:delete:{index}")],
             [("⬅️ К списку", "menu:delivery")],
@@ -656,6 +981,19 @@ class TelegramPanel:
                 "/cancel — добавить позже из панели.")
             return
 
+        if action == "page":
+            self._show_delivery(chat_id, message_id,
+                                int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0)
+            return
+
+        if action == "test_info":
+            self.bot.send_message(
+                chat_id,
+                "🧪 Тест автовыдачи: в карточке правила нажмите «Тестовая выдача» — "
+                "бот покажет точное сообщение покупателю с первым товаром склада, "
+                "ничего не списывая и никому не отправляя.")
+            return
+
         if action == "add_manual":
             self._pending[user_id] = {"action": "manual_rule_name", "data": {}}
             self.bot.send_message(chat_id, "Название правила (для себя, например «Ключи Steam»):")
@@ -707,17 +1045,89 @@ class TelegramPanel:
             del rules[index]
             self._save_delivery_rules(rules)
             self._show_delivery(chat_id, message_id)
+        elif action == "goods_file":
+            self._pending[user_id] = {"action": "goods_file",
+                                      "data": {"rule_index": index}}
+            self.bot.send_message(
+                chat_id,
+                f"Пришлите файл .txt с товаром для «{_esc(rule.name)}»: "
+                "одна строка = одна единица. /cancel — отмена.")
+        elif action == "export":
+            lines = self._stock(rule).lines()
+            self._send_document(
+                chat_id, f"goods_{index}.txt",
+                ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8"),
+                caption=f"📦 Склад «{rule.name}»: {len(lines)} ед. "
+                        "Файл содержит товар — не пересылайте посторонним.")
+        elif action == "search":
+            self._pending[user_id] = {"action": "goods_search",
+                                      "data": {"rule_index": index}}
+            self.bot.send_message(chat_id, "Что искать на складе? Пришлите часть строки товара. /cancel — отмена.")
+        elif action == "rename":
+            self._pending[user_id] = {"action": "rule_rename",
+                                      "data": {"rule_index": index}}
+            self.bot.send_message(chat_id, "Новое название правила. /cancel — отмена.")
+        elif action in ("multi", "restore", "deact", "infinite"):
+            if action == "infinite":
+                rule.infinite = not rule.infinite
+            else:
+                attr, global_name = {
+                    "multi": ("multi_delivery", "multi_delivery"),
+                    "restore": ("auto_restore", "restore_lots"),
+                    "deact": ("auto_deactivate", "deactivate_empty"),
+                }[action]
+                current = getattr(rule, attr)
+                effective = current if current is not None else self.config.module_enabled(global_name)
+                setattr(rule, attr, not effective)
+            self._save_delivery_rules(rules)
+            self._show_delivery_rule(chat_id, index, message_id)
+        elif action in ("delay", "lowstock"):
+            self._pending[user_id] = {"action": f"rule_{action}",
+                                      "data": {"rule_index": index}}
+            self.bot.send_message(
+                chat_id,
+                ("Задержка выдачи для этого правила в секундах (0 — сразу, "
+                 "«-» — общая настройка)." if action == "delay" else
+                 "Порог низкого остатка для этого правила (0 — не предупреждать, "
+                 "«-» — общий порог)") + " /cancel — отмена.")
+        elif action == "test":
+            stock = self._stock(rule)
+            goods = [] if rule.infinite else stock.peek(1)
+            if not rule.infinite and not goods:
+                self.bot.send_message(chat_id, "🧪 Склад пуст — тестовую выдачу показать не с чем.")
+                return
+            from .delivery import DeliveryService
+            service = DeliveryService(rules, self.base_dir, self.state)
+            fake_order = type("FakeOrder", (), {
+                "id": "TEST123", "title": rule.name, "description": rule.name,
+                "buyer_username": "test_buyer", "buyer_id": 0, "price": 0,
+                "sum": 0, "currency": "₽", "amount": 1,
+                "chat_id": "test", "subcategory": None,
+            })()
+            text = templates.render(
+                rule.template,
+                service.template_values(fake_order, goods, self.engine.username))
+            self.bot.send_message(
+                chat_id,
+                "🧪 <b>Тестовая выдача</b> (товар не списан, покупателю ничего не ушло):\n\n"
+                + _esc(text))
 
     # --- автоответы ---------------------------------------------------------------
-    def _show_answers(self, chat_id: int, message_id: int | None = None) -> None:
+    def _show_answers(self, chat_id: int, message_id: int | None = None,
+                      page: int = 0) -> None:
         rules = self._answer_rules()
         greeting_on = self.config.module_enabled("greeting")
+        page_rules, page, total = paginate(list(enumerate(rules)), page)
         rows: list[list[tuple[str, str]]] = []
-        for index, rule in enumerate(rules):
+        for index, rule in page_rules:
             mark = "✅" if rule.enabled else "⬜"
             mode = "точно" if rule.mode == "exact" else "содержит"
             rows.append([(f"{mark} «{rule.trigger}» ({mode})", f"ans:rule:{index}")])
-        rows.append([("➕ Добавить автоответ", "ans:add")])
+        nav = page_nav_row("ans:page", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("➕ Добавить автоответ", "ans:add"),
+                     ("📝 Заготовки ответов", "ans:tpl_list")])
         rows.append([(f"{'✅' if greeting_on else '⬜'} Приветствие нового чата",
                       "ans:greeting_toggle"),
                      ("✏️ Текст приветствия", "ans:greeting_text")])
@@ -762,18 +1172,83 @@ class TelegramPanel:
                 "(переменные: $username, $seller). /cancel — отмена.")
             return
 
+        if action == "page":
+            self._show_answers(chat_id, message_id,
+                               int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0)
+            return
+        if action == "tpl_list":
+            self._show_reply_templates(chat_id, message_id)
+            return
+        if action == "tpl_add":
+            self._pending[user_id] = {"action": "reply_template_add", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Пришлите текст заготовки ответа. Переменная $username подставится "
+                "при отправке. /cancel — отмена.")
+            return
+        if action in ("tpl_del", "tpl_del_yes"):
+            templates_list = [str(t) for t in self.config.data.get("reply_templates") or []]
+            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            if not (0 <= idx < len(templates_list)):
+                self._show_reply_templates(chat_id, message_id)
+                return
+            if action == "tpl_del":
+                self._show(chat_id,
+                           f"Удалить заготовку?\n\n<code>{_esc(templates_list[idx])}</code>",
+                           [[("🗑 Да, удалить", f"ans:tpl_del_yes:{idx}"),
+                             ("⬅️ Нет", "ans:tpl_list")]], message_id)
+            else:
+                del templates_list[idx]
+                self.config.data["reply_templates"] = templates_list
+                self.config.save()
+                self._show_reply_templates(chat_id, message_id)
+            return
+
         index = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
         if not (0 <= index < len(rules)):
             self._show_answers(chat_id, message_id)
             return
         rule = rules[index]
+        if action in ("edit_trigger", "edit_response", "notify_text", "cooldown"):
+            self._pending[user_id] = {"action": f"ans_{action}",
+                                      "data": {"rule_index": index}}
+            prompts = {
+                "edit_trigger": "Новая фраза-триггер (сет через «|»: привет|здравствуйте).",
+                "edit_response": "Новый текст автоответа. Переменные: $username, $message_text, $seller, $date.",
+                "notify_text": "Текст уведомления вам о срабатывании команды («-» — стандартный). Переменные: $username, $message_text.",
+                "cooldown": "Кулдаун этого правила в одном чате, секунды (0 — общий).",
+            }
+            self.bot.send_message(chat_id, prompts[action] + " /cancel — отмена.")
+            return
+        if action == "mode_toggle":
+            rule.mode = "contains" if rule.mode == "exact" else "exact"
+            self._save_answer_rules(rules)
+            self._callback_answers(f"ans:rule:{index}", chat_id, message_id, user_id)
+            return
+        if action == "notify_toggle":
+            rule.notify = not rule.notify
+            self._save_answer_rules(rules)
+            self._callback_answers(f"ans:rule:{index}", chat_id, message_id, user_id)
+            return
+        if action == "only_first":
+            rule.only_first = not rule.only_first
+            self._save_answer_rules(rules)
+            self._callback_answers(f"ans:rule:{index}", chat_id, message_id, user_id)
+            return
         if action == "rule":
             self._show(
                 chat_id,
                 f"💬 <b>«{_esc(rule.trigger)}»</b> "
                 f"({'точное совпадение' if rule.mode == 'exact' else 'содержит фразу'})\n\n"
                 f"Ответ:\n<code>{_esc(rule.response)}</code>",
-                [[("⬜ Выключить" if rule.enabled else "✅ Включить", f"ans:toggle:{index}"),
+                [[("✏️ Фраза", f"ans:edit_trigger:{index}"),
+                  ("✏️ Ответ", f"ans:edit_response:{index}")],
+                 [(f"Режим: {'точно' if rule.mode == 'exact' else 'содержит'}", f"ans:mode_toggle:{index}"),
+                  (f"{'✅' if rule.notify else '⬜'} Уведомлять", f"ans:notify_toggle:{index}")],
+                 [("✏️ Текст уведомления", f"ans:notify_text:{index}"),
+                  (f"{'✅' if rule.only_first else '⬜'} Только первое", f"ans:only_first:{index}")],
+                 [("⏱ Кулдаун", f"ans:cooldown:{index}")],
+                 [("⬜ Выключить" if rule.enabled else "✅ Включить", f"ans:toggle:{index}"),
                   ("🗑 Удалить", f"ans:delete:{index}")],
                  [("⬅️ К списку", "menu:answers")]],
                 message_id)
@@ -786,6 +1261,23 @@ class TelegramPanel:
             self._save_answer_rules(rules)
             self._show_answers(chat_id, message_id)
 
+    def _show_reply_templates(self, chat_id: int,
+                              message_id: int | None = None) -> None:
+        templates_list = [str(t) for t in self.config.data.get("reply_templates") or []]
+        rows = []
+        for i, text in enumerate(templates_list):
+            rows.append([(f"📝 {text[:50]}", f"ans:tpl_del:{i}")])
+        rows.append([("➕ Добавить заготовку", "ans:tpl_add")])
+        rows.append([("⬅️ К автоответам", "menu:answers")])
+        self._show(
+            chat_id,
+            "📝 <b>Заготовки ответов</b>\n\n"
+            "Готовые тексты, которые можно отправить покупателю кнопкой "
+            "«Заготовки» под уведомлением о сообщении. Нажмите заготовку, "
+            "чтобы удалить её.\n\n"
+            + ("Заготовок пока нет." if not templates_list else f"Заготовок: {len(templates_list)}"),
+            rows, message_id)
+
     # --- уведомления ----------------------------------------------------------------
     def _show_notify(self, chat_id: int, message_id: int | None = None) -> None:
         rows = [[(f"{'✅' if self.config.notification_enabled(name) else '⬜'} {title}",
@@ -794,7 +1286,8 @@ class TelegramPanel:
         rows.append([("➕ Добавить этот чат", "ntf:add_this"),
                      ("➕ Добавить чат по ID", "ntf:add_chat")])
         for target in chats:
-            rows.append([(f"🗑 Убрать чат {target}", f"ntf:del_chat:{target}")])
+            rows.append([(f"⚙️ Типы для чата {target}", f"ntf:chat:{target}"),
+                         (f"🗑 Убрать чат {target}", f"ntf:del_chat:{target}")])
         rows.append([("⬅️ Назад", "menu:main")])
         text = ("🔔 <b>Уведомления</b>\n\n"
                 f"Чаты уведомлений: {_esc(', '.join(str(c) for c in chats) or 'личка админов')}\n"
@@ -813,6 +1306,23 @@ class TelegramPanel:
             notifications[name] = not bool(notifications.get(name, True))
             self.config.save()
             self._show_notify(chat_id, message_id)
+        elif action in ("chat", "ctoggle"):
+            target = parts[2]
+            per_chat_all = self.config.data.setdefault("notification_chats", {})
+            per_chat = per_chat_all.setdefault(str(target), {})
+            if action == "ctoggle":
+                name = parts[3]
+                current = per_chat.get(name, self.config.notification_enabled(name))
+                per_chat[name] = not bool(current)
+                self.config.save()
+            rows = [[(f"{'✅' if self.config.notification_enabled_for_chat(target, name) else '⬜'} {title}",
+                      f"ntf:ctoggle:{target}:{name}")]
+                    for name, title in NOTIFICATION_TITLES.items()]
+            rows.append([("⬅️ К уведомлениям", "menu:notify")])
+            self._show(chat_id,
+                       f"🔔 <b>Типы уведомлений для чата {target}</b>\n\n"
+                       "Настройки этого чата поверх общих.",
+                       rows, message_id)
         elif action == "add_this":
             if chat_id not in chats:
                 chats.append(chat_id)
@@ -840,7 +1350,8 @@ class TelegramPanel:
             "бот подождёт столько, сколько скажет FunPay."
         )
         rows = [
-            [("⬆️ Поднять сейчас", "raise:now")],
+            [("⬆️ Поднять сейчас", "raise:now"),
+             ("🔄 Обновить категории", "raise:refresh")],
             [("⏱ Интервал проверки", "raise:check"),
              ("⏱ Мин. интервал поднятия", "raise:min")],
             [("⬅️ Назад", "menu:main")],
@@ -986,6 +1497,8 @@ class TelegramPanel:
 
     # ------------------------------------------------------------------ текстовый ввод
     def _handle_pending(self, message: Any, pending: dict[str, Any]) -> None:
+        if self._handle_pending_extra(message, pending):
+            return
         action = pending.get("action")
         data = pending.get("data") or {}
         text = (message.text or "").strip()

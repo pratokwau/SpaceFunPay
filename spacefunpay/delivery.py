@@ -40,6 +40,12 @@ class DeliveryRule:
     description_exact: str | None = None
     lot_id: int | None = None  # для восстановления/деактивации лота, не для матчинга
     enabled: bool = True
+    delay_seconds: int | None = None        # задержка выдачи (None = общая настройка)
+    low_stock_threshold: int | None = None  # порог предупреждения (None = общий)
+    multi_delivery: bool | None = None      # мультивыдача (None = глобальный модуль)
+    auto_restore: bool | None = None        # восстановление лота (None = глобально)
+    auto_deactivate: bool | None = None     # деактивация при пустом складе (None = глобально)
+    infinite: bool = False                  # выдача без файла: только текст, остаток ∞
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "DeliveryRule":
@@ -60,6 +66,15 @@ class DeliveryRule:
                                if data.get("description_exact") else None),
             lot_id=_int_or_none(data.get("lot_id")),
             enabled=bool(data.get("enabled", True)),
+            delay_seconds=_int_or_none(data.get("delay_seconds")),
+            low_stock_threshold=_int_or_none(data.get("low_stock_threshold")),
+            multi_delivery=(None if data.get("multi_delivery") is None
+                            else bool(data.get("multi_delivery"))),
+            auto_restore=(None if data.get("auto_restore") is None
+                          else bool(data.get("auto_restore"))),
+            auto_deactivate=(None if data.get("auto_deactivate") is None
+                             else bool(data.get("auto_deactivate"))),
+            infinite=bool(data.get("infinite", False)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -72,6 +87,12 @@ class DeliveryRule:
             "goods_file": self.goods_file,
             "template": self.template,
             "enabled": self.enabled,
+            "delay_seconds": self.delay_seconds,
+            "low_stock_threshold": self.low_stock_threshold,
+            "multi_delivery": self.multi_delivery,
+            "auto_restore": self.auto_restore,
+            "auto_deactivate": self.auto_deactivate,
+            "infinite": self.infinite,
         }
 
     def matches(self, order: Any) -> bool:
@@ -127,7 +148,9 @@ class DeliveryService:
         base_dir: str | Path,
         state: StateStore,
         out_of_stock_template: str = "",
+        multi_delivery: bool = True,
     ):
+        self.multi_delivery = multi_delivery
         self.rules = rules
         self.base_dir = Path(base_dir)
         self.state = state
@@ -173,7 +196,24 @@ class DeliveryService:
             return DeliveryResult(status="no_rule")
 
         amount = max(1, int(getattr(order, "amount", 1) or 1))
+        multi = rule.multi_delivery if rule.multi_delivery is not None else self.multi_delivery
+        if not multi:
+            amount = 1
         stock = self.stock_for(rule)
+        if rule.infinite:
+            goods = []
+            text = templates.render(rule.template, self.template_values(order, goods, seller))
+            try:
+                send_message(order.chat_id, text)
+            except Exception:
+                logger.exception("Бесконечная выдача не ушла, заказ %s", order_id)
+                return DeliveryResult(status="send_failed", rule=rule,
+                                      message_text=text, remaining=None)
+            if order_id:
+                self.state.mark_delivered(order_id)
+            self.state.bump("deliveries")
+            return DeliveryResult(status="delivered", rule=rule, goods=goods,
+                                  message_text=text, remaining=None)
         goods = stock.take(amount)
         if not goods:
             # Товара не хватило: покупателю — честное сообщение (если задано),

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,31 @@ class GoodsStock:
             self._write_lines(cleaned + self._read_lines())
 
 
+    def lines(self) -> list[str]:
+        """Все строки склада (для выгрузки/поиска в панели)."""
+        with self._lock:
+            return self._read_lines()
+
+    def remove_at(self, index: int) -> str | None:
+        """Удалить строку склада по индексу. Возвращает удалённую строку."""
+        with self._lock:
+            lines = self._read_lines()
+            if not (0 <= index < len(lines)):
+                return None
+            removed = lines.pop(index)
+            self._write_lines(lines)
+            return removed
+
+    def find(self, query: str) -> list[tuple[int, str]]:
+        """Поиск по складу: (индекс, строка), подстрока без учёта регистра."""
+        needle = str(query).strip().casefold()
+        if not needle:
+            return []
+        with self._lock:
+            return [(i, line) for i, line in enumerate(self._read_lines())
+                    if needle in line.casefold()]
+
+
 class StateStore:
     """Служебное состояние бота в одном JSON-файле."""
 
@@ -94,6 +120,11 @@ class StateStore:
             "delivered_orders": [],   # ID заказов, которым товар уже выдан
             "greeted_chats": [],      # чаты, где уже здоровались
             "stats": {"orders": 0, "deliveries": 0, "messages": 0, "raises": 0},
+            "sales": [],            # журнал продаж для статистики по периодам
+            "cooldowns": {},        # чат -> время последнего автоответа
+            "low_stock_warned": {}, # правило -> остаток, о котором уже предупреждали
+            "seen_reviews": [],     # ID отзывов, о которых уже уведомляли
+            "started_at": None,     # первый запуск (для аптайма/статистики)
         }
         if self.path.exists():
             try:
@@ -131,13 +162,31 @@ class StateStore:
         with self._lock:
             return str(chat_id) in self._data["greeted_chats"]
 
-    def mark_greeted(self, chat_id: object) -> None:
+    def mark_greeted(self, chat_id: object, ts: float | None = None) -> None:
         with self._lock:
             chats = self._data["greeted_chats"]
             if str(chat_id) not in chats:
                 chats.append(str(chat_id))
                 del chats[:-5000]
-                self._save_locked()
+            greeted_at = self._data.setdefault("greeted_at", {})
+            greeted_at[str(chat_id)] = float(ts if ts is not None else time.time())
+            self._save_locked()
+
+    def greeting_due(self, chat_id: object, cooldown_days: float = 2,
+                     only_new_chats: bool = True,
+                     now: float | None = None) -> bool:
+        """Пора ли здороваться: новый чат или кулдаун в днях истёк."""
+        now = time.time() if now is None else now
+        with self._lock:
+            seen = str(chat_id) in self._data.get("greeted_chats", [])
+            last = float((self._data.get("greeted_at") or {}).get(str(chat_id)) or 0)
+        if not seen:
+            return True
+        if only_new_chats:
+            return False
+        if cooldown_days <= 0:
+            return True
+        return now - last >= cooldown_days * 86400
 
     # --- счётчики --------------------------------------------------------------
     def bump(self, name: str, amount: int = 1) -> int:
@@ -151,3 +200,118 @@ class StateStore:
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {str(k): int(v) for k, v in self._data.get("stats", {}).items()}
+    # --- журнал продаж и статистика по периодам --------------------------------
+    def record_sale(self, order_id: Any, price: Any, currency: str = "",
+                    title: str = "", buyer: str = "", status: str = "",
+                    ts: float | None = None) -> None:
+        """Записать продажу в журнал (один заказ — одна запись, статус обновляется)."""
+        try:
+            amount = float(price or 0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        with self._lock:
+            sales = self._data.setdefault("sales", [])
+            for record in sales:
+                if str(record.get("order_id")) == str(order_id):
+                    if status:
+                        record["status"] = status
+                    self._save_locked()
+                    return
+            sales.append({
+                "order_id": str(order_id),
+                "ts": float(ts if ts is not None else time.time()),
+                "price": amount,
+                "currency": str(currency or ""),
+                "title": str(title or ""),
+                "buyer": str(buyer or ""),
+                "status": str(status or ""),
+            })
+            del sales[:-10000]
+            self._save_locked()
+
+    def sales_since(self, since_ts: float) -> dict[str, Any]:
+        """Сводка продаж с момента since_ts: число заказов и выручка по валютам.
+
+        Возвраты (REFUNDED) в выручку не входят.
+        """
+        with self._lock:
+            records = [r for r in self._data.get("sales", [])
+                       if float(r.get("ts") or 0) >= since_ts
+                       and str(r.get("status") or "").upper() != "REFUNDED"]
+        by_currency: dict[str, float] = {}
+        for record in records:
+            currency = str(record.get("currency") or "₽")
+            by_currency[currency] = by_currency.get(currency, 0.0) + float(record.get("price") or 0)
+        return {"orders": len(records), "revenue": by_currency}
+
+    # --- кулдауны автоответчика ---------------------------------------------------
+    def cooldown_left(self, chat_id: Any, cooldown_seconds: float,
+                      now: float | None = None) -> float:
+        if cooldown_seconds <= 0:
+            return 0.0
+        now = time.time() if now is None else now
+        with self._lock:
+            last = float((self._data.get("cooldowns") or {}).get(str(chat_id)) or 0)
+        return max(0.0, last + cooldown_seconds - now)
+
+    def mark_cooldown(self, chat_id: Any, now: float | None = None) -> None:
+        with self._lock:
+            cooldowns = self._data.setdefault("cooldowns", {})
+            cooldowns[str(chat_id)] = float(now if now is not None else time.time())
+            if len(cooldowns) > 5000:  # чистим самые старые
+                for key in sorted(cooldowns, key=cooldowns.get)[:-5000]:
+                    del cooldowns[key]
+            self._save_locked()
+
+    # --- предупреждения о низком остатке --------------------------------------------
+    def low_stock_should_warn(self, rule_key: str, remaining: int,
+                              threshold: int) -> bool:
+        """Предупреждать один раз при падении остатка до порога и ниже;
+        после пополнения выше порога предупреждение снова вооружено."""
+        with self._lock:
+            warned = self._data.setdefault("low_stock_warned", {})
+            if remaining > threshold:
+                if rule_key in warned:
+                    del warned[rule_key]
+                    self._save_locked()
+                return False
+            if warned.get(rule_key) == remaining:
+                return False
+            warned[rule_key] = remaining
+            self._save_locked()
+            return True
+
+    # --- подтверждение заказа (ответ покупателю один раз) -------------------------
+    def is_order_confirmed(self, order_id: object) -> bool:
+        with self._lock:
+            return str(order_id) in self._data.get("confirmed_orders", [])
+
+    def mark_order_confirmed(self, order_id: object) -> None:
+        with self._lock:
+            orders = self._data.setdefault("confirmed_orders", [])
+            if str(order_id) not in orders:
+                orders.append(str(order_id))
+                del orders[:-5000]
+                self._save_locked()
+
+    # --- отзывы ------------------------------------------------------------------------
+    def is_review_seen(self, review_id: Any) -> bool:
+        with self._lock:
+            return str(review_id) in self._data.get("seen_reviews", [])
+
+    def mark_review_seen(self, review_id: Any) -> None:
+        with self._lock:
+            seen = self._data.setdefault("seen_reviews", [])
+            if str(review_id) not in seen:
+                seen.append(str(review_id))
+                del seen[:-5000]
+                self._save_locked()
+
+    # --- аптайм --------------------------------------------------------------------------
+    def mark_started(self, ts: float | None = None) -> float:
+        with self._lock:
+            if not self._data.get("started_at"):
+                self._data["started_at"] = float(ts if ts is not None else time.time())
+                self._save_locked()
+            return float(self._data["started_at"])
+

@@ -1,0 +1,1077 @@
+"""Дополнительные разделы Telegram-панели SpaceFunPay (1.2.0).
+
+Шаблоны, пользователи, чёрный список, настройки/конфиг, статистика,
+система и логи, плагины, лоты. Вынесено из telegram_bot.py, чтобы файлы
+оставались читаемыми; класс подмешивается в TelegramPanel.
+"""
+from __future__ import annotations
+
+import html
+import io
+import json
+import re
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timedelta
+from typing import Any
+
+from . import __version__, system_info as sysinfo, templates
+from .i18n import tr
+
+logger = logging.getLogger("spacefunpay.telegram")
+
+TEMPLATE_TITLES = {
+    "greeting": "👋 Приветствие нового чата",
+    "delivery": "🚀 Выдача товара (шаблон по умолчанию)",
+    "out_of_stock": "📭 Товар закончился",
+    "thank_you": "🙏 Благодарность после выдачи",
+    "review_reply": "⭐ Ответ на отзыв",
+}
+
+PAGE_SIZE = 8
+
+
+def _esc(value: Any) -> str:
+    return html.escape(str(value))
+
+
+def paginate(items: list, page: int, per_page: int = PAGE_SIZE):
+    """(срез страницы, номер страницы, всего страниц)."""
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    page = min(max(0, page), total_pages - 1)
+    start = page * per_page
+    return items[start:start + per_page], page, total_pages
+
+
+def page_nav_row(prefix: str, page: int, total_pages: int):
+    """Строка навигации по страницам или None, если страница одна."""
+    if total_pages <= 1:
+        return None
+    row = []
+    if page > 0:
+        row.append(("⬅️", f"{prefix}:{page - 1}"))
+    row.append((f"{page + 1}/{total_pages}", f"{prefix}:{page}"))
+    if page < total_pages - 1:
+        row.append(("➡️", f"{prefix}:{page + 1}"))
+    return row
+
+
+class PanelExtraMixin:
+    """Экраны панели 1.2.0. Требует атрибутов TelegramPanel."""
+
+    # --- общее ------------------------------------------------------------------
+    def _lang(self) -> str:
+        return self.config.language
+
+    def _back_row(self, target: str = "menu:main"):
+        return [(tr(self._lang(), "back"), target)]
+
+    def _send_document(self, chat_id: int, filename: str, data: bytes,
+                       caption: str = "") -> None:
+        buffer = io.BytesIO(data)
+        buffer.name = filename
+        self.bot.send_document(chat_id, buffer, caption=caption or None)
+
+    def _download_document(self, message: Any) -> tuple[str, bytes]:
+        document = message.document
+        file_info = self.bot.get_file(document.file_id)
+        data = self.bot.download_file(file_info.file_path)
+        return str(getattr(document, "file_name", "") or "file"), bytes(data)
+
+    # --- шаблоны ------------------------------------------------------------------
+    def _show_templates(self, chat_id: int, message_id: int | None = None) -> None:
+        rows = [[(title, f"tpl:edit:{name}")] for name, title in TEMPLATE_TITLES.items()]
+        rows.append(self._back_row())
+        self._show(
+            chat_id,
+            "✏️ <b>Шаблоны сообщений</b>\n\n"
+            "Нажмите шаблон, чтобы посмотреть и изменить. Переменные: "
+            "$username, $order_id, $lot_name, $subcategory, $price, $amount, "
+            "$goods, $chat_id, $seller, $date, $buyer_id, $currency, "
+            "$rating, $review_text.",
+            rows, message_id)
+
+    def _callback_templates(self, data: str, chat_id: int, message_id: int,
+                            user_id: int) -> None:
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        name = parts[2] if len(parts) > 2 else ""
+        if name not in TEMPLATE_TITLES:
+            self._show_templates(chat_id, message_id)
+            return
+        if action == "edit":
+            current = self.config.template(name)
+            preview = templates.render(current, {
+                "username": "Покупатель", "order_id": "ABC123",
+                "lot_name": "Пример лота", "goods": "TEST-KEY-0000",
+                "price": "199", "amount": 1, "rating": 5,
+                "review_text": "Всё супер!", "seller": self.engine.username,
+                "subcategory": "Ключи", "currency": "₽", "buyer_id": 555,
+                "chat_id": "users-555-777",
+            })
+            self._show(
+                chat_id,
+                f"{TEMPLATE_TITLES[name]}\n\n<b>Сейчас:</b>\n<code>{_esc(current)}</code>\n\n"
+                f"<b>Пример:</b>\n{_esc(preview)}",
+                [[("✏️ Изменить", f"tpl:set:{name}")],
+                 [("⬅️ К шаблонам", "menu:templates")]],
+                message_id)
+        elif action == "set":
+            self._pending[user_id] = {"action": "set_template_event",
+                                      "data": {"name": name}}
+            self.bot.send_message(
+                chat_id,
+                f"Пришлите новый текст шаблона «{TEMPLATE_TITLES[name]}». "
+                "Переменные вида $username подставятся автоматически. "
+                "/cancel — отмена.")
+
+    # --- пользователи (админы панели) ----------------------------------------------
+    def _show_users(self, chat_id: int, message_id: int | None = None,
+                    user_id: int | None = None, page: int = 0) -> None:
+        admins, page, total = paginate(self.config.admin_ids, page)
+        rows = []
+        for admin_id in admins:
+            mark = " (вы)" if user_id is not None and admin_id == user_id else ""
+            rows.append([(f"👤 {admin_id}{mark}", f"usr:info:{admin_id}")])
+        nav = page_nav_row("usr:page", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("➕ Добавить админа", "usr:add")])
+        rows.append(self._back_row())
+        self._show(
+            chat_id,
+            "👥 <b>Пользователи панели</b>\n\n"
+            "Эти Telegram ID имеют полный доступ к панели. "
+            "Нажмите на пользователя, чтобы удалить его "
+            "(последнего админа и самого себя удалить нельзя).",
+            rows, message_id)
+
+    def _callback_users(self, data: str, chat_id: int, message_id: int,
+                        user_id: int) -> None:
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "toggle":
+            key = parts[2]
+            section = self.config.section("blacklist")
+            section[key] = not bool(section.get(key))
+            self.config.save()
+            self._show_blacklist(chat_id, message_id)
+        elif action == "add":
+            self._pending[user_id] = {"action": "add_admin", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Пришлите числовой Telegram ID нового админа "
+                "(узнать можно у @userinfobot). /cancel — отмена.")
+            return
+        target = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else None
+        if target is None:
+            self._show_users(chat_id, message_id, user_id)
+            return
+        if action == "info":
+            self._show(chat_id, f"👤 Админ <code>{target}</code>",
+                       [[("🗑 Удалить из админов", f"usr:del:{target}")],
+                        [("⬅️ К списку", "menu:users")]], message_id)
+        elif action == "del":
+            self._show(chat_id,
+                       f"Удалить {target} из админов? Доступ к панели у него пропадёт сразу.",
+                       [[("🗑 Да, удалить", f"usr:del_yes:{target}"),
+                         ("⬅️ Нет", "menu:users")]], message_id)
+        elif action == "del_yes":
+            ok, message = self.config.remove_admin(target, actor_id=user_id)
+            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+            self._show_users(chat_id, message_id, user_id)
+
+    # --- чёрный список -----------------------------------------------------------------
+    def _blacklist_entries(self) -> list[str]:
+        blacklist = self.config.section("blacklist")
+        entries = [str(n) for n in blacklist.get("usernames") or []]
+        entries += [str(i) for i in blacklist.get("user_ids") or []]
+        return entries
+
+    def _show_blacklist(self, chat_id: int, message_id: int | None = None,
+                        page: int = 0) -> None:
+        entries = self._blacklist_entries()
+        page_items, page, total = paginate(entries, page)
+        rows = []
+        offset = page * PAGE_SIZE
+        for i, entry in enumerate(page_items):
+            rows.append([(f"🚫 {entry}", f"blk:del:{offset + i}")])
+        nav = page_nav_row("blk:page", page, total)
+        if nav:
+            rows.append(nav)
+        enabled = self.config.module_enabled("blacklist")
+        rows.append([("➕ Добавить", "blk:add"),
+                     (f"{'✅' if enabled else '⬜'} Модуль чёрного списка", "blk:toggle")])
+        rows.append(self._back_row())
+        self._show(
+            chat_id,
+            "🚫 <b>Чёрный список покупателей</b>\n\n"
+            "Покупателям из списка бот не отвечает автоответами и не выдаёт "
+            "товар автоматически (уведомление вам придёт). "
+            "Нажмите запись, чтобы убрать её.\n\n"
+            + ("Список пуст." if not entries else f"Записей: {len(entries)}"),
+            rows, message_id)
+
+    def _callback_blacklist(self, data: str, chat_id: int, message_id: int,
+                            user_id: int) -> None:
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "toggle":
+            key = parts[2]
+            section = self.config.section("blacklist")
+            section[key] = not bool(section.get(key))
+            self.config.save()
+            self._show_blacklist(chat_id, message_id)
+        elif action == "add":
+            self._pending[user_id] = {"action": "blacklist_add", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Пришлите ник покупателя на FunPay или его числовой ID. /cancel — отмена.")
+        elif action == "pin":
+            pinned = [str(x) for x in self.config.section("plugins").get("pinned") or []]
+            if stem in pinned:
+                pinned.remove(stem)
+            else:
+                pinned.append(stem)
+            self.config.section("plugins")["pinned"] = pinned
+            self.config.save()
+            self._show_plugin(chat_id, stem, message_id)
+        elif action == "toggle":
+            self.config.set_module("blacklist",
+                                   not self.config.module_enabled("blacklist"))
+            self._show_blacklist(chat_id, message_id)
+        elif action == "page":
+            self._show_blacklist(chat_id, message_id,
+                                 int(parts[2]) if len(parts) > 2 else 0)
+        elif action in ("del", "del_yes"):
+            entries = self._blacklist_entries()
+            index = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            if not (0 <= index < len(entries)):
+                self._show_blacklist(chat_id, message_id)
+                return
+            entry = entries[index]
+            if action == "del":
+                self._show(chat_id, f"Убрать «{_esc(entry)}» из чёрного списка?",
+                           [[("🗑 Да, убрать", f"blk:del_yes:{index}"),
+                             ("⬅️ Нет", "menu:blacklist")]], message_id)
+            else:
+                ok, message = self.config.blacklist_remove(entry)
+                self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+                self._show_blacklist(chat_id, message_id)
+
+    # --- настройки и конфиг ---------------------------------------------------------------
+    def _show_settings(self, chat_id: int, message_id: int | None = None) -> None:
+        delivery = self.config.section("delivery")
+        answers = self.config.section("auto_response")
+        proxy = self.config.telegram_proxy
+        text = (
+            "🛠 <b>Настройки</b>\n\n"
+            f"Язык панели: {'русский' if self._lang() == 'ru' else 'English'}\n"
+            f"Локаль FunPay: {self.config.locale}\n"
+            f"Задержка запросов к FunPay: {self.config.requests_delay:g} сек\n"
+            f"Прокси Telegram: {_esc(proxy or 'нет')}\n"
+            f"Задержка автовыдачи: {delivery.get('delay_seconds', 0)} сек\n"
+            f"Порог низкого остатка: {delivery.get('low_stock_threshold', 3)} ед.\n"
+            f"Кулдаун автоответов: {answers.get('cooldown_seconds', 0)} сек\n"
+            f"Автоответ только на первое сообщение: "
+            f"{'да' if answers.get('only_first_message') else 'нет'}\n"
+            f"Подпись сообщений: {_esc(self.config.data.get('watermark') or 'нет')}"
+        )
+        rows = [
+            [("🌐 Язык панели", "set:lang"), ("🌍 Локаль FunPay", "set:locale")],
+            [("⏱ Задержка запросов", "set:req_delay"),
+             ("🧦 Прокси Telegram", "set:tgproxy")],
+            [("⏳ Задержка автовыдачи", "set:delivery_delay"),
+             ("📉 Порог низкого остатка", "set:low_stock")],
+            [("💬 Кулдаун автоответов", "set:cooldown"),
+             ("1️⃣ Только первое сообщение", "set:only_first")],
+            [("✍️ Подпись сообщений", "set:watermark"),
+             ("👋 Приветствие", "set:greeting")],
+            [("⭐ Ответы на отзывы", "set:reviews"),
+             ("🧦 Прокси FunPay", "set:proxies")],
+            [("⬇️ Экспорт конфига", "set:export"),
+             ("⬆️ Импорт конфига", "set:import")],
+            [("🗄 Бэкап", "set:backup"), ("ℹ️ О боте", "set:about")],
+            self._back_row(),
+        ]
+        self._show(chat_id, text, rows, message_id)
+
+    def _callback_settings(self, data: str, chat_id: int, message_id: int,
+                           user_id: int) -> None:
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "lang":
+            self._show(chat_id, "🌐 Язык панели / Panel language",
+                       [[("🇷🇺 Русский", "set:lang_ru"), ("🇬🇧 English", "set:lang_en")],
+                        [("🇺🇦 Українська", "set:lang_uk")],
+                        [("⬅️ Назад", "menu:settings")]], message_id)
+        elif action in ("lang_ru", "lang_en", "lang_uk"):
+            self.config.section("telegram")["language"] = action[-2:]
+            self.config.save()
+            self.show_main_menu(chat_id, message_id)
+        elif action == "locale":
+            order = ["ru", "en", "uk"]
+            current = self.config.locale
+            nxt = order[(order.index(current) + 1) % len(order)]
+            self.config.section("funpay")["locale"] = nxt
+            self.config.save()
+            self.bot.send_message(
+                chat_id, f"🌍 Локаль FunPay: {nxt}. Переподключаюсь…")
+            threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
+                             daemon=True).start()
+        elif action == "only_first":
+            section = self.config.section("auto_response")
+            section["only_first_message"] = not bool(section.get("only_first_message"))
+            self.config.save()
+            self._show_settings(chat_id, message_id)
+        elif action == "export":
+            payload = json.dumps(self.config.export_masked(),
+                                 ensure_ascii=False, indent=2).encode("utf-8")
+            self._send_document(
+                chat_id, "spacefunpay-config.json", payload,
+                caption="⚙️ Конфиг SpaceFunPay. golden_key, токен бота и прокси "
+                        "в файле замаскированы (***) — при импорте текущие "
+                        "секреты сохранятся.")
+        elif action == "import":
+            self._pending[user_id] = {"action": "config_import", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Пришлите файл конфига .json документом. Текущие golden_key, "
+                "токен и прокси сохранятся, если в файле они замаскированы. "
+                "/cancel — отмена.")
+        elif action == "watermark":
+            self._pending[user_id] = {"action": "set_watermark", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Подпись в начале каждого сообщения покупателям (например 🪐). "
+                "Слово «выкл» — убрать подпись. /cancel — отмена.")
+        elif action == "greeting":
+            self._show_greeting_settings(chat_id, message_id)
+        elif action in ("greet_only_new", "greet_ignore_system"):
+            section = self.config.section("greeting")
+            key = "only_new_chats" if action == "greet_only_new" else "ignore_system"
+            section[key] = not bool(section.get(key, True))
+            self.config.save()
+            self._show_greeting_settings(chat_id, message_id)
+        elif action == "greet_cooldown":
+            self._pending[user_id] = {"action": "set_greet_cooldown", "data": {}}
+            self.bot.send_message(
+                chat_id, "Кулдаун приветствия в днях (0 — здороваться каждый раз, "
+                         "если выключено «только новые чаты»). /cancel — отмена.")
+        elif action == "reviews":
+            self._show_review_settings(chat_id, message_id)
+        elif action.startswith("review_star"):
+            star = parts[2]
+            per_star = self.config.data.setdefault("review_reply", {})
+            entry = per_star.setdefault(star, {"enabled": False, "text": ""})
+            rows = [
+                [("⬜ Выключить" if entry.get("enabled") else "✅ Включить",
+                  f"set:review_toggle:{star}"),
+                 ("✏️ Текст ответа", f"set:review_text:{star}")],
+                [("⬅️ К оценкам", "set:reviews")],
+            ]
+            self._show(chat_id,
+                       f"⭐ <b>Ответ на отзыв {'⭐' * int(star)}</b>\n\n"
+                       f"Состояние: {'✅ включён' if entry.get('enabled') else '⬜ выключен'}\n"
+                       f"Текст: <code>{_esc(entry.get('text') or '— (общий шаблон)')}</code>",
+                       rows, message_id)
+        elif action == "review_toggle":
+            star = parts[2]
+            entry = self.config.data.setdefault("review_reply", {}).setdefault(
+                star, {"enabled": False, "text": ""})
+            entry["enabled"] = not bool(entry.get("enabled"))
+            self.config.save()
+            self._callback_settings(f"set:review_star:{star}", chat_id, message_id, user_id)
+        elif action == "review_text":
+            star = parts[2]
+            self._pending[user_id] = {"action": "set_review_text",
+                                      "data": {"star": star}}
+            self.bot.send_message(
+                chat_id,
+                f"Текст ответа на отзыв {'⭐' * int(star)}. Переменные: $username, "
+                "$order_id, $rating, $review_text, $lot_name. /cancel — отмена.")
+        elif action == "proxies":
+            self._show_proxies(chat_id, message_id)
+        elif action == "proxy_add":
+            self._pending[user_id] = {"action": "proxy_add", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Прокси FunPay: http://логин:пароль@хост:порт или socks5://хост:порт. "
+                "/cancel — отмена.")
+        elif action in ("proxy_use", "proxy_del", "proxy_check"):
+            proxies = [str(x) for x in self.config.data.get("proxies") or []]
+            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            if action == "proxy_check":
+                self.bot.send_message(chat_id, "⏳ Проверяю прокси…")
+                threading.Thread(target=lambda: self._check_proxies(chat_id),
+                                 daemon=True).start()
+                return
+            if not (0 <= idx < len(proxies)):
+                self._show_proxies(chat_id, message_id)
+                return
+            if action == "proxy_del":
+                del proxies[idx]
+                self.config.data["proxies"] = proxies
+                self.config.save()
+                self._show_proxies(chat_id, message_id)
+            else:
+                self.config.section("funpay")["proxy"] = proxies[idx]
+                self.config.save()
+                self.bot.send_message(chat_id, "🧦 Прокси выбран, переподключаюсь к FunPay…")
+                threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
+                                 daemon=True).start()
+        elif action == "proxy_off":
+            self.config.section("funpay")["proxy"] = None
+            self.config.save()
+            self.bot.send_message(chat_id, "🧦 Прокси FunPay выключен, переподключаюсь…")
+            threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
+                             daemon=True).start()
+        elif action == "backup":
+            rows = [
+                [("⬇️ Скачать бэкап", "set:backup_get")],
+                [("⬆️ Восстановить из бэкапа", "set:backup_put")],
+                [("⬅️ Назад", "menu:settings")],
+            ]
+            self._show(
+                chat_id,
+                "🗄 <b>Бэкап SpaceFunPay</b>\n\n"
+                "Архив с конфигом, данными, товарами и плагинами. "
+                "⚠️ Внутри golden_key, токен бота и товар — храните как пароль.",
+                rows, message_id)
+        elif action == "backup_get":
+            from .backup import create_backup
+            self._send_document(
+                chat_id, "spacefunpay-backup.zip", create_backup(self.base_dir),
+                caption="🗄 Бэкап SpaceFunPay. ⚠️ Внутри golden_key, токен и товар — "
+                        "не пересылайте посторонним.")
+        elif action == "backup_put":
+            self._pending[user_id] = {"action": "backup_restore", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Пришлите файл бэкапа .zip документом. Текущие конфиг, данные, "
+                "товары и плагины будут перезаписаны. /cancel — отмена.")
+        elif action == "about":
+            from . import __version__
+            self._show(
+                chat_id,
+                f"🪐 <b>SpaceFunPay {__version__}</b>\n\n"
+                "Бот автоматизации FunPay: автовыдача, автоподнятие, автоответы, "
+                "вечный онлайн, уведомления и панель в Telegram.\n"
+                "Работает на FunPayAPI (автор sidor0912). Без рекламы и рассылок.",
+                [[("⬅️ Назад", "menu:settings")]], message_id)
+        elif action in ("req_delay", "delivery_delay", "low_stock", "cooldown",
+                        "tgproxy"):
+            self._pending[user_id] = {"action": f"set_{action}", "data": {}}
+            prompts = {
+                "req_delay": "Задержка между запросами к FunPay в секундах "
+                             "(минимум 1, обычно 6). Меньше — быстрее онлайн, "
+                             "но выше риск 429 от FunPay.",
+                "delivery_delay": "Задержка перед автовыдачей в секундах (0 — сразу).",
+                "low_stock": "Предупреждать о низком остатке, когда товара "
+                             "осталось столько единиц или меньше (0 — не предупреждать).",
+                "cooldown": "Кулдаун автоответов в одном чате в секундах (0 — без кулдауна).",
+                "tgproxy": "Прокси для Telegram API: http://хост:порт или "
+                           "socks5://хост:порт. Слово «выкл» — отключить. "
+                           "Применится после перезапуска бота.",
+            }
+            self.bot.send_message(chat_id, prompts[action] + " /cancel — отмена.")
+
+    def _show_greeting_settings(self, chat_id: int,
+                                message_id: int | None = None) -> None:
+        section = self.config.section("greeting")
+        rows = [
+            [(f"{'✅' if self.config.module_enabled('greeting') else '⬜'} Приветствие",
+              "mod:greeting")],
+            [(f"{'✅' if section.get('only_new_chats', True) else '⬜'} Только новые чаты",
+              "set:greet_only_new"),
+             (f"{'✅' if section.get('ignore_system', True) else '⬜'} Игнорировать системные",
+              "set:greet_ignore_system")],
+            [(f"⏳ Кулдаун: {section.get('cooldown_days', 2)} дн.", "set:greet_cooldown"),
+             ("✏️ Текст", "tpl:edit:greeting")],
+            [("⬅️ Назад", "menu:settings")],
+        ]
+        self._show(chat_id,
+                   "👋 <b>Приветственное сообщение</b>\n\n"
+                   "Здороваемся с новыми собеседниками; повторно — только после "
+                   "кулдауна и если выключено «только новые чаты».",
+                   rows, message_id)
+
+    def _show_review_settings(self, chat_id: int,
+                              message_id: int | None = None) -> None:
+        per_star = self.config.data.get("review_reply") or {}
+        rows = [[(f"{'✅' if self.config.module_enabled('review_reply') else '⬜'} Автоответ на отзывы",
+                  "mod:review_reply")]]
+        for star in range(1, 6):
+            entry = per_star.get(str(star)) or {}
+            mark = "✅" if entry.get("enabled") else "⬜"
+            rows.append([(f"{mark} {'⭐' * star}", f"set:review_star:{star}")])
+        rows.append([("✏️ Общий шаблон", "tpl:edit:review_reply")])
+        rows.append([("⬅️ Назад", "menu:settings")])
+        self._show(chat_id,
+                   "⭐ <b>Ответы на отзывы</b>\n\n"
+                   "Отдельный текст и тумблер для каждой оценки; если для оценки "
+                   "текст не задан — используется общий шаблон.",
+                   rows, message_id)
+
+    def _mask_proxy(self, proxy: str) -> str:
+        return re.sub(r"(://[^:/@]+):[^@]+@", r"\1:***@", proxy)
+
+    def _show_proxies(self, chat_id: int, message_id: int | None = None) -> None:
+        proxies = [str(x) for x in self.config.data.get("proxies") or []]
+        active = self.config.section("funpay").get("proxy")
+        rows = []
+        for i, proxy in enumerate(proxies):
+            mark = "🟢" if proxy == active else "⚪"
+            rows.append([(f"{mark} {self._mask_proxy(proxy)}", f"set:proxy_use:{i}"),
+                         ("🗑", f"set:proxy_del:{i}")])
+        rows.append([("➕ Добавить прокси", "set:proxy_add"),
+                     ("🔎 Проверить все", "set:proxy_check")])
+        if active:
+            rows.append([("⬜ Выключить прокси", "set:proxy_off")])
+        rows.append([("⬅️ Назад", "menu:settings")])
+        self._show(chat_id,
+                   "🧦 <b>Прокси FunPay</b>\n\n"
+                   f"Активный: {_esc(self._mask_proxy(active) if active else 'нет')}\n"
+                   "Нажмите прокси, чтобы сделать его активным (бот переподключится).",
+                   rows, message_id)
+
+    def _check_proxies(self, chat_id: int) -> None:
+        proxies = [str(x) for x in self.config.data.get("proxies") or []]
+        if not proxies:
+            self.bot.send_message(chat_id, "Список прокси пуст.")
+            return
+        lines = []
+        for proxy in proxies:
+            ok = False
+            try:
+                import urllib.request
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                with opener.open("https://funpay.com/", timeout=10) as response:
+                    ok = response.status < 500
+            except Exception:
+                ok = False
+            lines.append(f"{'🟢' if ok else '🔴'} {_esc(self._mask_proxy(proxy))}")
+        self.bot.send_message(chat_id, "🧦 <b>Проверка прокси</b>\n" + "\n".join(lines))
+
+    # --- статистика ---------------------------------------------------------------------------
+    def _stats_text(self) -> str:
+        now = datetime.now()
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        periods = [
+            ("Сегодня", today.timestamp()),
+            ("7 дней", (now - timedelta(days=7)).timestamp()),
+            ("30 дней", (now - timedelta(days=30)).timestamp()),
+        ]
+        lines = ["📈 <b>Статистика продаж</b>", ""]
+        balance = self.engine.balance_text() if hasattr(self.engine, "balance_text") else ""
+        if balance:
+            lines.append(f"💰 Баланс FunPay: {_esc(balance)}")
+            lines.append("")
+        for title, since in periods:
+            summary = self.state.sales_since(since)
+            revenue = ", ".join(f"{amount:g} {currency}"
+                                 for currency, amount in summary["revenue"].items())
+            lines.append(f"{title}: заказов {summary['orders']}"
+                         + (f", выручка {revenue}" if revenue else ""))
+        stats = self.state.stats
+        lines += [
+            "",
+            f"Всего с запуска учёта: заказов {stats.get('orders', 0)}, "
+            f"выдач {stats.get('deliveries', 0)}, сообщений {stats.get('messages', 0)}, "
+            f"поднятий {stats.get('raises', 0)}, отзывов {stats.get('reviews', 0)}",
+            "",
+            "Выручка считается по локальному журналу заказов бота "
+            "(возвраты не учитываются).",
+        ]
+        return "\n".join(lines)
+
+    def _show_stats(self, chat_id: int, message_id: int | None = None) -> None:
+        self._show(chat_id, self._stats_text(),
+                   [[("🔁 Обновить", "menu:stats")], self._back_row()], message_id)
+
+    # --- система и логи ---------------------------------------------------------------------------
+    def _show_system(self, chat_id: int, message_id: int | None = None) -> None:
+        commit = ""
+        try:
+            current = self.updater.current_commit()
+            commit = current.describe() if current else ""
+        except Exception:
+            commit = ""
+        info = sysinfo.system_info(self.base_dir, __version__, commit)
+        lines = [
+            "🖥 <b>Система</b>", "",
+            f"SpaceFunPay {info['version']}"
+            + (f" · коммит <code>{_esc(info['commit'])}</code>" if info["commit"] else ""),
+            f"FunPay: {'🟢 ' + _esc(self.engine.username) if self.engine.running else '🔴 не подключён'}",
+            f"Аптайм процесса: {sysinfo.format_uptime(info['process_uptime_seconds'])}",
+            f"Python {info['python']} · PID {info['pid']}",
+        ]
+        if info.get("process_rss"):
+            lines.append(f"Память бота: {info['process_rss']}")
+        if info.get("memory"):
+            lines.append(f"Память сервера: {info['memory']}")
+        if info.get("disk"):
+            lines.append(f"Диск: {info['disk']}")
+        if info.get("load_average"):
+            lines.append(f"Нагрузка (1/5/15 мин): {info['load_average']}")
+        rows = [
+            [("📜 Последние логи", "sys:logs"),
+             ("📄 Лог файлом", "sys:logs_file")],
+            [("♻️ Перезапустить бота", "sys:restart_confirm"),
+             ("⏹ Остановить бота", "sys:stop_confirm")],
+            self._back_row(),
+        ]
+        self._show(chat_id, "\n".join(lines), rows, message_id)
+
+    def _secrets_for_redaction(self) -> list[str]:
+        secrets = [self.config.golden_key, self.config.telegram_token]
+        proxy = self.config.proxy
+        if proxy:
+            secrets += list(proxy.values())
+        if self.config.telegram_proxy:
+            secrets.append(self.config.telegram_proxy)
+        return [s for s in secrets if s]
+
+    def _callback_system(self, data: str, chat_id: int, message_id: int,
+                         user_id: int) -> None:
+        action = data.split(":", 1)[1] if ":" in data else ""
+        if action == "logs":
+            text = sysinfo.tail_log(self.base_dir, 40, self._secrets_for_redaction())
+            # Telegram режет сообщения на 4096 символов.
+            if len(text) > 3500:
+                text = "…" + text[-3500:]
+            self._show(chat_id, f"📜 <b>Последние логи</b>\n\n<code>{_esc(text)}</code>",
+                       [[("📄 Лог файлом", "sys:logs_file")],
+                        [("⬅️ Назад", "menu:system")]], message_id)
+        elif action == "logs_file":
+            text = sysinfo.tail_log(self.base_dir, 500, self._secrets_for_redaction())
+            self._send_document(chat_id, "spacefunpay.log",
+                                text.encode("utf-8"),
+                                caption="📜 Логи SpaceFunPay (секреты вырезаны)")
+        elif action == "restart_confirm":
+            self._show(chat_id, "♻️ <b>Перезапустить бота?</b>\nНастройки и товары сохранятся.",
+                       [[("✅ Да, перезапустить", "sys:restart"),
+                         ("⬅️ Отмена", "menu:system")]], message_id)
+        elif action == "restart":
+            current = self.updater.current_commit()
+            commit = current.sha if current else ""
+            self.updater.write_pending(chat_id, commit, commit)
+            self.bot.send_message(chat_id, "♻️ Перезапускаюсь…")
+            self.updater.schedule_restart(self.restart_argv)
+        elif action == "stop_confirm":
+            self._show(chat_id,
+                       "⏹ <b>Остановить бота?</b>\n\n"
+                       "Автовыдача, автоответы и вечный онлайн перестанут работать. "
+                       "Поднять бота обратно можно только на сервере "
+                       "(systemctl start spacefunpay) или повторной установкой.",
+                       [[("⏹ Да, остановить", "sys:stop"),
+                         ("⬅️ Отмена", "menu:system")]], message_id)
+        elif action == "stop":
+            self.bot.send_message(chat_id, "⏹ Останавливаюсь. До связи!")
+            stop = getattr(self, "on_stop", None)
+            if callable(stop):
+                threading.Timer(1.0, stop).start()
+            else:
+                threading.Timer(1.0, lambda: os._exit(0)).start()
+
+    # --- плагины -------------------------------------------------------------------------------------
+    def _show_plugins(self, chat_id: int, message_id: int | None = None,
+                      page: int = 0) -> None:
+        infos = self.plugins.list_plugins() if self.plugins else []
+        page_items, page, total = paginate(infos, page)
+        rows = []
+        for info in page_items:
+            mark = "✅" if info.enabled and info.loaded else ("⬜" if not info.enabled else "⚠️")
+            rows.append([(f"{mark} {info.title}", f"plg:info:{info.stem}")])
+        nav = page_nav_row("plg:page", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("➕ Установить плагин файлом", "plg:install"),
+                     ("♻️ Перезагрузить плагины", "plg:reload")])
+        rows.append(self._back_row())
+        self._show(
+            chat_id,
+            "🧩 <b>Плагины</b>\n\n"
+            + ("Плагинов нет. Пришлите файл .py кнопкой ниже."
+               if not infos else "Нажмите плагин для управления.")
+            + "\n\n⚠️ Плагин — код с полным доступом к аккаунту и серверу. "
+              "Ставьте только те, которым доверяете.",
+            rows, message_id)
+
+    def _show_plugin(self, chat_id: int, stem: str,
+                     message_id: int | None = None) -> None:
+        infos = {i.stem: i for i in (self.plugins.list_plugins() if self.plugins else [])}
+        info = infos.get(stem)
+        if info is None:
+            self._show_plugins(chat_id, message_id)
+            return
+        lines = [f"🧩 <b>{_esc(info.title)}</b>", f"Файл: <code>{_esc(info.stem)}.py</code>"]
+        if info.version:
+            lines.append(f"Версия: {_esc(info.version)}")
+        if info.author:
+            lines.append(f"Автор: {_esc(info.author)}")
+        if info.description:
+            lines.append(f"\n{_esc(info.description)}")
+        lines.append(f"\nСостояние: {'✅ включён и загружен' if info.loaded else ('⬜ выключен' if not info.enabled else '⚠️ не загрузился')}")
+        if info.hooks:
+            lines.append("Хуки: " + ", ".join(info.hooks))
+        if info.error:
+            lines.append(f"Ошибка: {_esc(info.error)}")
+        rows = [
+            [("⬜ Выключить" if info.enabled else "✅ Включить", f"plg:toggle:{stem}"),
+             ("📌 Открепить" if stem in pinned else "📌 Закрепить", f"plg:pin:{stem}")],
+            [("🗑 Удалить", f"plg:delete:{stem}")],
+            [("⬅️ К списку", "menu:plugins")],
+        ]
+        self._show(chat_id, "\n".join(lines), rows, message_id)
+
+    def _callback_plugins(self, data: str, chat_id: int, message_id: int,
+                          user_id: int) -> None:
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        stem = parts[2] if len(parts) > 2 else ""
+        if action == "page":
+            self._show_plugins(chat_id, message_id,
+                               int(stem) if stem.isdigit() else 0)
+        elif action == "install":
+            self._pending[user_id] = {"action": "plugin_install", "data": {}}
+            self.bot.send_message(
+                chat_id,
+                "Пришлите файл плагина .py документом. Он сразу загрузится "
+                "без перезапуска бота.\n\n⚠️ Плагин получит полный доступ "
+                "к аккаунту FunPay и серверу. /cancel — отмена.")
+        elif action == "reload":
+            loaded = self.plugins.reload() if self.plugins else []
+            self.bot.send_message(
+                chat_id,
+                f"♻️ Плагины перезагружены. Активно: {len(loaded)}"
+                + (f" ({', '.join(loaded)})" if loaded else ""))
+            self._show_plugins(chat_id, message_id)
+        elif action == "info":
+            self._show_plugin(chat_id, stem, message_id)
+        elif action == "pin":
+            pinned = [str(x) for x in self.config.section("plugins").get("pinned") or []]
+            if stem in pinned:
+                pinned.remove(stem)
+            else:
+                pinned.append(stem)
+            self.config.section("plugins")["pinned"] = pinned
+            self.config.save()
+            self._show_plugin(chat_id, stem, message_id)
+        elif action == "toggle":
+            disabled = [str(n) for n in self.config.section("plugins").get("disabled") or []]
+            if stem in disabled:
+                disabled.remove(stem)
+            else:
+                disabled.append(stem)
+            self.config.section("plugins")["disabled"] = disabled
+            self.config.save()
+            if self.plugins:
+                self.plugins.reload()
+            self._show_plugin(chat_id, stem, message_id)
+        elif action == "delete":
+            self._show(chat_id, f"Удалить плагин «{_esc(stem)}» с сервера?",
+                       [[("🗑 Да, удалить", f"plg:delete_yes:{stem}"),
+                         ("⬅️ Нет", f"plg:info:{stem}")]], message_id)
+        elif action == "delete_yes":
+            ok, message = (self.plugins.delete(stem) if self.plugins
+                           else (False, "Плагины недоступны."))
+            disabled = [str(n) for n in self.config.section("plugins").get("disabled") or []]
+            if stem in disabled:
+                disabled.remove(stem)
+                self.config.section("plugins")["disabled"] = disabled
+                self.config.save()
+            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+            self._show_plugins(chat_id, message_id)
+
+    # --- документы и текстовый ввод новых разделов ------------------------------------------------------
+    def _handle_document(self, message: Any) -> bool:
+        """Обработка присланного документа. True — документ обработан."""
+        user_id = message.from_user.id
+        chat_id = message.chat.id
+        pending = self._pending.get(user_id)
+        if not pending:
+            self.bot.send_message(
+                chat_id,
+                "📄 Файл получил, но не знаю, что с ним делать. Сначала выберите "
+                "действие в панели: товар файлом — в правиле автовыдачи, "
+                "плагин — в разделе «Плагины», конфиг — в «Настройках».")
+            return True
+        action = pending.get("action")
+        data = pending.get("data") or {}
+        try:
+            filename, content = self._download_document(message)
+        except Exception as exc:  # noqa: BLE001
+            self.bot.send_message(chat_id, f"❌ Не удалось скачать файл: {_esc(exc)}")
+            return True
+        self._pending.pop(user_id, None)
+        if action == "goods_file":
+            rules = self._delivery_rules()
+            index = int(data.get("rule_index", -1))
+            if not (0 <= index < len(rules)):
+                self.bot.send_message(chat_id, "Правило уже удалено.")
+                return True
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError:
+                self.bot.send_message(chat_id, "❌ Файл товара должен быть текстом UTF-8, одна строка = одна единица.")
+                return True
+            added = self._stock(rules[index]).add(text.splitlines())
+            self.bot.send_message(
+                chat_id,
+                f"✅ Из файла «{_esc(filename)}» добавлено единиц: {added}. "
+                f"Теперь на складе «{_esc(rules[index].name)}»: "
+                f"{self._stock(rules[index]).count()}.")
+            self._show_delivery_rule(chat_id, index)
+            return True
+        if action == "plugin_install":
+            ok, message_text = (self.plugins.install(filename, content)
+                                if self.plugins else (False, "Плагины недоступны."))
+            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._show_plugins(chat_id)
+            return True
+        if action == "backup_restore":
+            from .backup import restore_backup
+            ok, message_text = restore_backup(self.base_dir, payload)
+            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            if ok:
+                self.config.reload()
+            return
+        if action == "config_import":
+            try:
+                incoming = json.loads(content.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self.bot.send_message(chat_id, "❌ Файл не является JSON-конфигом.")
+                return True
+            ok, message_text = self.config.import_data(incoming)
+            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            if ok:
+                self.bot.send_message(
+                    chat_id,
+                    "Если в импорте другой golden_key/прокси — бот переподключится сам.")
+                threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
+                                 daemon=True).start()
+            return True
+        self.bot.send_message(chat_id, "📄 Этот файл сейчас не ожидался.")
+        return True
+
+    def _handle_pending_extra(self, message: Any, pending: dict[str, Any]) -> bool:
+        """Текстовый ввод новых разделов. True — обработано."""
+        action = pending.get("action")
+        data = pending.get("data") or {}
+        text = (message.text or "").strip()
+        chat_id = message.chat.id
+        user_id = message.from_user.id
+
+        def done() -> None:
+            self._pending.pop(user_id, None)
+
+        if action == "set_template_event":
+            name = str(data.get("name") or "")
+            if name not in TEMPLATE_TITLES:
+                done()
+                return True
+            self.config.set_template(name, message.text)
+            done()
+            preview = templates.render(message.text, {
+                "username": "Покупатель", "order_id": "ABC123",
+                "lot_name": "Пример лота", "goods": "TEST-KEY-0000",
+                "price": "199", "amount": 1, "rating": 5,
+                "review_text": "Всё супер!", "seller": self.engine.username,
+            })
+            self.bot.send_message(
+                chat_id, f"✅ Шаблон сохранён. Пример:\n\n{_esc(preview)}")
+            self._show_templates(chat_id)
+            return True
+        if action == "add_admin":
+            if not text.isdigit():
+                self.bot.send_message(chat_id, "ID должен быть числом. Попробуйте ещё раз или /cancel.")
+                return True
+            ok, message_text = self.config.add_admin(int(text))
+            done()
+            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._show_users(chat_id, user_id=user_id)
+            return True
+        if action == "blacklist_add":
+            ok, message_text = self.config.blacklist_add(text)
+            done()
+            self.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + _esc(message_text))
+            self._show_blacklist(chat_id)
+            return True
+        if action in ("set_req_delay", "set_delivery_delay", "set_low_stock",
+                      "set_cooldown"):
+            try:
+                value = int(text)
+                if value < 0 or (action == "set_req_delay" and value < 1):
+                    raise ValueError
+            except ValueError:
+                self.bot.send_message(chat_id, "Нужно целое число секунд/единиц. Попробуйте ещё раз или /cancel.")
+                return True
+            if action == "set_req_delay":
+                self.config.section("funpay")["requests_delay"] = value
+                note = "Применится после переподключения к FunPay."
+            elif action == "set_delivery_delay":
+                self.config.section("delivery")["delay_seconds"] = value
+                note = "Применяется сразу."
+            elif action == "set_low_stock":
+                self.config.section("delivery")["low_stock_threshold"] = value
+                note = "Применяется сразу."
+            else:
+                self.config.section("auto_response")["cooldown_seconds"] = value
+                note = "Применяется сразу."
+            self.config.save()
+            done()
+            self.bot.send_message(chat_id, f"✅ Сохранено. {note}")
+            self._show_settings(chat_id)
+            return True
+        if action == "set_tgproxy":
+            if text.casefold() in ("выкл", "нет", "-", "off"):
+                self.config.section("telegram")["proxy"] = None
+            elif text.startswith(("http://", "https://", "socks5://", "socks5h://")):
+                self.config.section("telegram")["proxy"] = text
+            else:
+                self.bot.send_message(
+                    chat_id,
+                    "Не похоже на прокси. Формат: http://хост:порт или "
+                    "socks5://хост:порт, либо слово «выкл».")
+                return True
+            self.config.save()
+            done()
+            self.bot.send_message(
+                chat_id,
+                "✅ Прокси Telegram сохранён. Применится после перезапуска бота: "
+                "/menu → Система и логи → Перезапустить.")
+            self._show_settings(chat_id)
+            return True
+        return False
+
+    # --- мои лоты --------------------------------------------------------------------------------
+    def _show_lots(self, chat_id: int, message_id: int | None = None,
+                   page: int = 0) -> None:
+        if not self.engine.running:
+            self._show(chat_id, "🏷 <b>Мои лоты</b>\n\nFunPay не подключён: /menu → 🔑 FunPay.",
+                       [self._back_row()], message_id)
+            return
+        self._show(chat_id, "🏷 <b>Мои лоты</b>\n\n⏳ Загружаю лоты с FunPay…",
+                   [self._back_row()], message_id)
+
+        def _work() -> None:
+            try:
+                lots = self.engine.my_lots()
+            except Exception as exc:  # noqa: BLE001
+                self.bot.send_message(chat_id, f"❌ Не удалось получить лоты: {_esc(exc)}")
+                return
+            self._lots_cache[chat_id] = lots
+            self._render_lots(chat_id, lots, page)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _render_lots(self, chat_id: int, lots: list, page: int = 0,
+                     message_id: int | None = None) -> None:
+        page_items, page, total = paginate(lots, page)
+        rows = []
+        for lot in page_items:
+            lot_id = getattr(lot, "id", "?")
+            title = str(getattr(lot, "description", "") or f"Лот {lot_id}")
+            price = getattr(lot, "price", None)
+            suffix = f" — {price}" if price not in (None, "") else ""
+            rows.append([(f"🏷 {title[:45]}{suffix}", f"lot:info:{lot_id}")])
+        nav = page_nav_row("lot:page", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("🔁 Обновить список", "menu:lots")])
+        rows.append(self._back_row())
+        self._show(chat_id,
+                   f"🏷 <b>Мои лоты</b> ({len(lots)})\n\nНажмите лот для управления.",
+                   rows, message_id)
+
+    def _find_lot(self, chat_id: int, lot_id: str):
+        for lot in self._lots_cache.get(chat_id, []):
+            if str(getattr(lot, "id", "")) == str(lot_id):
+                return lot
+        return None
+
+    def _show_lot(self, chat_id: int, lot_id: str,
+                  message_id: int | None = None) -> None:
+        lot = self._find_lot(chat_id, lot_id)
+        title = str(getattr(lot, "description", "") or f"Лот {lot_id}") if lot else f"Лот {lot_id}"
+        self._show(chat_id, f"🏷 <b>{_esc(title)}</b>\n\n⏳ Читаю параметры лота…",
+                   [[("⬅️ К лотам", "menu:lots")]], message_id)
+
+        def _work() -> None:
+            try:
+                fields = self.engine.lot_fields(int(lot_id))
+            except Exception as exc:  # noqa: BLE001
+                self.bot.send_message(chat_id, f"❌ Не удалось прочитать лот: {_esc(exc)}")
+                return
+            active = bool(getattr(fields, "active", False))
+            price = getattr(fields, "price", None)
+            amount = getattr(fields, "amount", None)
+            lines = [f"🏷 <b>{_esc(title)}</b>", f"ID: <code>{_esc(lot_id)}</code>",
+                     f"Состояние: {'✅ активен' if active else '⏸ неактивен'}"]
+            if price not in (None, ""):
+                lines.append(f"Цена: {_esc(price)}")
+            if amount not in (None, ""):
+                lines.append(f"Количество: {_esc(amount)}")
+            rows = [
+                [("⏸ Деактивировать" if active else "✅ Активировать",
+                  f"lot:toggle:{lot_id}")],
+                [("💰 Изменить цену", f"lot:price:{lot_id}"),
+                 ("🔢 Изменить количество", f"lot:amount:{lot_id}")],
+                [("⬅️ К лотам", "menu:lots")],
+            ]
+            self._show(chat_id, "\n".join(lines), rows)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _callback_lots(self, data: str, chat_id: int, message_id: int,
+                       user_id: int) -> None:
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        arg = parts[2] if len(parts) > 2 else ""
+        if action == "page":
+            lots = self._lots_cache.get(chat_id)
+            if lots is None:
+                self._show_lots(chat_id, message_id, int(arg) if arg.isdigit() else 0)
+            else:
+                self._render_lots(chat_id, lots, int(arg) if arg.isdigit() else 0,
+                                  message_id)
+        elif action == "info":
+            self._show_lot(chat_id, arg, message_id)
+        elif action == "pin":
+            pinned = [str(x) for x in self.config.section("plugins").get("pinned") or []]
+            if stem in pinned:
+                pinned.remove(stem)
+            else:
+                pinned.append(stem)
+            self.config.section("plugins")["pinned"] = pinned
+            self.config.save()
+            self._show_plugin(chat_id, stem, message_id)
+        elif action == "toggle":
+            self.bot.send_message(chat_id, "⏳ Меняю состояние лота…")
+
+            def _work() -> None:
+                try:
+                    fields = self.engine.lot_fields(int(arg))
+                    new_active = not bool(getattr(fields, "active", False))
+                    self.engine.set_lot_active(int(arg), new_active)
+                except Exception as exc:  # noqa: BLE001
+                    self.bot.send_message(chat_id, f"❌ Не получилось: {_esc(exc)}")
+                    return
+                self.bot.send_message(
+                    chat_id, f"✅ Лот {'активирован' if new_active else 'деактивирован'}.")
+                self._show_lot(chat_id, arg)
+
+            threading.Thread(target=_work, daemon=True).start()
+        elif action in ("price", "amount"):
+            self._pending[user_id] = {"action": f"lot_{action}",
+                                      "data": {"lot_id": arg}}
+            self.bot.send_message(
+                chat_id,
+                ("Пришлите новую цену лота (число, например 199 или 199.50)."
+                 if action == "price" else
+                 "Пришлите новое количество товара на лоте (целое число).")
+                + " /cancel — отмена.")

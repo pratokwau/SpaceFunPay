@@ -50,15 +50,20 @@ class SpaceFunPayApp:
 
         self.panel: TelegramPanel | None = None
 
-        def notifier(text: str, funpay_chat_id=None, kind=None) -> None:
+        def notifier(text: str, funpay_chat_id=None, kind=None,
+                     order_id=None) -> None:
             if self.panel is not None:
-                self.panel.notify(text, funpay_chat_id=funpay_chat_id, kind=kind)
+                self.panel.notify(text, funpay_chat_id=funpay_chat_id,
+                                  kind=kind, order_id=order_id)
             else:
                 logger.info("Уведомление: %s", text)
 
         self._notifier = notifier
         plugin_context = PluginContext(config=self.config, notify_telegram=notifier)
-        self.plugins = PluginManager(self.base_dir / "plugins", plugin_context)
+        self.plugins = PluginManager(
+            self.base_dir / "plugins", plugin_context,
+            disabled=lambda: [str(x) for x in
+                              self.config.section("plugins").get("disabled") or []])
         self.engine = FunPayEngine(
             self.config, self.base_dir, self.state, notifier, self.plugins
         )
@@ -70,10 +75,20 @@ class SpaceFunPayApp:
             sys.executable, str(self.base_dir / "main.py"),
             "--base-dir", str(self.base_dir),
         ]
+        self._stop_requested = threading.Event()
         self.panel = TelegramPanel(
             self.config, self.base_dir, self.state, self.engine, self.plugins,
             updater=self.updater, restart_argv=self.restart_argv,
+            on_stop=self.request_stop,
         )
+
+    def request_stop(self) -> None:
+        """Остановка из Telegram-панели: корректное завершение процесса.
+
+        systemd-юнит с Restart=on-failure не перезапустит бота после
+        чистого выхода с кодом 0 — это и нужно кнопке «Остановить».
+        """
+        self._stop_requested.set()
 
     def run(self) -> int:
         setup_logging(self.base_dir)
@@ -90,6 +105,7 @@ class SpaceFunPayApp:
             )
             return 2
 
+        self.state.mark_started()
         loaded = self.plugins.load()
         if loaded:
             logger.info("Плагины: %s", ", ".join(loaded))
@@ -109,7 +125,7 @@ class SpaceFunPayApp:
 
         self.panel.greet_admins()
 
-        stop_event = threading.Event()
+        stop_event = self._stop_requested
 
         def _signal_handler(signum, frame):  # noqa: ANN001
             logger.info("Получен сигнал %s, останавливаюсь", signum)
@@ -117,6 +133,14 @@ class SpaceFunPayApp:
 
         signal.signal(signal.SIGTERM, _signal_handler)
         signal.signal(signal.SIGINT, _signal_handler)
+        # Уведомление о запуске (тип bot_start) с аккаунтом и балансом.
+        if self.config.notification_enabled("bot_start"):
+            account_line = (f"Аккаунт FunPay: {self.engine.username}"
+                            if self.engine.username else
+                            "FunPay ещё не подключён — /start для настройки")
+            self.panel.notify(
+                f"🪐 <b>SpaceFunPay {__version__} запущен</b>\n{account_line}",
+                kind="bot_start")
         stop_event.wait()
 
         self.engine.stop()

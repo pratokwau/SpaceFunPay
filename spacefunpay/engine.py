@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import html
+import re
 import logging
 import threading
 import time
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, templates
-from .autoresponse import AutoResponseRule, build_reply
+from .autoresponse import AutoResponseRule, build_reply, find_rule as find_answer_rule
 from .config import Config
 from .delivery import DeliveryRule, DeliveryService, order_title
 from .plugins import PluginContext, PluginManager
@@ -33,6 +34,24 @@ STATUS_NAMES = {
     "PARTIALLY_REFUNDED": "частичный возврат",
     "UNPAID": "не оплачен",
 }
+
+
+def _split_message(text: str, limit: int = 2000) -> list[str]:
+    """Порезать длинное сообщение на части по абзацам/строкам."""
+    if len(text) <= limit:
+        return [text]
+    chunks, current = [], ""
+    for line in text.splitlines(keepends=True):
+        if len(current) + len(line) > limit and current:
+            chunks.append(current)
+            current = ""
+        while len(line) > limit:
+            chunks.append(line[:limit])
+            line = line[limit:]
+        current += line
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _enum_name(value: Any) -> str:
@@ -99,9 +118,16 @@ class EventHandler:
         self.config = config
         self.base_dir = Path(base_dir)
         self.state = state
-        self.notify = notifier
+        self._notify_raw = notifier
         self.plugins = plugins
         self.account: Any = None
+
+    def notify(self, text: str, **kwargs: Any) -> Any:
+        try:
+            return self._notify_raw(text, **kwargs)
+        except TypeError:
+            kwargs.pop("order_id", None)
+            return self._notify_raw(text, **kwargs)
 
     # --- правила из конфига (перечитываются на каждое событие: правки из
     #     Telegram-панели применяются без рестарта) ---------------------------
@@ -118,15 +144,59 @@ class EventHandler:
             self.delivery_rules(),
             self.base_dir,
             self.state,
-            out_of_stock_template=str(
-                self.config.section("delivery").get("out_of_stock_template") or ""
-            ),
+            out_of_stock_template=self.config.template("out_of_stock"),
+            multi_delivery=self.config.module_enabled("multi_delivery"),
         )
 
-    def send_to_buyer(self, chat_id: Any, text: str) -> Any:
+    def blacklist_blocks(self, username: str, user_id: Any, what: str) -> bool:
+        """Заблокировано ли действие для покупателя из чёрного списка."""
+        if not self.config.module_enabled("blacklist"):
+            return False
+        if not self.config.is_blacklisted(username, user_id):
+            return False
+        return bool(self.config.section("blacklist").get(f"block_{what}", True))
+
+    def send_to_buyer(self, chat_id: Any, text: str,
+                      watermark: bool = True) -> Any:
+        """Отправить сообщение покупателю с обработкой служебных вставок.
+
+        Поддерживаются, как привычно пользователям Cardinal:
+        - подпись (watermark) в начале, если задана в конфиге;
+        - ``$photo=<ID>`` — отправить картинку FunPay по ID;
+        - ``$sleep=<секунды>`` — пауза между частями сообщения;
+        - длинные тексты режутся на части.
+        """
         if self.account is None:
             raise RuntimeError("Аккаунт FunPay не подключён.")
-        return self.account.send_message(chat_id, text)
+        text = str(text or "")
+        mark = str(self.config.data.get("watermark") or "").strip()
+        if watermark and mark and not text.startswith(mark):
+            text = f"{mark} {text}"
+        parts = re.split(r"(\$photo=\d+|\$sleep=\d+(?:\.\d+)?)", text)
+        result = None
+        sent_any = False
+        for part in parts:
+            if not part:
+                continue
+            photo = re.fullmatch(r"\$photo=(\d+)", part)
+            sleep = re.fullmatch(r"\$sleep=(\d+(?:\.\d+)?)", part)
+            if photo:
+                send_image = getattr(self.account, "send_image", None)
+                if callable(send_image):
+                    result = send_image(chat_id, int(photo.group(1)))
+                    sent_any = True
+                continue
+            if sleep:
+                time.sleep(min(60.0, float(sleep.group(1))))
+                continue
+            for chunk in _split_message(part):
+                if not chunk.strip():
+                    continue
+                result = self.account.send_message(chat_id, chunk)
+                sent_any = True
+        if not sent_any:
+            result = self.account.send_message(chat_id, text)
+        return result
 
     # --- диспетчер -------------------------------------------------------------
     def handle(self, event: Any) -> None:
@@ -138,6 +208,10 @@ class EventHandler:
                 self.on_order_status(event.order)
             elif kind == "NewMessageEvent":
                 self.on_new_message(event.message)
+            elif "Review" in kind:
+                review = (getattr(event, "review", None)
+                          or getattr(event, "order", None) or event)
+                self.on_review(review)
             # InitialChat/InitialOrder/ChatsListChanged и т.п. — служебные,
             # на них не реагируем: иначе при старте бот «выдаст» старые заказы.
         except Exception:
@@ -153,6 +227,17 @@ class EventHandler:
         status = _enum_name(getattr(order, "status", None))
         title = order_title(order)
         buyer = getattr(order, "buyer_username", "") or "?"
+        self.state.record_sale(
+            getattr(order, "id", ""), getattr(order, "price", getattr(order, "sum", 0)),
+            currency=str(getattr(order, "currency", "") or ""), title=title,
+            buyer=str(buyer), status=status)
+        if self.config.is_blacklisted(str(buyer), getattr(order, "buyer_id", None)):
+            self.notify(
+                f"🚫 Заказ #{html.escape(str(getattr(order, 'id', '?')))} от "
+                f"{html.escape(str(buyer))} — покупатель в чёрном списке, "
+                "автовыдача пропущена.",
+                funpay_chat_id=getattr(order, "chat_id", None), kind="new_order")
+            return
         price = getattr(order, "price", getattr(order, "sum", ""))
         currency = getattr(order, "currency", "")
         if self.config.notification_enabled("new_order"):
@@ -169,13 +254,33 @@ class EventHandler:
                 ),
                 funpay_chat_id=getattr(order, "chat_id", None),
                 kind="new_order",
+                order_id=getattr(order, "id", None),
             )
 
         if status and status != "PAID":
             return  # выдаём только оплаченные заказы
         if not self.config.module_enabled("auto_delivery"):
             return
+        delay = self._delivery_delay(order)
+        if delay > 0:
+            logger.info("Заказ %s: выдача через %s сек", getattr(order, "id", "?"), delay)
+            threading.Timer(delay, self._deliver_order, args=(order,)).start()
+            return
+        self._deliver_order(order)
 
+    def _delivery_delay(self, order: Any) -> int:
+        """Задержка выдачи: правило важнее общей настройки."""
+        service = self.delivery_service()
+        from .delivery import find_rule as find_delivery_rule
+        rule = find_delivery_rule(service.rules, order)
+        if rule is not None and rule.delay_seconds is not None:
+            return max(0, int(rule.delay_seconds))
+        try:
+            return max(0, int(self.config.section("delivery").get("delay_seconds") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _deliver_order(self, order: Any) -> None:
         service = self.delivery_service()
         result = service.deliver(
             order,
@@ -201,6 +306,8 @@ class EventHandler:
                     kind="delivery",
                 )
             self._sync_lot_after_sale(result.rule, result.remaining)
+            self._maybe_thank_you(order)
+            self._maybe_low_stock(result.rule, result.remaining)
         elif result.status == "out_of_stock":
             logger.warning("Заказ %s: склад пуст (правило %s)",
                            getattr(order, "id", "?"), result.rule.name if result.rule else "?")
@@ -225,6 +332,114 @@ class EventHandler:
         elif result.status == "no_rule":
             logger.info("Заказ %s: нет правила автовыдачи", getattr(order, "id", "?"))
 
+
+    def _maybe_thank_you(self, order: Any) -> None:
+        if not self.config.module_enabled("thank_you"):
+            return
+        text_template = self.config.template("thank_you")
+        if not text_template:
+            return
+        service = self.delivery_service()
+        text = templates.render(
+            text_template,
+            service.template_values(order, [], str(getattr(self.account, "username", "") or "")))
+        try:
+            self.send_to_buyer(getattr(order, "chat_id", None), text)
+        except Exception:
+            logger.exception("Благодарность не отправилась, заказ %s", getattr(order, "id", "?"))
+
+    def _maybe_low_stock(self, rule: DeliveryRule | None, remaining: int | None) -> None:
+        if rule is None or remaining is None:
+            return
+        if not self.config.module_enabled("low_stock"):
+            return
+        threshold = rule.low_stock_threshold
+        if threshold is None:
+            try:
+                threshold = int(self.config.section("delivery").get("low_stock_threshold") or 0)
+            except (TypeError, ValueError):
+                threshold = 0
+        if threshold <= 0 and remaining > 0:
+            return
+        if not self.state.low_stock_should_warn(rule.name, remaining, threshold):
+            return
+        if self.config.notification_enabled("low_stock"):
+            self.notify(
+                f"📉 <b>Товар заканчивается:</b> правило «{html.escape(rule.name)}», "
+                f"осталось {remaining} ед. Пополните склад: /menu → Автовыдача.",
+                kind="low_stock")
+        if self.plugins:
+            self.plugins.emit("on_low_stock", rule, remaining)
+
+    def on_review(self, review: Any) -> None:
+        """Новый отзыв: уведомление, плагины, автоответ (если API позволяет)."""
+        review_id = getattr(review, "id", None) or getattr(review, "order_id", None)
+        if review_id is not None and self.state.is_review_seen(review_id):
+            return
+        if review_id is not None:
+            self.state.mark_review_seen(review_id)
+        self.state.bump("reviews")
+        if self.plugins:
+            self.plugins.emit("on_review", review)
+        username = (getattr(review, "buyer_username", None)
+                    or getattr(review, "author", None)
+                    or getattr(review, "chat_name", None)
+                    or getattr(review, "username", "") or "")
+        rating = getattr(review, "rating", None)
+        if rating is None:
+            rating = getattr(review, "stars", "")
+        text = getattr(review, "text", "") or getattr(review, "comment", "") or ""
+        order_id = getattr(review, "order_id", "") or ""
+        if self.config.notification_enabled("review"):
+            self.notify(
+                "⭐ <b>Новый отзыв</b>"
+                + (f" по заказу #{html.escape(str(order_id))}" if order_id else "")
+                + f"\nПокупатель: {html.escape(str(username or '?'))}"
+                + (f"\nОценка: {html.escape(str(rating))}" if rating != "" else "")
+                + (f"\n{html.escape(str(text))}" if text else ""),
+                kind="review")
+        if not self.config.module_enabled("review_reply"):
+            return
+        if self.blacklist_blocks(str(username),
+                                 getattr(review, "buyer_id", None), "response"):
+            return
+        # Отдельный текст/тумблер для каждой оценки 1-5; общий шаблон — фолбэк.
+        reply_template = ""
+        try:
+            star = int(float(rating)) if rating != "" else 0
+        except (TypeError, ValueError):
+            star = 0
+        per_star = (self.config.data.get("review_reply") or {}).get(str(star)) or {}
+        if per_star:
+            if not per_star.get("enabled", True):
+                return
+            reply_template = str(per_star.get("text") or "")
+        if not reply_template:
+            reply_template = self.config.template("review_reply")
+        if not reply_template or self.account is None:
+            return
+        reply = templates.render(reply_template, {
+            "username": username, "order_id": order_id, "rating": rating,
+            "review_text": text,
+            "seller": str(getattr(self.account, "username", "") or ""),
+            "lot_name": order_title(review) if hasattr(review, "title") else "",
+        })
+        # FunPayAPI: account.send_review(order_id, text); остальные имена —
+        # фолбэк для других версий библиотеки.
+        reply = "\n".join(reply.splitlines()[:10])[:999]
+        for method_name in ("send_review", "reply_to_review",
+                            "send_review_reply", "review_reply", "answer_review"):
+            method = getattr(self.account, method_name, None)
+            if callable(method):
+                try:
+                    method(order_id or review_id, reply)
+                    logger.info("Автоответ на отзыв %s отправлен", review_id)
+                except Exception:
+                    logger.exception("Автоответ на отзыв не отправился")
+                return
+        logger.warning("FunPayAPI не отдаёт метод ответа на отзыв — "
+                       "автоответ пропущен, уведомление отправлено")
+
     def _full_order(self, order_shortcut: Any) -> Any:
         """Полный заказ (название лота, количество) с откатом на shortcut."""
         if self.account is None:
@@ -240,10 +455,14 @@ class EventHandler:
         """Восстановить лот после продажи / деактивировать при пустом складе."""
         if rule is None or not rule.lot_id or self.account is None:
             return
+        restore = rule.auto_restore if rule.auto_restore is not None \
+            else self.config.module_enabled("restore_lots")
+        deactivate = rule.auto_deactivate if rule.auto_deactivate is not None \
+            else self.config.module_enabled("deactivate_empty")
         want_active: bool | None = None
-        if remaining is not None and remaining > 0 and self.config.module_enabled("restore_lots"):
+        if remaining is not None and remaining > 0 and restore:
             want_active = True
-        if remaining == 0 and self.config.module_enabled("deactivate_empty"):
+        if remaining == 0 and deactivate:
             want_active = False
         if want_active is None:
             return
@@ -257,12 +476,56 @@ class EventHandler:
         except Exception:
             logger.exception("Не удалось изменить активность лота %s", rule.lot_id)
 
+    def _maybe_order_confirm_reply(self, order: Any) -> None:
+        """Ответ покупателю при подтверждении заказа (статус CLOSED), один раз."""
+        if not self.config.module_enabled("order_confirm_reply"):
+            return
+        order_id = getattr(order, "id", None)
+        chat_id = getattr(order, "chat_id", None)
+        if chat_id is None or self.account is None:
+            return
+        if order_id is not None and self.state.is_order_confirmed(order_id):
+            return
+        text_template = self.config.template("thank_you")
+        if not text_template:
+            return
+        if self.blacklist_blocks(
+                str(getattr(order, "buyer_username", "") or ""),
+                getattr(order, "buyer_id", None), "response"):
+            return
+        try:
+            self.send_to_buyer(chat_id, templates.render(text_template, {
+                "username": getattr(order, "buyer_username", "") or "",
+                "buyer_id": getattr(order, "buyer_id", "") or "",
+                "order_id": order_id or "",
+                "lot_name": order_title(order),
+                "price": getattr(order, "price", getattr(order, "sum", "")),
+                "currency": getattr(order, "currency", "") or "",
+                "seller": str(getattr(self.account, "username", "") or ""),
+            }))
+            if order_id is not None:
+                self.state.mark_order_confirmed(order_id)
+        except Exception:
+            logger.exception("Ответ на подтверждение заказа %s не ушёл", order_id)
+
     def on_order_status(self, order: Any) -> None:
+        self.state.record_sale(
+            getattr(order, "id", ""), getattr(order, "price", getattr(order, "sum", 0)),
+            currency=str(getattr(order, "currency", "") or ""),
+            title=order_title(order),
+            buyer=str(getattr(order, "buyer_username", "") or ""),
+            status=_enum_name(getattr(order, "status", None)))
         if self.plugins:
             self.plugins.emit("on_order_status", order)
+        status = _enum_name(getattr(order, "status", None))
+        if status == "CLOSED":
+            self._maybe_order_confirm_reply(order)
         if not self.config.notification_enabled("order_status"):
             return
-        status = _enum_name(getattr(order, "status", None))
+        if self.blacklist_blocks(
+                str(getattr(order, "buyer_username", "") or ""),
+                getattr(order, "buyer_id", None), "notify_orders"):
+            return
         self.notify(
             "📦 Заказ #{oid}: статус — {status}\nЛот: {title}".format(
                 oid=html.escape(str(getattr(order, "id", "?"))),
@@ -282,8 +545,13 @@ class EventHandler:
         if getattr(message, "by_bot", False):
             return
         msg_type = _enum_name(getattr(message, "type", None))
+        if "REVIEW" in msg_type:
+            # Системное сообщение об отзыве: уведомление + автоответ.
+            review = getattr(message, "review", None) or message
+            self.on_review(review)
+            return
         if author_id == 0 or (msg_type and msg_type != "NON_SYSTEM"):
-            return  # системные сообщения FunPay (оплата, отзыв и т.п.)
+            return  # системные сообщения FunPay (оплата и т.п.)
 
         self.state.bump("messages")
         if self.plugins:
@@ -298,15 +566,24 @@ class EventHandler:
             "seller": str(getattr(self.account, "username", "") or ""),
             "lot_name": "",
             "order_id": "",
+            "message_text": text,
         }
 
+        block_response = self.blacklist_blocks(str(username), author_id, "response")
+        first_message = chat_id is not None and not self.state.is_greeted(chat_id)
+        greeting_cfg = self.config.section("greeting")
+        greeting_due = chat_id is not None and self.state.greeting_due(
+            chat_id,
+            cooldown_days=float(greeting_cfg.get("cooldown_days", 2) or 0),
+            only_new_chats=bool(greeting_cfg.get("only_new_chats", True)))
         greeted_now = False
         if (
-            self.config.module_enabled("greeting")
+            not block_response
+            and self.config.module_enabled("greeting")
             and chat_id is not None
-            and not self.state.is_greeted(chat_id)
+            and greeting_due
         ):
-            greeting = str(self.config.section("auto_response").get("greeting_text") or "")
+            greeting = self.config.template("greeting")
             if greeting:
                 try:
                     self.send_to_buyer(chat_id, templates.render(greeting, values))
@@ -315,16 +592,45 @@ class EventHandler:
                     logger.exception("Не удалось отправить приветствие в чат %s", chat_id)
             self.state.mark_greeted(chat_id)
 
-        if self.config.module_enabled("auto_response") and not greeted_now:
-            reply = build_reply(self.autoresponse_rules(), text, values)
-            if reply:
+        if (not block_response and self.config.module_enabled("auto_response")
+                and not greeted_now):
+            rule = find_answer_rule(self.autoresponse_rules(), text)
+            if rule is not None:
+                only_first = rule.only_first or bool(
+                    self.config.section("auto_response").get("only_first_message"))
+                cooldown = rule.cooldown_seconds or int(
+                    self.config.section("auto_response").get("cooldown_seconds") or 0)
+                if only_first and not first_message:
+                    rule = None
+                elif chat_id is not None and self.state.cooldown_left(chat_id, cooldown) > 0:
+                    logger.debug("Автоответ в чат %s пропущен: кулдаун", chat_id)
+                    rule = None
+            if rule is not None:
+                reply = templates.render(rule.response, values)
                 try:
                     self.send_to_buyer(chat_id, reply)
+                    if chat_id is not None:
+                        self.state.mark_cooldown(chat_id)
                     logger.info("Автоответ в чат %s", chat_id)
                 except Exception:
                     logger.exception("Автоответ не отправился в чат %s", chat_id)
+                if (rule.notify and self.config.notification_enabled("command")
+                        and not self.blacklist_blocks(
+                            str(username), author_id, "notify_commands")):
+                    notify_text = (templates.render(rule.notification_text, values)
+                                   if rule.notification_text else
+                                   f"🤖 Команда «{rule.trigger}» от {username}")
+                    self.notify(html.escape(notify_text),
+                                funpay_chat_id=chat_id, kind="command")
 
-        if self.config.notification_enabled("new_message"):
+        if first_message and chat_id is not None:
+            # Фиксируем первый контакт чата независимо от модуля приветствия:
+            # на этом завязаны greeting и only_first автоответов.
+            self.state.mark_greeted(chat_id)
+
+        if (self.config.notification_enabled("new_message")
+                and not self.blacklist_blocks(str(username), author_id,
+                                              "notify_messages")):
             self.notify(
                 "💬 <b>{user}</b>:\n{text}".format(
                     user=html.escape(str(username or "Покупатель")),
@@ -359,6 +665,13 @@ class FunPayEngine:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._next_raise: dict[int, float] = {}
+        self._last_raise: dict[int, float] = {}
+        self._lots_cache_at: float = 0.0
+        self._category_has_lots: dict[int, bool] = {}
+        self._category_names: dict[int, str] = {}
+        self._raise_backoff_until: float = 0.0
+        self._raise_failures: int = 0
+        self._sleep = time.sleep
 
     @property
     def username(self) -> str:
@@ -387,6 +700,11 @@ class FunPayEngine:
         raise_thread = threading.Thread(target=self._raise_loop, name="spacefunpay-raise", daemon=True)
         raise_thread.start()
         self._threads.append(raise_thread)
+
+        session_thread = threading.Thread(
+            target=self._session_loop, name="spacefunpay-session", daemon=True)
+        session_thread.start()
+        self._threads.append(session_thread)
 
         if self.plugins:
             self.plugins.emit("on_start")
@@ -438,6 +756,30 @@ class FunPayEngine:
                             kind="error")
                 self.running = False
 
+    def _session_loop(self) -> None:
+        """Вечный онлайн: раз в час обновляем сессию аккаунта.
+
+        При ошибке авторизации (403/бан/протухший golden_key) не долбим
+        FunPay: бэкофф 5 мин → 10 → ... до часа и уведомление админу.
+        """
+        failures = 0
+        while not self._stop.wait(3600 if failures == 0
+                                   else min(3600, 300 * (2 ** (failures - 1)))):
+            if self.account is None:
+                continue
+            try:
+                self.account.get()
+                failures = 0
+                logger.debug("Сессия FunPay обновлена")
+            except Exception as exc:  # noqa: BLE001
+                failures += 1
+                logger.warning("Обновление сессии FunPay не удалось: %s", exc)
+                if failures == 1 and self.config.notification_enabled("system"):
+                    self.notify(
+                        "⚠️ SpaceFunPay: не удалось обновить сессию FunPay "
+                        f"({html.escape(str(exc))}). Проверьте golden_key: "
+                        "/menu → 🔑 FunPay.", kind="system")
+
     def _raise_loop(self) -> None:
         while not self._stop.wait(5):
             if not self.config.module_enabled("auto_raise") or self.account is None:
@@ -450,55 +792,190 @@ class FunPayEngine:
             if self._stop.wait(max(30, interval)):
                 break
 
-    def raise_due_categories(self, now: float | None = None) -> list[str]:
-        """Поднять лоты категорий, у которых подошёл срок. Возвращает имена."""
+    # --- кэш своих лотов и защита от 429 -----------------------------------------
+    @staticmethod
+    def _is_rate_limit(exc: BaseException) -> bool:
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+        if status == 429:
+            return True
+        text = str(exc)
+        return "429" in text or "Too Many Requests" in text
+
+    def _note_rate_limit(self, now: float) -> float:
+        """Экспоненциальный бэкофф при 429: 5 мин → 10 → 20 → ... до часа."""
+        self._raise_failures += 1
+        delay = min(3600.0, 300.0 * (2 ** (self._raise_failures - 1)))
+        self._raise_backoff_until = now + delay
+        logger.warning("FunPay вернул 429, поднятие на паузе %.0f сек", delay)
+        return delay
+
+    def refresh_lots_cache(self, now: float | None = None,
+                           force: bool = False) -> dict[int, bool]:
+        """Какие категории содержат мои лоты. Кэш на cache_ttl_seconds.
+
+        Раньше каждая проверка поднятия обходила все подкатегории всех
+        категорий и дёргала trade-страницы — FunPay отвечал 429. Теперь:
+        сначала пробуем один запрос профиля со своими лотами; если API его
+        не отдаёт, старый обход делается не чаще раза в TTL, а результат
+        кэшируется. При 429 — глобальный бэкофф, кэш не сбрасывается.
+        """
+        now = time.time() if now is None else now
+        ttl = int(self.config.section("raise").get("cache_ttl_seconds") or 21600)
+        if (not force and self._category_has_lots
+                and now - self._lots_cache_at < ttl):
+            return self._category_has_lots
+        if self.account is None:
+            return self._category_has_lots
+        categories = list(getattr(self.account, "categories", []) or [])
+        for category in categories:
+            self._category_names[int(category.id)] = str(
+                getattr(category, "name", category.id))
+        # Карта подкатегория -> категория из каталога (без trade-страниц).
+        sub_to_category: dict[int, int] = {}
+        for category in categories:
+            try:
+                for sub in category.get_subcategories():
+                    if _enum_name(getattr(sub, "type", None)) == "CURRENCY":
+                        continue
+                    sub_to_category[int(sub.id)] = int(category.id)
+            except Exception:
+                continue
+        has_lots: dict[int, bool] = {int(c.id): False for c in categories}
+        try:
+            lots = self.my_lots()
+        except Exception as exc:  # noqa: BLE001
+            if self._is_rate_limit(exc):
+                self._note_rate_limit(now)
+                return self._category_has_lots
+            lots = None
+        if lots is not None:
+            for lot in lots:
+                subcategory = getattr(lot, "subcategory", None)
+                category = getattr(subcategory, "category", None)
+                category_id = getattr(category, "id", None)
+                if category_id is None and subcategory is not None:
+                    category_id = sub_to_category.get(int(subcategory.id))
+                if category_id is not None:
+                    has_lots[int(category_id)] = True
+                    if getattr(category, "name", None):
+                        self._category_names[int(category_id)] = str(category.name)
+            self._category_has_lots = has_lots
+            self._lots_cache_at = now
+            return has_lots
+        # Фолбэк: старый обход подкатегорий, но результат кэшируется на TTL,
+        # а при 429 останавливаемся и уходим в бэкофф, не долбя дальше.
+        for sub_id, category_id in sub_to_category.items():
+            if has_lots.get(category_id):
+                continue
+            try:
+                lots = self.account.get_my_subcategory_lots(sub_id)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_rate_limit(exc):
+                    self._note_rate_limit(now)
+                    return self._category_has_lots
+                continue
+            if lots:
+                has_lots[category_id] = True
+        self._category_has_lots = has_lots
+        self._lots_cache_at = now
+        return has_lots
+
+    def raise_status(self, now: float | None = None) -> list[dict[str, Any]]:
+        """Состояние поднятия по категориям для панели."""
+        now = time.time() if now is None else now
+        disabled = {int(i) for i in
+                    self.config.section("raise").get("disabled_category_ids") or []}
+        result = []
+        for category_id, has_lots in sorted(self._category_has_lots.items()):
+            if not has_lots:
+                continue
+            result.append({
+                "id": category_id,
+                "name": self._category_names.get(category_id, str(category_id)),
+                "disabled": category_id in disabled,
+                "next_raise_at": self._next_raise.get(category_id, 0),
+                "last_raise_at": self._last_raise.get(category_id, 0),
+                "backoff_until": self._raise_backoff_until,
+            })
+        return result
+
+    def raise_due_categories(self, now: float | None = None,
+                             force: bool = False) -> list[str]:
+        """Поднять лоты категорий, у которых подошёл срок. Возвращает имена.
+
+        Уважает wait/wait_time/unlock_at от FunPay, выключенные категории,
+        паузу между категориями и глобальный бэкофф после 429.
+        """
         if self.account is None:
             return []
         now = time.time() if now is None else now
-        exclude = {int(i) for i in self.config.section("raise").get("exclude_category_ids") or []}
-        min_interval = int(self.config.section("raise").get("min_interval_seconds") or 3600)
+        if now < self._raise_backoff_until:
+            logger.debug("Поднятие пропущено: бэкофф после 429 до %.0f",
+                         self._raise_backoff_until)
+            return []
+        raise_cfg = self.config.section("raise")
+        disabled = {int(i) for i in raise_cfg.get("disabled_category_ids") or []}
+        disabled.update(int(i) for i in raise_cfg.get("exclude_category_ids") or [])
+        min_interval = int(raise_cfg.get("min_interval_seconds") or 3600)
+        stagger = float(raise_cfg.get("stagger_seconds") or 0)
+        has_lots = self.refresh_lots_cache(now=now, force=force)
+        if now < self._raise_backoff_until:
+            return []
         raised: list[str] = []
-        for category in list(getattr(self.account, "categories", []) or []):
-            category_id = int(getattr(category, "id"))
-            if category_id in exclude or now < self._next_raise.get(category_id, 0):
+        for category_id in sorted(has_lots):
+            if not has_lots[category_id] or category_id in disabled:
                 continue
-            # Поднимаем только категории, где у продавца реально есть лоты:
-            # проверяем через подкатегории категории и свои лоты в них.
-            if not self._category_has_my_lots(category):
-                self._next_raise[category_id] = now + min_interval
+            if not force and now < self._next_raise.get(category_id, 0):
                 continue
+            if raised and stagger > 0:
+                self._sleep(min(stagger, 120.0))
+            name = self._category_names.get(category_id, str(category_id))
             try:
                 wait = self.account.raise_lots(category_id)
-                wait_seconds = int(wait) if wait else min_interval
-                self._next_raise[category_id] = now + max(wait_seconds, min_interval)
-                raised.append(str(getattr(category, "name", category_id)))
-                self.state.bump("raises")
-                if self.plugins:
-                    self.plugins.emit("on_raise", str(getattr(category, "name", category_id)))
-            except Exception as exc:  # noqa: BLE001 - RaiseError с wait_time и прочие
-                wait_time = getattr(exc, "wait_time", None)
-                self._next_raise[category_id] = now + (int(wait_time) if wait_time else min_interval)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_rate_limit(exc):
+                    self._note_rate_limit(now)
+                    break
+                wait_seconds = self._extract_wait(exc, now)
+                self._next_raise[category_id] = now + (
+                    wait_seconds if wait_seconds else min_interval)
                 logger.info("Поднятие категории %s отложено: %s", category_id, exc)
+                continue
+            self._raise_failures = 0
+            wait_seconds = self._extract_wait(wait, now)
+            self._next_raise[category_id] = now + max(
+                wait_seconds or 0, min_interval)
+            self._last_raise[category_id] = now
+            raised.append(name)
+            self.state.bump("raises")
+            if self.plugins:
+                self.plugins.emit("on_raise", name)
         if raised and self.config.notification_enabled("raise"):
             self.notify("⬆️ Лоты подняты: " + html.escape(", ".join(raised)), kind="raise")
         return raised
 
-    def _category_has_my_lots(self, category: Any) -> bool:
-        try:
-            subcategories = category.get_subcategories()
-        except Exception:
-            return True  # не смогли проверить — пробуем поднять, FunPay сам скажет
-        for subcategory in subcategories:
-            # Валютные подкатегории (chips) не поднимаются.
-            if _enum_name(getattr(subcategory, "type", None)) == "CURRENCY":
-                continue
+    @staticmethod
+    def _extract_wait(value: Any, now: float) -> int | None:
+        """Секунды ожидания из ответа/ошибки FunPay (wait, wait_time, unlock_at)."""
+        for attr in ("wait_time", "wait", "retry_after"):
+            raw = getattr(value, attr, None)
+            if raw:
+                try:
+                    return int(float(raw))
+                except (TypeError, ValueError):
+                    pass
+        unlock_at = getattr(value, "unlock_at", None)
+        if unlock_at:
             try:
-                lots = self.account.get_my_subcategory_lots(int(subcategory.id))
-            except Exception:
-                continue
-            if lots:
-                return True
-        return False
+                return max(0, int(float(unlock_at) - now))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(value, (int, float)) and value:
+            return int(value)
+        return None
 
     def my_lots(self) -> list[Any]:
         """Лоты продавца для выбора в Telegram-панели."""
@@ -506,3 +983,102 @@ class FunPayEngine:
             return []
         profile = self.account.get_user(int(self.account.id))
         return list(profile.get_lots())
+
+    # --- лоты, баланс, возвраты, чаты (для панели) --------------------------------
+    def lot_fields(self, lot_id: int) -> Any:
+        if self.account is None:
+            raise RuntimeError("Аккаунт FunPay не подключён.")
+        return self.account.get_lot_fields(int(lot_id))
+
+    def _save_lot_fields(self, fields: Any) -> Any:
+        renew = getattr(fields, "renew_fields", None)
+        return self.account.save_lot(renew() if callable(renew) else fields)
+
+    def set_lot_active(self, lot_id: int, active: bool) -> None:
+        fields = self.lot_fields(lot_id)
+        fields.active = bool(active)
+        self._save_lot_fields(fields)
+
+    def set_lot_price(self, lot_id: int, price: float) -> None:
+        fields = self.lot_fields(lot_id)
+        if not hasattr(fields, "price"):
+            raise RuntimeError("FunPayAPI не отдаёт цену лота для редактирования.")
+        fields.price = float(price)
+        self._save_lot_fields(fields)
+
+    def set_lot_amount(self, lot_id: int, amount: int) -> None:
+        fields = self.lot_fields(lot_id)
+        if not hasattr(fields, "amount"):
+            raise RuntimeError("FunPayAPI не отдаёт количество лота для редактирования.")
+        fields.amount = int(amount)
+        self._save_lot_fields(fields)
+
+    def balance_text(self) -> str:
+        """Баланс аккаунта текстом или пустая строка, если API не отдаёт."""
+        if self.account is None:
+            return ""
+        try:
+            balance = self.account.get_balance()
+        except Exception:
+            logger.debug("get_balance не удался", exc_info=True)
+            return ""
+        if balance is None:
+            return ""
+        if isinstance(balance, dict):
+            parts = []
+            for currency, value in balance.items():
+                if isinstance(value, dict):
+                    total = value.get("total", value.get("balance", ""))
+                    available = value.get("available", "")
+                    parts.append(f"{total} {currency}"
+                                 + (f" (доступно {available})" if available != "" else ""))
+                else:
+                    parts.append(f"{value} {currency}")
+            return ", ".join(parts)
+        total = getattr(balance, "total", None)
+        if total is not None:
+            currency = getattr(balance, "currency", "")
+            available = getattr(balance, "available", None)
+            text = f"{total} {currency}".strip()
+            if available is not None:
+                text += f" (доступно {available})"
+            return text
+        return str(balance)
+
+    def refund(self, order_id: str) -> Any:
+        if self.account is None:
+            raise RuntimeError("Аккаунт FunPay не подключён.")
+        return self.account.refund(str(order_id))
+
+    def chat_history(self, chat_id: Any, chat_name: str = "",
+                     limit: int = 10) -> list[Any]:
+        """Последние сообщения чата (кнопка «Больше» в уведомлении)."""
+        if self.account is None:
+            return []
+        histories = self.account.get_chats_histories({chat_id: chat_name})
+        messages: list[Any] = []
+        if isinstance(histories, dict):
+            for value in histories.values():
+                messages.extend(list(value or []))
+        elif histories:
+            messages = list(histories)
+        return messages[-limit:]
+
+    def buyer_viewing(self, user_id: Any) -> str:
+        if self.account is None or not user_id:
+            return ""
+        try:
+            viewing = self.account.get_buyer_viewing(int(user_id))
+        except Exception:
+            return ""
+        return str(getattr(viewing, "description", "") or viewing or "")
+
+    def upload_image(self, data: bytes, image_type: str = "chat") -> Any:
+        if self.account is None:
+            raise RuntimeError("Аккаунт FunPay не подключён.")
+        return self.account.upload_image(data, type=image_type)
+
+    def send_image_to_buyer(self, chat_id: Any, image_id: Any) -> Any:
+        if self.account is None:
+            raise RuntimeError("Аккаунт FunPay не подключён.")
+        return self.account.send_image(chat_id, image_id)

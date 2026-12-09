@@ -1,0 +1,41 @@
+"""Локализация Telegram-панели: русский и английский.
+
+Покрыты навигация и заголовки разделов; длинные подсказки мастера и
+редкие экраны могут оставаться на русском — это честно отмечено в README.
+Язык хранится в конфиге telegram.language, переключается в панели.
+"""
+from __future__ import annotations
+
+STRINGS: dict[str, dict[str, str]] = {
+    "ru": {
+        "menu_title": "🪐 <b>SpaceFunPay — панель управления</b>\nВыберите раздел:",
+        "status": "📊 Статус", "modules": "⚙️ Модули",
+        "delivery": "🚀 Автовыдача", "answers": "💬 Автоответы",
+        "templates": "✏️ Шаблоны", "lots": "🏷 Мои лоты",
+        "stats": "📈 Статистика", "users": "👥 Пользователи",
+        "blacklist": "🚫 Чёрный список", "settings": "🛠 Настройки",
+        "funpay": "🔑 FunPay", "notify": "🔔 Уведомления",
+        "raise": "⬆️ Поднятие лотов", "plugins": "🧩 Плагины",
+        "system": "🖥 Система и логи", "update": "🔄 Обновить бота",
+        "back": "⬅️ Назад", "to_menu": "⬅️ В меню",
+        "language": "🌐 Язык панели",
+    },
+    "en": {
+        "menu_title": "🪐 <b>SpaceFunPay — control panel</b>\nChoose a section:",
+        "status": "📊 Status", "modules": "⚙️ Modules",
+        "delivery": "🚀 Auto-delivery", "answers": "💬 Auto-replies",
+        "templates": "✏️ Templates", "lots": "🏷 My lots",
+        "stats": "📈 Statistics", "users": "👥 Users",
+        "blacklist": "🚫 Blacklist", "settings": "🛠 Settings",
+        "funpay": "🔑 FunPay", "notify": "🔔 Notifications",
+        "raise": "⬆️ Lot raising", "plugins": "🧩 Plugins",
+        "system": "🖥 System & logs", "update": "🔄 Update bot",
+        "back": "⬅️ Back", "to_menu": "⬅️ To menu",
+        "language": "🌐 Panel language",
+    },
+}
+
+
+def tr(language: str, key: str) -> str:
+    table = STRINGS.get(language) or STRINGS["ru"]
+    return table.get(key) or STRINGS["ru"].get(key) or key

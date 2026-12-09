@@ -42,6 +42,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "token": "",
         "admin_ids": [],
         "notification_chat_ids": [],
+        "proxy": None,       # прокси для Telegram API (http:// или socks5://)
+        "language": "ru",    # язык панели: "ru" | "en"
     },
     "modules": {
         "auto_delivery": True,
@@ -51,11 +53,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "greeting": False,
         "restore_lots": True,
         "deactivate_empty": True,
+        "thank_you": False,      # благодарность покупателю после выдачи
+        "order_confirm_reply": False,  # ответ при подтверждении заказа (CLOSED)
+        "multi_delivery": True,  # выдавать по количеству единиц в заказе
+        "review_reply": False,   # автоответ на отзыв покупателя
+        "blacklist": True,       # чёрный список: не отвечать и не выдавать
+        "low_stock": True,       # предупреждение о низком остатке склада
     },
     "raise": {
         "check_interval_seconds": 300,
         "min_interval_seconds": 3600,
-        "exclude_category_ids": [],
+        "exclude_category_ids": [],   # устаревший ключ, мигрирует в disabled
+        "disabled_category_ids": [],  # категории, где поднятие выключено вручную
+        "cache_ttl_seconds": 21600,   # как часто перечитывать свои лоты (6 часов)
+        "stagger_seconds": 10,        # пауза между поднятиями разных категорий
     },
     "delivery": {
         # Правило: {"name": "...", "subcategory_id": 123|null, "lot_id": 456|null,
@@ -66,12 +77,65 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "Здравствуйте, $username! Товар по заказу #$order_id временно закончился. "
             "Продавец уже получил уведомление и скоро всё решит."
         ),
+        "delay_seconds": 0,        # задержка перед выдачей товара
+        "low_stock_threshold": 3,  # предупреждать, когда осталось <= этого числа
     },
     "auto_response": {
         "greeting_text": "Здравствуйте, $username! Чем могу помочь?",
         # Правило: {"trigger": "привет", "mode": "exact"|"contains",
         #           "response": "...", "enabled": true}
         "rules": [],
+        "cooldown_seconds": 0,     # мин. пауза между автоответами в одном чате
+        "only_first_message": False,  # автоответ только на первое сообщение чата
+    },
+    # Шаблоны сообщений по событиям (редактируются в панели: Шаблоны).
+    # greeting/out_of_stock при миграции подтягиваются из старых ключей.
+    "templates": {
+        "greeting": "Здравствуйте, $username! Чем могу помочь?",
+        "out_of_stock": (
+            "Здравствуйте, $username! Товар по заказу #$order_id временно закончился. "
+            "Продавец уже получил уведомление и скоро всё решит."
+        ),
+        "thank_you": (
+            "Спасибо за покупку, $username! Если товар подошёл, буду благодарен "
+            "за отзыв по заказу #$order_id ⭐"
+        ),
+        "review_reply": "Спасибо за отзыв, $username! Рады, что всё понравилось ⭐",
+        "delivery": (
+            "Здравствуйте, $username! Спасибо за покупку.\n"
+            "Ваш товар по заказу #$order_id:\n$goods\n"
+            "Если что-то не работает — напишите сюда, помогу."
+        ),
+    },
+    # Чёрный список покупателей: ни автоответов, ни автовыдачи.
+    "blacklist": {
+        "usernames": [],
+        "user_ids": [],
+        # Независимые блокировки для покупателей из чёрного списка:
+        "block_delivery": True,
+        "block_response": True,
+        "block_notify_messages": False,
+        "block_notify_orders": False,
+        "block_notify_commands": False,
+    },
+    # Заготовки ответов покупателям (отправка из уведомлений).
+    "reply_templates": [],
+    # Ответы на отзывы по оценке: {"1": {"enabled": bool, "text": "..."}, ...}
+    "review_reply": {},
+    # Подпись в начале исходящих сообщений покупателям ("" — без подписи).
+    "watermark": "",
+    "greeting": {
+        "cooldown_days": 2,
+        "only_new_chats": True,
+        "ignore_system": True,
+    },
+    # Список прокси FunPay для выбора в панели.
+    "proxies": [],
+    # Типы уведомлений по чатам: {"<chat_id>": {"new_order": false, ...}}
+    "notification_chats": {},
+    "plugins": {
+        "disabled": [],  # имена файлов плагинов без .py, которые не загружать
+        "pinned": [],    # закреплённые плагины (сверху списка)
     },
     "notifications": {
         "new_order": True,
@@ -79,6 +143,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "delivery": True,
         "raise": True,
         "order_status": True,
+        "review": True,
+        "low_stock": True,
+        "system": True,
+        "command": True,
+        "bot_start": True,
     },
 }
 
@@ -110,9 +179,16 @@ class Config:
             if not isinstance(raw, dict):
                 raise ValueError(f"Конфиг {path} должен быть JSON-объектом.")
             data = _deep_merge(DEFAULT_CONFIG, raw)
+            _migrate(data, raw)
         else:
             data = copy.deepcopy(DEFAULT_CONFIG)
         return cls(path=path, data=data)
+
+    def reload(self) -> None:
+        """Перечитать конфиг с диска (после восстановления бэкапа)."""
+        fresh = Config.load(self.path)
+        with self._lock:
+            self.data = fresh.data
 
     def save(self) -> None:
         with self._lock:
@@ -188,8 +264,189 @@ class Config:
             self.section("modules")[name] = bool(enabled)
             self.save()
 
+    def notification_enabled_for_chat(self, chat_id: object,
+                                      name: str | None) -> bool:
+        """Включён ли тип уведомления для конкретного чата (поверх общих)."""
+        if not name:
+            return True
+        per_chat = (self.data.get("notification_chats") or {}).get(str(chat_id)) or {}
+        if name in per_chat:
+            return bool(per_chat[name])
+        return self.notification_enabled(name)
+
     def notification_enabled(self, name: str) -> bool:
         return bool(self.section("notifications").get(name, True))
+
+
+    # --- язык и прокси Telegram ------------------------------------------------
+    @property
+    def language(self) -> str:
+        lang = str(self.section("telegram").get("language") or "ru").lower()
+        return lang if lang in ("ru", "en", "uk") else "ru"
+
+    @property
+    def telegram_proxy(self) -> str | None:
+        proxy = self.section("telegram").get("proxy")
+        if not proxy:
+            return None
+        if isinstance(proxy, dict):
+            proxy = proxy.get("https") or proxy.get("http")
+        proxy = str(proxy).strip()
+        return proxy or None
+
+    # --- шаблоны -----------------------------------------------------------------
+    def template(self, name: str) -> str:
+        """Текст шаблона события с откатом на старые ключи конфига."""
+        value = self.section("templates").get(name)
+        if value:
+            return str(value)
+        if name == "greeting":
+            return str(self.section("auto_response").get("greeting_text") or "")
+        if name == "out_of_stock":
+            return str(self.section("delivery").get("out_of_stock_template") or "")
+        return ""
+
+    def set_template(self, name: str, text: str) -> None:
+        with self._lock:
+            self.section("templates")[name] = text
+            # Старые ключи держим в синхроне для отката на прошлую версию.
+            if name == "greeting":
+                self.section("auto_response")["greeting_text"] = text
+            if name == "out_of_stock":
+                self.section("delivery")["out_of_stock_template"] = text
+            self.save()
+
+    # --- админы панели -------------------------------------------------------------
+    def add_admin(self, user_id: int) -> tuple[bool, str]:
+        user_id = int(user_id)
+        with self._lock:
+            ids = self.admin_ids
+            if user_id in ids:
+                return False, f"ID {user_id} уже в списке админов."
+            ids.append(user_id)
+            self.section("telegram")["admin_ids"] = ids
+            self.save()
+            return True, f"Админ {user_id} добавлен."
+
+    def remove_admin(self, user_id: int, actor_id: int | None = None) -> tuple[bool, str]:
+        """Убрать админа. Нельзя убрать последнего и самого себя."""
+        user_id = int(user_id)
+        with self._lock:
+            ids = self.admin_ids
+            if user_id not in ids:
+                return False, f"ID {user_id} нет в списке админов."
+            if actor_id is not None and int(actor_id) == user_id:
+                return False, "Нельзя удалить самого себя из админов."
+            if len(ids) <= 1:
+                return False, "Нельзя удалить последнего админа — панель станет недоступна."
+            ids.remove(user_id)
+            self.section("telegram")["admin_ids"] = ids
+            self.save()
+            return True, f"Админ {user_id} удалён."
+
+    # --- чёрный список ---------------------------------------------------------------
+    def is_blacklisted(self, username: str | None = None,
+                       user_id: Any = None) -> bool:
+        if not self.module_enabled("blacklist"):
+            return False
+        blacklist = self.section("blacklist")
+        if user_id not in (None, ""):
+            try:
+                if int(user_id) in _int_list(blacklist.get("user_ids")):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        if username:
+            names = {str(n).strip().casefold()
+                     for n in blacklist.get("usernames") or []}
+            return str(username).strip().casefold() in names
+        return False
+
+    def blacklist_add(self, entry: str) -> tuple[bool, str]:
+        entry = str(entry).strip().lstrip("@")
+        if not entry:
+            return False, "Пустая запись."
+        with self._lock:
+            blacklist = self.section("blacklist")
+            if entry.isdigit():
+                ids = _int_list(blacklist.get("user_ids"))
+                if int(entry) in ids:
+                    return False, f"ID {entry} уже в чёрном списке."
+                ids.append(int(entry))
+                blacklist["user_ids"] = ids
+            else:
+                names = [str(n) for n in blacklist.get("usernames") or []]
+                if entry.casefold() in {n.casefold() for n in names}:
+                    return False, f"«{entry}» уже в чёрном списке."
+                names.append(entry)
+                blacklist["usernames"] = names
+            self.save()
+            return True, f"«{entry}» добавлен в чёрный список."
+
+    def blacklist_remove(self, entry: str) -> tuple[bool, str]:
+        entry = str(entry).strip().lstrip("@")
+        with self._lock:
+            blacklist = self.section("blacklist")
+            if entry.isdigit():
+                ids = _int_list(blacklist.get("user_ids"))
+                if int(entry) not in ids:
+                    return False, f"ID {entry} нет в чёрном списке."
+                ids.remove(int(entry))
+                blacklist["user_ids"] = ids
+            else:
+                names = [str(n) for n in blacklist.get("usernames") or []]
+                kept = [n for n in names if n.casefold() != entry.casefold()]
+                if len(kept) == len(names):
+                    return False, f"«{entry}» нет в чёрном списке."
+                blacklist["usernames"] = kept
+            self.save()
+            return True, f"«{entry}» убран из чёрного списка."
+
+    # --- экспорт / импорт --------------------------------------------------------------
+    def export_masked(self) -> dict[str, Any]:
+        """Копия конфига для экспорта: секреты замаскированы."""
+        data = copy.deepcopy(self.data)
+        for section, key in SECRET_PATHS:
+            if isinstance(data.get(section), dict) and data[section].get(key):
+                data[section][key] = MASKED
+        # Прокси могут содержать логин/пароль — маскируем целиком.
+        for section in ("funpay", "telegram"):
+            if isinstance(data.get(section), dict) and data[section].get("proxy"):
+                data[section]["proxy"] = MASKED
+        return data
+
+    def import_data(self, incoming: Any) -> tuple[bool, str]:
+        """Импорт конфига из файла. Текущие секреты сохраняются, если в
+        импортируемом файле они замаскированы или отсутствуют."""
+        if not isinstance(incoming, dict):
+            return False, "Файл не похож на конфиг SpaceFunPay (нужен JSON-объект)."
+        if not any(k in incoming for k in ("funpay", "telegram", "modules")):
+            return False, "В файле нет секций SpaceFunPay — это не наш конфиг."
+        with self._lock:
+            current_secrets = {
+                (section, key): (self.data.get(section) or {}).get(key)
+                for section, key in SECRET_PATHS
+            }
+            current_proxies = {
+                section: (self.data.get(section) or {}).get("proxy")
+                for section in ("funpay", "telegram")
+            }
+            data = _deep_merge(DEFAULT_CONFIG, incoming)
+            _migrate(data, incoming)
+            for (section, key), value in current_secrets.items():
+                incoming_value = (incoming.get(section) or {}).get(key)
+                if not incoming_value or incoming_value == MASKED:
+                    data[section][key] = value
+            for section, value in current_proxies.items():
+                incoming_value = (incoming.get(section) or {}).get("proxy")
+                if not incoming_value or incoming_value == MASKED:
+                    data[section]["proxy"] = value
+            if not _int_list(data["telegram"].get("admin_ids")):
+                # Импорт без админов отрезал бы доступ к панели.
+                data["telegram"]["admin_ids"] = self.admin_ids
+            self.data = data
+            self.save()
+            return True, "Конфиг импортирован. Секреты (golden_key, токен) сохранены текущие."
 
     # --- проверка готовности ---------------------------------------------------
     def problems(self) -> list[str]:
@@ -208,6 +465,33 @@ class Config:
     @property
     def is_ready(self) -> bool:
         return not self.problems()
+
+
+def _migrate(data: dict[str, Any], raw: dict[str, Any]) -> None:
+    """Миграция конфига старых версий (<=1.1.x) на месте, без потери данных.
+
+    - шаблоны приветствия/пустого склада переезжают в секцию templates,
+      если там ещё дефолт, а в старых ключах задан свой текст;
+    - raise.exclude_category_ids объединяется в disabled_category_ids.
+    Старые ключи не удаляем: откат на старую версию продолжит работать.
+    """
+    templates = data.setdefault("templates", {})
+    raw_templates = raw.get("templates") if isinstance(raw.get("templates"), dict) else {}
+    old_greeting = (raw.get("auto_response") or {}).get("greeting_text")
+    if old_greeting and "greeting" not in raw_templates:
+        templates["greeting"] = old_greeting
+    old_oos = (raw.get("delivery") or {}).get("out_of_stock_template")
+    if old_oos and "out_of_stock" not in raw_templates:
+        templates["out_of_stock"] = old_oos
+    raise_cfg = data.setdefault("raise", {})
+    disabled = {int(i) for i in _int_list(raise_cfg.get("disabled_category_ids"))}
+    disabled.update(int(i) for i in _int_list(raise_cfg.get("exclude_category_ids")))
+    raise_cfg["disabled_category_ids"] = sorted(disabled)
+
+
+# Ключи, которые нельзя отдавать в экспорте конфига открытым текстом.
+SECRET_PATHS = (("funpay", "golden_key"), ("telegram", "token"))
+MASKED = "***"
 
 
 def _int_list(value: Any) -> list[int]:

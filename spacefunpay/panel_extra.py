@@ -1698,10 +1698,12 @@ class PanelExtraMixin:
                 f"(режим {'с кэшбеком' if native.cashback_mode() == 'with' else 'без кэшбека'}, "
                 f"{group_label})",
                 f"🧾 Себестоимость: {breakdown['cost']:.2f} ₽",
-                f"🏦 Комиссия на вывод {breakdown['fee_percent']:g}%: "
-                f"+{breakdown['fee']:.2f} ₽",
                 f"💵 Мин. прибыль: +{breakdown['min_profit']:g} ₽",
-                "📊 Ставка СБП категории: "
+                f"🏦 Комиссия на вывод {breakdown['fee_percent']:g}% "
+                f"от цены продажи: +{breakdown['fee']:.2f} ₽",
+                f"🏷 Цена продажи (базовая): "
+                f"{breakdown['base_needed']:.2f} ₽",
+                "📊 Ставка СБП от цены продажи: "
                 + (f"+{(coef - 1) * 100:.2f}%" if coef
                    else "ещё не проверена"),
                 f"🛡 Итоговый мин по СБП: {floor:.2f} ₽",

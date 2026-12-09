@@ -35,27 +35,28 @@ class TestCashbackMath(unittest.TestCase):
         self.assertEqual(cashback_amount(0), 0)
 
     def test_floor_formula_with_cashback(self):
-        # Покупка 100, кэшбек 1 → 99, комиссия 3% → +2.97,
-        # прибыль 10 → 111.97, ставка СБП 1.16 → 129.89.
+        # Покупка 100, кэшбек 1 → 99, прибыль 10, комиссия 3% от
+        # цены продажи: (99 + 10) / 0.97 = 112.37 базовая,
+        # ставка СБП 1.16 от неё → 130.35.
         b = purchase_floor_breakdown(100, 1.16, min_profit=10,
                                      fee_percent=3, cashback_applies=True)
         self.assertEqual(b["cashback"], 1)
         self.assertEqual(b["cost"], 99)
-        self.assertEqual(b["fee"], 2.97)
-        self.assertEqual(b["base_needed"], 111.97)
-        self.assertEqual(b["floor"], 129.89)
-        # Без кэшбека: 100 + 3 + 10 = 113, по СБП 131.08.
+        self.assertEqual(b["fee"], 3.37)
+        self.assertEqual(b["base_needed"], 112.37)
+        self.assertEqual(b["floor"], 130.35)
+        # Без кэшбека: (100 + 10) / 0.97 = 113.40, по СБП 131.54.
         b2 = purchase_floor_breakdown(100, 1.16, min_profit=10,
                                       fee_percent=3, cashback_applies=False)
         self.assertEqual(b2["cashback"], 0)
-        self.assertEqual(b2["floor"], 131.08)
+        self.assertEqual(b2["floor"], 131.54)
 
     def test_effective_min_price_purchase(self):
         rule = {"purchase_price": 100.0}
         self.assertEqual(NativeModules.effective_min_price(
-            rule, 1.16, 10, cashback_applies=True), 129.89)
+            rule, 1.16, 10, cashback_applies=True), 130.35)
         self.assertEqual(NativeModules.effective_min_price(
-            rule, 1.16, 10, cashback_applies=False), 131.08)
+            rule, 1.16, 10, cashback_applies=False), 131.54)
         # Собственный пол выше — действует больший.
         high = {"purchase_price": 100.0, "min_price": 500.0}
         self.assertEqual(NativeModules.effective_min_price(
@@ -178,9 +179,9 @@ class TestCashbackPanel(PanelBase):
         self.assertIn("🛒 Цена покупки без кэшбека: 100.00 ₽", text)
         self.assertIn("💳 Кэшбек: −1.00 ₽", text)
         self.assertIn("🧾 Себестоимость: 99.00 ₽", text)
-        self.assertIn("🏦 Комиссия на вывод 3%: +2.97 ₽", text)
+        self.assertIn("🏦 Комиссия на вывод 3% от цены продажи: +3.37 ₽", text)
         self.assertIn("💵 Мин. прибыль: +10 ₽", text)
-        self.assertIn("🛡 Итоговый мин по СБП: 129.89 ₽", text)
+        self.assertIn("🛡 Итоговый мин по СБП: 130.35 ₽", text)
         buttons = [d for _t, d in self.last_buttons()]
         self.assertIn("nat:demp_r_edit:111:purchase_price", buttons)
 

@@ -358,18 +358,22 @@ def purchase_floor_breakdown(purchase_price: float,
                              cashback_applies: bool = False) -> dict:
     """Разбор пола цены продажи от обычной цены покупки без кэшбека.
 
-    Себестоимость: цена покупки минус кэшбек (если режим «с кэшбеком»
-    и игра в группе изменения кэшбека), плюс комиссия на вывод,
-    плюс мин. прибыль; итог — в СБП-цене покупателя по ставке
-    категории. Пример: покупка 100, кэшбек 1 → 99, комиссия 3% →
-    101.97, + прибыль, × ставка СБП.
+    Комиссия на вывод берётся от цены продажи самой (поле «Цена»
+    лота), ставка СБП — тоже от неё. Пол базовой цены продажи
+    покрывает себестоимость (покупка минус кэшбек по режиму) +
+    мин. прибыль + комиссию от самой цены продажи:
+    цена_продажи = (себестоимость + прибыль) / (1 − комиссия).
+    Мин по СБП = цена_продажи × ставка СБП категории.
+    Пример: покупка 100, кэшбек 1 → 99, прибыль 10 →
+    (99 + 10) / 0.97 = 112.37 базовая, ×1.16 = 130.35 по СБП.
     """
     purchase = float(purchase_price or 0)
     cashback = cashback_amount(purchase) if cashback_applies else 0.0
     cost = purchase - cashback
-    fee = round(cost * float(fee_percent or 0) / 100, 2)
     profit = float(min_profit or 0)
-    base_needed = round(cost + fee + profit, 2)
+    fee_rate = min(0.99, max(0.0, float(fee_percent or 0) / 100))
+    base_needed = round((cost + profit) / (1 - fee_rate), 2)
+    fee = round(base_needed * fee_rate, 2)
     floor = round(base_needed * (coef or 1), 2)
     return {"purchase_price": purchase, "cashback": cashback,
             "cost": round(cost, 2), "fee_percent": float(fee_percent or 0),

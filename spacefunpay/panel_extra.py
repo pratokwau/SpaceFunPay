@@ -1343,6 +1343,8 @@ class PanelExtraMixin:
               "nat:price_mode:auto")],
             [("🔄 Обновить (цикл сейчас)", "nat:price_run"),
              ("ℹ️ Инструкция", "nat:demp_help")],
+            [(f"💳 Кэшбек: {'с кэшбеком' if cfg.get('cashback_mode') == 'with' else 'без кэшбека'}",
+              "nat:demp_cashback")],
         ]
         for cat_key, game in page_items:
             rows.append([(
@@ -1381,6 +1383,10 @@ class PanelExtraMixin:
             + (" (пол не ниже цена + прибыль по СБП)"
                if float(cfg.get('min_profit') or 0) > 0
                else " (выключена)") + "\n"
+            f"💳 Кэшбек: режим "
+            f"{'с кэшбеком' if cfg.get('cashback_mode') == 'with' else 'без кэшбека'}"
+            f" · комиссия на вывод "
+            f"{float(cfg.get('withdraw_fee_percent', 3)):g}%\n"
             f"📦 Правил: {len(rules)} · активных: {active}\n\n"
             "Выбери игру → раздел → лот.\n\n"
             "Мин. цена задаётся просто ценой — пол по СБП бот ставит "
@@ -1391,6 +1397,84 @@ class PanelExtraMixin:
                if rules else
                "Лоты добавляются массово в один тап: ключи и мин. цена "
                "заполняются автоматически из лота и шаблона."),
+            rows, message_id)
+
+    # --- кэшбек банка в демпинге (1.9.7) -----------------------------------
+    CASHBACK_GROUP_TITLES = {
+        "cashback_games": "💳 Игры с изменением кэшбека",
+        "cashback_no_games": "🚫 Игры без кэшбека",
+        "cashback_frozen_games": "🧊 Игры без изменения цены",
+    }
+
+    def _show_demp_cashback(self, chat_id: int,
+                            message_id: int | None = None) -> None:
+        native = self.native
+        cfg = native.settings("price_optimizer")
+        mode = native.cashback_mode()
+        rows = []
+        for group, title in self.CASHBACK_GROUP_TITLES.items():
+            count = len(cfg.get(group) or [])
+            rows.append([(f"{title}: {count}",
+                          f"nat:demp_cb_games:{group}:0")])
+        rows.append([
+            ("Режим: с кэшбеком" + (" ✅" if mode == "with" else ""),
+             "nat:demp_cb_mode:with"),
+            ("Режим: без кэшбека" + (" ✅" if mode != "with" else ""),
+             "nat:demp_cb_mode:without")])
+        rows.append([(
+            f"🏦 Комиссия на вывод: {native.withdraw_fee_percent():g}%",
+            "nat:demp_cb_fee")])
+        rows.append([("⬅️ Назад", "nat:price")])
+        self._show(
+            chat_id,
+            "💳 <b>Кэшбек в демпинге</b>\n\n"
+            "Банк даёт кэшбек 1 ₽ за каждые целые 100 ₽ покупки "
+            "(100 ₽ → 1 ₽, 1000 ₽ → 10 ₽).\n\n"
+            f"🎛 Режим сейчас: "
+            f"{'с кэшбеком' if mode == 'with' else 'без кэшбека'}\n"
+            f"🏦 Комиссия на вывод: {native.withdraw_fee_percent():g}%\n\n"
+            "💳 Игры с изменением кэшбека — в режиме «с кэшбеком» "
+            "себестоимость товара ниже на кэшбек (купил за 100 ₽ — "
+            "по факту 99 ₽).\n"
+            "🚫 Игры без кэшбека — себестоимость обычная цена покупки.\n"
+            "🧊 Игры без изменения цены — демпинг цены не трогает "
+            "вообще, какая стоит, такая и стоит.\n\n"
+            "Игра может быть только в одной группе. В лоте демпинга "
+            "укажи обычную цену покупки без кэшбека — бот сам добавит "
+            "комиссию на вывод, мин. прибыль и ставку СБП.",
+            rows, message_id)
+
+    def _show_demp_cashback_games(self, chat_id: int, group: str,
+                                  message_id: int | None = None,
+                                  page: int = 0) -> None:
+        if group not in self.CASHBACK_GROUP_TITLES:
+            self._show_demp_cashback(chat_id, message_id)
+            return
+        games = self._demp_hierarchy(self.native.price_rules())
+        items = sorted(games.items(),
+                       key=lambda kv: kv[1]["name"].casefold())
+        page_items, page, total = paginate(items, page, per_page=10)
+        rows = []
+        for cat_key, game in page_items:
+            current = self.native.cashback_group_of(cat_key)
+            mark = "✅" if current == group else "⬜"
+            other = ""
+            if current and current != group:
+                other = " · сейчас: " + self.CASHBACK_GROUP_TITLES[
+                    current].split(" ", 1)[1]
+            rows.append([(
+                f"{mark} 🎮 {clip_label(game['name'], 32)} · "
+                f"правил: {game['total']}{other}",
+                f"nat:demp_cb_toggle:{group}:{cat_key}:{page}")])
+        nav = page_nav_row(f"nat:demp_cb_games:{group}", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("⬅️ Назад", "nat:demp_cashback")])
+        self._show(
+            chat_id,
+            f"{self.CASHBACK_GROUP_TITLES[group]}\n\n"
+            "Тапай игры, чтобы добавить или убрать. Игра может быть "
+            "только в одной группе: выбор здесь снимает её из других.",
             rows, message_id)
 
     def _demp_hierarchy(self, rules: dict) -> dict:
@@ -1541,8 +1625,14 @@ class PanelExtraMixin:
                 str(sub_id)) or {}
             coef = float(coef["coef"]) if coef.get("coef") else None
         base_price = float(rule.get("min_base_price") or 0)
+        purchase_price = float(rule.get("purchase_price") or 0)
         min_profit = native.min_profit()
-        floor = native.effective_min_price(rule, coef, min_profit)
+        game_key = str(cached.get("category_id") or "none")
+        floor = native.effective_min_price(
+            rule, coef, min_profit,
+            cashback_applies=native.cashback_applies(game_key),
+            fee_percent=native.withdraw_fee_percent())
+        breakdown = native.floor_breakdown(rule, coef, game_key)
         # Аккуратными блоками: лот, место, деньги, подсказка. Каждая
         # величина своей подписанной строкой, между блоками пустая.
         info_lines = [f"🏷 {_esc(title)}"]
@@ -1571,6 +1661,29 @@ class PanelExtraMixin:
                f"{min_profit:g} ₽, по СБП)" if min_profit > 0 else ""),
             f"💰 Макс. цена по СБП: {rule.get('max_price', 99999)} ₽",
         ]
+        if breakdown is not None:
+            group = native.cashback_group_of(game_key)
+            group_label = {
+                "cashback_games": "игра с изменением кэшбека",
+                "cashback_no_games": "игра без кэшбека",
+                "cashback_frozen_games": "игра без изменения цены — "
+                                         "демпинг цену не трогает",
+            }.get(group or "", "игра не в группах кэшбека")
+            money_lines += [
+                "",
+                f"🛒 Цена покупки без кэшбека: {purchase_price:.2f} ₽",
+                f"💳 Кэшбек: −{breakdown['cashback']:.2f} ₽ "
+                f"(режим {'с кэшбеком' if native.cashback_mode() == 'with' else 'без кэшбека'}, "
+                f"{group_label})",
+                f"🧾 Себестоимость: {breakdown['cost']:.2f} ₽",
+                f"🏦 Комиссия на вывод {breakdown['fee_percent']:g}%: "
+                f"+{breakdown['fee']:.2f} ₽",
+                f"💵 Мин. прибыль: +{breakdown['min_profit']:g} ₽",
+                "📊 Ставка СБП категории: "
+                + (f"+{(coef - 1) * 100:.2f}%" if coef
+                   else "ещё не проверена"),
+                f"🛡 Итоговый мин по СБП: {floor:.2f} ₽",
+            ]
         if last.get("price") is not None:
             money_lines.append(
                 f"🎯 Последняя цель: {float(last['price']):.2f} ₽")
@@ -1595,6 +1708,9 @@ class PanelExtraMixin:
               f"nat:demp_r_edit:{lot_id}:min_price"),
              (f"💰 Макс: {rule.get('max_price', 99999)} ₽",
               f"nat:demp_r_edit:{lot_id}:max_price")],
+            [(f"🛒 Цена покупки: {purchase_price:.2f} ₽"
+              if purchase_price > 0 else "🛒 Цена покупки: не задана",
+              f"nat:demp_r_edit:{lot_id}:purchase_price")],
             [(f"📏 Шаг: {rule.get('price_step', 0.01)}",
               f"nat:demp_r_edit:{lot_id}:price_step"),
              (f"🔢 Округл.: {rule.get('rounding', 0.01)}",
@@ -1868,6 +1984,33 @@ class PanelExtraMixin:
                 "сразу, без рестарта. 0 — выключить.\n\n"
                 "Пришли сумму, например 50 или 12.5. /cancel — отмена.",
                 [[("⬅️ Отмена", "nat:price")]])
+        elif action == "demp_cashback":
+            self._show_demp_cashback(chat_id, message_id)
+        elif action.startswith("demp_cb_games:"):
+            _, group, page = action.split(":", 2)
+            self._show_demp_cashback_games(chat_id, group, message_id,
+                                           int(page or 0))
+        elif action.startswith("demp_cb_toggle:"):
+            _, group, cat_key, page = action.split(":", 3)
+            native.toggle_cashback_game(group, cat_key)
+            self._show_demp_cashback_games(chat_id, group, message_id,
+                                           int(page or 0))
+        elif action.startswith("demp_cb_mode:"):
+            mode = action.rsplit(":", 1)[1]
+            native.set_setting("price_optimizer", "cashback_mode",
+                               "with" if mode == "with" else "without")
+            self._show_demp_cashback(chat_id, message_id)
+        elif action == "demp_cb_fee":
+            self._pending[user_id] = {"action": "demp_cashback_fee",
+                                      "data": {}}
+            self._screen(
+                chat_id,
+                "🏦 <b>Комиссия на вывод</b>\n\n"
+                f"Сейчас: {native.withdraw_fee_percent():g}%.\n"
+                "Процент, который бот добавляет к себестоимости "
+                "товара при расчёте пола цены. Пришли число, "
+                "например 3 или 2.5. /cancel — отмена.",
+                [[("⬅️ Отмена", "nat:demp_cashback")]])
         elif action == "demp_currency":
             self._note(chat_id, "💱 Цены демпинга в рублях: мин. цена "
                                 "задаётся просто ценой, пол по СБП бот "
@@ -1904,7 +2047,13 @@ class PanelExtraMixin:
                 "6. 💵 Мин. прибыль на главном экране демпинга "
                 "прибавляется к цене лота в расчёте пола: ниже "
                 "(цена + прибыль) по СБП бот не опустит.\n"
-                "7. Проверка — по интервалу, который ты задал сам. "
+                "7. 💳 Кэшбек на главном экране демпинга: игры с "
+                "изменением кэшбека, без кэшбека и без изменения цены, "
+                "режим с/без кэшбека и комиссия на вывод. В лоте "
+                "укажи обычную цену покупки без кэшбека — пол бот "
+                "посчитает сам: минус кэшбек, плюс комиссия, прибыль "
+                "и ставка СБП.\n"
+                "8. Проверка — по интервалу, который ты задал сам. "
                 "В режиме уведомлений цены не трогаются, автоцены "
                 "включаются отдельным режимом.",
                 [[("⬅️ Назад", "nat:price")]], message_id)
@@ -1912,7 +2061,7 @@ class PanelExtraMixin:
             self._show_demp_mass_pick(
                 chat_id, message_id, int(action.rsplit(":", 1)[1] or 0))
         elif action.startswith("demp_mass_game:"):
-            _, _, cat_id, page = action.split(":", 3)
+            _, cat_id, page = action.split(":", 2)
             self._show_demp_mass_game(chat_id, cat_id, message_id,
                                       int(page or 0))
         elif action.startswith("demp_mass_yes:"):
@@ -2037,7 +2186,7 @@ class PanelExtraMixin:
                 [[("🗑 Да, удалить", f"nat:demp_r_del_yes:{lot_id}"),
                   ("⬅️ Нет", f"nat:demp_rule:{lot_id}")]], message_id)
         elif action.startswith("demp_r_edit:"):
-            _, _, lot_id, field = action.split(":", 3)
+            _, lot_id, field = action.split(":", 2)
             labels = {
                 "triggers": ("🔍 Ключевые слова",
                              "Пришли ключевые слова через «|», например: "
@@ -2052,6 +2201,13 @@ class PanelExtraMixin:
                               "категории этого лота и поставит мин. цену "
                               "по СБП; ставка перепроверяется по расписанию, "
                               "пол пересчитывается сам."),
+                "purchase_price": ("🛒 Цена покупки без кэшбека",
+                                   "Пришли обычную цену в рублях, за "
+                                   "которую покупаешь товар без кэшбека. "
+                                   "Бот сам вычтет кэшбек (если режим и "
+                                   "игра позволяют), добавит комиссию на "
+                                   "вывод, мин. прибыль и ставку СБП — и "
+                                   "поставит пол цены. 0 — убрать."),
                 "max_price": ("💰 Макс. цена (СБП)",
                               "Пришли макс. цену покупателя по СБП в рублях. "
                               "Выше неё бот не поднимет, даже без конкурентов."),
@@ -2479,7 +2635,8 @@ class PanelExtraMixin:
             self._show_seller_command(chat_id, index)
             return True
         if action in ("demp_interval", "demp_rule_field", "demp_add_manual",
-                      "demp_tpl_field", "demp_min_profit"):
+                      "demp_tpl_field", "demp_min_profit",
+                      "demp_cashback_fee"):
             native = getattr(self, "native", None)
             if native is None:
                 done()
@@ -2501,6 +2658,23 @@ class PanelExtraMixin:
                                     + (" (выключена)." if not value
                                        else ", пол пересчитан."))
                 self._show_demping(chat_id)
+                return True
+            if action == "demp_cashback_fee":
+                try:
+                    value = float(text.replace(",", ".").replace("%", "")
+                                  .strip())
+                    if value < 0 or value > 100:
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Нужен процент от 0 до 100, "
+                                          "например 3. Ещё раз или "
+                                          "/cancel.")
+                    return True
+                native.set_setting("price_optimizer",
+                                   "withdraw_fee_percent", round(value, 2))
+                done()
+                self._note(chat_id, f"🏦 Комиссия на вывод: {value:g}%.")
+                self._show_demp_cashback(chat_id)
                 return True
             if action == "demp_tpl_field":
                 field = str(data.get("field") or "")

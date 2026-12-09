@@ -441,67 +441,114 @@ class TelegramPanel(PanelExtraMixin):
                 datas.append(re.sub(r"\d+", "#", data))
         return tuple(datas)
 
+    # Callback-и действий (тогглы, сортировка, массовые операции):
+    # их нельзя «переигрывать» по кнопке Назад — действие выполнится
+    # второй раз. Для них назад рендерит снапшот экрана.
+    _NAV_ACTION_RE = re.compile(
+        r"(toggle|sort|bulk|speed|refresh|apply|_run|check|scan|"
+        r"mass_yes|bulkdo|pctdo|mod:|ntf:|demp_currency|logs_file|"
+        r"cb_toggle|cb_mode|tpl_rating|tpl_norating|tpl_offline|"
+        r"demp_r_(toggle|norating|offline|rating)|price_mode:|"
+        r"price_interval:|sbp_interval:|time_interval|time_daily|"
+        r"set:(lang|toggle)|raise:cat|csync:toggle|del:test)")
+
     def _nav_record(self, chat_id: int, text: str, rows,
                     screen_id: str | None, fresh: bool = False) -> None:
-        """Записать показанный экран в стек навигации чата."""
+        """Записать показанный экран в стек навигации чата.
+
+        Стек хранит снапшоты экранов (текст + кнопки), а не только
+        callback: назад возвращает именно на экран, откуда пришли.
+        Приглашения ввода, подтверждения и загрузки — transient:
+        в стек не попадают, назад с результата ведёт мимо них.
+        """
         fallback = None
-        kind = "screen"
+        has_cancel = False
         for row in rows or []:
             for label, data in row:
-                if str(label).startswith("⬅️") and fallback is None:
+                label_s = str(label)
+                # ⬅️ без подписи — пагинация, не кнопка назад.
+                if (label_s.startswith("⬅️") and label_s.strip() != "⬅️"
+                        and fallback is None):
                     fallback = str(data)
-                if str(data) == "panel:cancel" or "Отмена" in str(label):
-                    kind = "prompt"
-                if str(data).endswith((":yes", "_yes")) or ":confirm" in str(data):
-                    kind = "confirm"
+                if (str(data) == "panel:cancel"
+                        or "Отмена" in label_s or "⬅️ Нет" in label_s):
+                    has_cancel = True
+        # Transient — только маленький экран с отменой (приглашение
+        # ввода/подтверждение). Обычный раздел, где одна из кнопок
+        # ведёт на подтверждение (nat:confirm в «Заказы и отзывы»),
+        # transient НЕ является.
+        kind = "transient" if has_cancel and len(rows or []) <= 2 \
+            else "screen"
         plain = re.sub(r"<[^>]+>", "", text or "").lstrip()
         if plain.startswith("⏳"):
             kind = "loading"
         signature = self._nav_signature(rows)
+        snapshot = (text, [list(row) for row in (rows or [])])
         current = self._nav_current.get(chat_id)
         if fresh or current is None:
             if fresh:
                 self._nav_stack[chat_id] = []
-            self._nav_current[chat_id] = (screen_id, signature, kind, fallback)
+            self._nav_current[chat_id] = (screen_id, signature, kind,
+                                          fallback, snapshot)
             return
-        cur_id, cur_sig, cur_kind, cur_fallback = current
-        if signature == cur_sig:
-            # Тот же экран перерисован (тоггл, пагинация, прогресс):
-            # уровень стека не растёт, id экрана сохраняем.
-            self._nav_current[chat_id] = (cur_id, signature, kind,
-                                          fallback or cur_fallback)
-            return
+        cur_id, cur_sig, cur_kind, cur_fallback, cur_snapshot = current
         if chat_id in self._nav_suppress_push:
+            # Рендер по кнопке Назад: уровень стека не растёт.
             self._nav_suppress_push.discard(chat_id)
-            self._nav_current[chat_id] = (screen_id, signature, kind, fallback)
+            self._nav_current[chat_id] = (screen_id, signature, kind,
+                                          fallback, snapshot)
             return
-        if cur_kind in ("prompt", "confirm", "loading"):
-            # Уходим с приглашения ввода/подтверждения/загрузки на результат:
-            # назад должен вести не на них, а на экран до них.
-            self._nav_current[chat_id] = (screen_id or fallback, signature,
-                                          kind, fallback)
+        if signature == cur_sig and kind == cur_kind:
+            # Тот же экран перерисован (тоггл, пагинация, прогресс,
+            # заметка сверху): уровень стека не растёт, id сохраняем,
+            # снапшот обновляем свежим видом экрана.
+            self._nav_current[chat_id] = (cur_id, signature, kind,
+                                          fallback or cur_fallback,
+                                          snapshot)
             return
-        back_target = cur_id or cur_fallback
-        if back_target and back_target != screen_id:
+        if cur_kind in ("transient", "loading"):
+            # Уходим с приглашения/подтверждения/загрузки на результат:
+            # назад должен вести не на них, а на экран до них; id
+            # результата — его владелец (fallback), не сам prompt.
+            self._nav_current[chat_id] = (fallback or screen_id,
+                                          signature, kind, fallback,
+                                          snapshot)
+            return
+        back_target = cur_id or cur_fallback or "menu:main"
+        if back_target != screen_id:
             stack = self._nav_stack.setdefault(chat_id, [])
-            if not stack or stack[-1] != back_target:
-                stack.append(back_target)
+            entry = (back_target, cur_snapshot, cur_sig, cur_kind,
+                     cur_fallback)
+            if not stack or stack[-1][0] != back_target \
+                    or stack[-1][2] != cur_sig:
+                stack.append(entry)
             del stack[:-30]
         self._nav_current[chat_id] = (screen_id or fallback, signature,
-                                      kind, fallback)
+                                      kind, fallback, snapshot)
 
     def _nav_back(self, call: Any) -> None:
         """Кнопка «Назад»/«Отмена»: возврат по стеку в меню-источник."""
         chat_id = call.message.chat.id
         self._pending.pop(call.from_user.id, None)
         stack = self._nav_stack.get(chat_id) or []
-        target = stack.pop() if stack else None
-        if not target or target == "panel:back":
+        entry = stack.pop() if stack else None
+        if entry is None:
             current = self._nav_current.get(chat_id)
             fallback = current[3] if current else None
-            target = fallback if fallback and fallback != "panel:back" \
-                else "menu:main"
+            target = fallback if fallback and fallback not in (
+                "panel:back", "panel:cancel") else "menu:main"
+            self._nav_suppress_push.add(chat_id)
+            self._handle_callback(_FakeCall(call, target))
+            return
+        target, snapshot = entry[0], entry[1]
         self._nav_suppress_push.add(chat_id)
+        if snapshot and self._NAV_ACTION_RE.search(str(target)):
+            # Цель — действие, а не экран: рендерим снапшот, действие
+            # второй раз не выполняем.
+            self._rendering_for[chat_id] = target
+            self._show(chat_id, snapshot[0], snapshot[1],
+                       call.message.message_id, screen_id=target)
+            return
         self._handle_callback(_FakeCall(call, target))
 
     def _show(self, chat_id: int, text: str, rows: list[list[tuple[str, str]]] | None = None,

@@ -153,7 +153,7 @@ class Base(unittest.TestCase):
 
 class TestProcess(Base):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.6")
+        self.assertEqual(__version__, "1.9.7")
 
     def test_greeting_any_chat_cooldown_one_day_system_ignored(self):
         # Системное сообщение приветствие не триггерит.

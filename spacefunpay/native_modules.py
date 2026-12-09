@@ -82,6 +82,13 @@ DEFAULT_NATIVE: dict[str, Any] = {
         "currency": "₽",
         "min_profit": 0,           # мин. прибыль ₽ к цене лота в поле;
         # 0 = выключено, задаётся на главном экране демпинга
+        # Кэшбек банка (1.9.7): режим и группы игр. Дефолты текущее
+        # поведение не меняют: режим без кэшбека, группы пусты.
+        "cashback_mode": "without",  # with | without
+        "cashback_games": [],        # игры с изменением кэшбека
+        "cashback_no_games": [],     # игры без кэшбека
+        "cashback_frozen_games": [],  # цена вообще не меняется
+        "withdraw_fee_percent": 3,   # комиссия на вывод, %
         "competitors_limit": 10,
         "notify_admin": True,
         # Шаблон по умолчанию для автозаполнения новых правил (Maxim
@@ -169,6 +176,7 @@ def trigger_matches(triggers: str, title: str) -> bool:
 # старого плагина Maxim убрал — при сохранении правила они вычищаются.
 DEMPING_RULE_FIELDS = (
     "active", "triggers", "min_price", "min_base_price", "max_price",
+    "purchase_price",  # обычная цена покупки без кэшбека (1.9.7)
     "price_step",
     "rounding", "min_rating", "skip_no_rating", "outbid_offline",
     "subcategory_id", "title",
@@ -188,6 +196,8 @@ def normalize_demping_rule(rule: dict[str, Any]) -> dict[str, Any]:
     # производный пол в СБП-цене покупателя (min_base_price * ставка
     # категории), пересчитывается при смене ставки.
     out.setdefault("min_base_price", 0)
+    # 1.9.7: цена покупки без кэшбека; 0 = не задана, пол как раньше.
+    out.setdefault("purchase_price", 0)
     out.setdefault("max_price", 99999)
     out.setdefault("price_step", 0.01)
     out.setdefault("rounding", 0.01)
@@ -322,6 +332,49 @@ def buyer_to_base_price(buyer_price: float, coefficient: float) -> float:
     (и ниже мин. цены правила) из-за округления.
     """
     return math.ceil(buyer_price / coefficient * 1000) / 1000
+
+
+# Группы игр кэшбека: игра только в одной группе (1.9.7).
+CASHBACK_GROUPS = ("cashback_games", "cashback_no_games",
+                   "cashback_frozen_games")
+
+
+def cashback_amount(price: float) -> float:
+    """Кэшбек банка: 1 ₽ за каждые целые 100 ₽ покупки.
+
+    100 → 1, 200 → 2, 1000 → 10, 99 → 0, 150 → 1.
+    """
+    try:
+        value = float(price or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return float(int(value // 100)) if value > 0 else 0.0
+
+
+def purchase_floor_breakdown(purchase_price: float,
+                             coef: float | None,
+                             min_profit: float = 0,
+                             fee_percent: float = 3,
+                             cashback_applies: bool = False) -> dict:
+    """Разбор пола цены продажи от обычной цены покупки без кэшбека.
+
+    Себестоимость: цена покупки минус кэшбек (если режим «с кэшбеком»
+    и игра в группе изменения кэшбека), плюс комиссия на вывод,
+    плюс мин. прибыль; итог — в СБП-цене покупателя по ставке
+    категории. Пример: покупка 100, кэшбек 1 → 99, комиссия 3% →
+    101.97, + прибыль, × ставка СБП.
+    """
+    purchase = float(purchase_price or 0)
+    cashback = cashback_amount(purchase) if cashback_applies else 0.0
+    cost = purchase - cashback
+    fee = round(cost * float(fee_percent or 0) / 100, 2)
+    profit = float(min_profit or 0)
+    base_needed = round(cost + fee + profit, 2)
+    floor = round(base_needed * (coef or 1), 2)
+    return {"purchase_price": purchase, "cashback": cashback,
+            "cost": round(cost, 2), "fee_percent": float(fee_percent or 0),
+            "fee": fee, "min_profit": profit,
+            "base_needed": base_needed, "coef": coef, "floor": floor}
 
 
 def _esc_title(title: str) -> str:
@@ -1149,20 +1202,99 @@ class NativeModules:
                        "на паузе %s сек", subcategory_id, pause)
         return pause
 
+    # --- кэшбек банка (1.9.7) --------------------------------------------------
+    def cashback_mode(self) -> str:
+        mode = str(self.settings("price_optimizer")
+                   .get("cashback_mode") or "without")
+        return "with" if mode == "with" else "without"
+
+    def withdraw_fee_percent(self) -> float:
+        try:
+            return max(0.0, float(self.settings("price_optimizer")
+                                  .get("withdraw_fee_percent", 3)))
+        except (TypeError, ValueError):
+            return 3.0
+
+    def cashback_group_of(self, game_key: Any) -> str | None:
+        """Группа игры: cashback_games / _no_ / _frozen_ или None."""
+        cfg = self.settings("price_optimizer")
+        key = str(game_key)
+        for group in CASHBACK_GROUPS:
+            if key in {str(x) for x in (cfg.get(group) or [])}:
+                return group
+        return None
+
+    def toggle_cashback_game(self, group: str, game_key: Any) -> bool:
+        """Вкл/выкл игру в группе; группы взаимоисключающие.
+
+        Выбор в одной группе снимает игру из остальных. Возвращает
+        True, если игра теперь в этой группе.
+        """
+        if group not in CASHBACK_GROUPS:
+            return False
+        cfg = self.settings("price_optimizer")
+        key = str(game_key)
+        was = key in {str(x) for x in (cfg.get(group) or [])}
+        for name in CASHBACK_GROUPS:
+            games = [str(x) for x in (cfg.get(name) or []) if str(x) != key]
+            if name == group and not was:
+                games.append(key)
+            self.set_setting("price_optimizer", name, games)
+        return not was
+
+    def cashback_applies(self, game_key: Any) -> bool:
+        """Кэшбек учитывается: режим «с кэшбеком» + игра в группе."""
+        return (self.cashback_mode() == "with"
+                and self.cashback_group_of(game_key) == "cashback_games")
+
+    def game_frozen(self, game_key: Any) -> bool:
+        return self.cashback_group_of(game_key) == "cashback_frozen_games"
+
+    @staticmethod
+    def rule_game_key(lot_id: Any, cache: dict[str, Any]) -> str:
+        cached = cache.get(str(lot_id)) or {}
+        cat_id = cached.get("category_id")
+        return str(cat_id) if cat_id else "none"
+
+    def floor_breakdown(self, rule: dict[str, Any],
+                        coef: float | None,
+                        game_key: Any = None) -> dict | None:
+        """Разбор пола от цены покупки или None, если она не задана."""
+        purchase = float(rule.get("purchase_price") or 0)
+        if purchase <= 0:
+            return None
+        return purchase_floor_breakdown(
+            purchase, coef, self.min_profit(),
+            self.withdraw_fee_percent(),
+            self.cashback_applies(game_key))
+
     @staticmethod
     def effective_min_price(rule: dict[str, Any],
                             coef: float | None,
-                            min_profit: float = 0) -> float:
+                            min_profit: float = 0,
+                            cashback_applies: bool = False,
+                            fee_percent: float = 3) -> float:
         """Пол правила в СБП-цене покупателя.
 
         Maxim указывает просто цену (min_base_price), бот сам ставит
         мин. цену по СБП = цена * ставка категории. Общая мин. прибыль
         прибавляется к цене: пол не ниже (цена + мин. прибыль) по СБП;
         если собственный пол правила выше — действует больший.
+
+        Если задана цена покупки без кэшбека (purchase_price), пол
+        считается от неё: минус кэшбек (когда применяется), плюс
+        комиссия на вывод и мин. прибыль, всё по ставке СБП; ниже
+        собственного пола правила не опускаемся.
         """
         base = float(rule.get("min_base_price") or 0)
         own = round(base * coef, 2) if base > 0 and coef \
             else float(rule.get("min_price") or 0)
+        purchase = float(rule.get("purchase_price") or 0)
+        if purchase > 0:
+            breakdown = purchase_floor_breakdown(
+                purchase, coef, min_profit, fee_percent, cashback_applies)
+            stored = float(rule.get("min_price") or 0)
+            return max(own, stored, breakdown["floor"])
         profit = float(min_profit or 0)
         if profit > 0:
             price = base or (own / coef if coef else own)
@@ -1366,6 +1498,11 @@ class NativeModules:
             if not sub_id:
                 stats["skipped"] += 1
                 continue
+            if self.game_frozen(self.rule_game_key(lot_id, cache)):
+                # Игра «без изменения цены»: какая цена стоит, такая
+                # и стоит — ни автоцен, ни уведомлений.
+                stats["skipped"] += 1
+                continue
             by_subcategory.setdefault(int(sub_id), []).append(
                 (str(lot_id), normalize_demping_rule(rule)))
         for sub_id, lots in by_subcategory.items():
@@ -1434,7 +1571,10 @@ class NativeModules:
                 # и ежечасной проверкой, даже между её запусками.
                 effective = dict(rule)
                 effective["min_price"] = self.effective_min_price(
-                    rule, coef, self.min_profit())
+                    rule, coef, self.min_profit(),
+                    cashback_applies=self.cashback_applies(
+                        self.rule_game_key(lot_id, cache)),
+                    fee_percent=self.withdraw_fee_percent())
                 target = target_price(best, effective, current)
                 if target is None:
                     continue

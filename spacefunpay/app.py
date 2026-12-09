@@ -74,6 +74,7 @@ class SpaceFunPayApp:
         # не было дублей сообщений.
         self.chat_sync = ChatSyncService(self.base_dir, self.config)
         self.chat_sync.load()
+        plugin_context.chat_sync = self.chat_sync
         self._disable_old_chat_sync_plugin()
         self.plugins = PluginManager(
             self.base_dir / "plugins", plugin_context,
@@ -108,8 +109,12 @@ class SpaceFunPayApp:
         Его функционал теперь встроен (раздел «Синхронизация чатов»),
         данные уже перенесены в storage/chat_sync. Файл плагина не
         удаляем — только помечаем отключённым в конфиге, чтобы не было
-        дублей сообщений в темах.
+        дублей сообщений в темах. Если встроенная синхронизация
+        выключена, плагин не трогаем: его можно включить как раньше
+        (PluginManager всё равно блокирует его при включённой нативной).
         """
+        if not self.chat_sync.enabled:
+            return
         plugins_dir = self.base_dir / "plugins"
         if not plugins_dir.is_dir():
             return
@@ -146,6 +151,16 @@ class SpaceFunPayApp:
     def run(self) -> int:
         setup_logging(self.base_dir)
         logger.info("🪐 SpaceFunPay %s запускается", __version__)
+        # Сигналы — сразу: SIGTERM во время запуска тоже должен
+        # останавливать процесс, а не убиваться systemd через 90 сек.
+        stop_event = self._stop_requested
+
+        def _signal_handler(signum, frame):  # noqa: ANN001
+            logger.info("Получен сигнал %s, останавливаюсь", signum)
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _signal_handler)
+        signal.signal(signal.SIGINT, _signal_handler)
         for name in ("configs", "storage", "goods", "logs", "plugins"):
             (self.base_dir / name).mkdir(parents=True, exist_ok=True)
 
@@ -188,14 +203,6 @@ class SpaceFunPayApp:
 
         self.panel.greet_admins()
 
-        stop_event = self._stop_requested
-
-        def _signal_handler(signum, frame):  # noqa: ANN001
-            logger.info("Получен сигнал %s, останавливаюсь", signum)
-            stop_event.set()
-
-        signal.signal(signal.SIGTERM, _signal_handler)
-        signal.signal(signal.SIGINT, _signal_handler)
         # Уведомление о запуске (тип bot_start) с аккаунтом и балансом.
         if self.config.notification_enabled("bot_start"):
             account_line = (f"Аккаунт FunPay: {self.engine.username}"
@@ -206,10 +213,23 @@ class SpaceFunPayApp:
                 kind="bot_start")
         stop_event.wait()
 
-        self.engine.stop()
-        self.panel.stop()
+        self.shutdown()
         logger.info("SpaceFunPay остановлен")
-        return 0
+        # Не-демонные потоки пулов (telebot worker pool, executor-ы
+        # плагинов/синка) иначе держат процесс до SIGKILL от systemd
+        # через 90 сек. Вся очистка выше уже сделана — выходим сразу.
+        logging.shutdown()
+        os._exit(0)
+
+    def shutdown(self) -> None:
+        """Остановка всех подсистем без ожидания долгих потоков."""
+        for stop in (self.engine.stop, self.chat_sync.shutdown,
+                     self.plugins.shutdown, self.panel.stop):
+            try:
+                stop()
+            except Exception:  # noqa: BLE001 - остановка не должна висеть
+                logger.debug("Ошибка при остановке %s", stop,
+                             exc_info=True)
 
 
 def main(argv: list[str] | None = None) -> int:

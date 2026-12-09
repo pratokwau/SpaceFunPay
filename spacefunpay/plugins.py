@@ -31,6 +31,13 @@ from typing import Any, Callable, Iterator
 from .cardinal_compat import (CardinalCompatRuntime, has_ad_markers,
                               install_shims, mask_tokens, sanitize_ad_text,
                               sanitize_plugin_source)
+from .chat_sync import OLD_PLUGIN_UUID
+
+OLD_CHAT_SYNC_BLOCKED = (
+    "заменён встроенной «Синхронизацией чатов» SpaceFunPay "
+    "(/menu → 💬 Синхронизация чатов) и не загружается, пока она "
+    "включена, чтобы не было дублей сообщений. Чтобы включить этот "
+    "плагин, сначала выключите встроенную синхронизацию чатов.")
 
 logger = logging.getLogger("spacefunpay.plugins")
 
@@ -52,6 +59,7 @@ class PluginContext:
     base_dir: str | Path = "."
     engine: Any = None
     panel: Any = None
+    chat_sync: Any = None  # нативная синхронизация чатов (app)
 
 
 @dataclass
@@ -120,6 +128,23 @@ class PluginManager:
     def loading(self) -> bool:
         return self._loading
 
+    def native_sync_enabled(self) -> bool:
+        sync = getattr(self.context, "chat_sync", None)
+        return bool(sync is not None and getattr(sync, "enabled", False))
+
+    def old_chat_sync_blocked(self, info: PluginInfo) -> bool:
+        """Старый плагин Chat Sync при включённой нативной синхронизации."""
+        return info.uuid == OLD_PLUGIN_UUID and self.native_sync_enabled()
+
+    def shutdown(self) -> None:
+        """Быстрая остановка: пул compat не держит процесс при SIGTERM."""
+        executor = getattr(self.compat, "_executor", None)
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=False)
+
     def load_async(self) -> threading.Thread:
         """Загрузка плагинов в фоне: сеть плагина (get_me доп-ботов
         Chat Sync и т.п.) не задерживает панель при старте."""
@@ -181,14 +206,16 @@ class PluginManager:
                 continue
             info = PluginInfo(stem=path.stem, enabled=path.stem not in disabled)
             self._fill_metadata_from_source(source, info)
-            if info.uuid == "745ed27e-3196-47c3-9483-e382c09fd2d8" \
-                    and not info.enabled:
-                # Chat Sync теперь встроен в SpaceFunPay: файл сохранён,
-                # но не загружается, чтобы не было дублей в темах.
-                info.error = ("заменён встроенной «Синхронизацией чатов» "
-                              "SpaceFunPay (/menu → 💬 Синхронизация "
-                              "чатов). Файл сохранён, но не загружается, "
-                              "чтобы не было дублей сообщений.")
+            if self.old_chat_sync_blocked(info):
+                # Chat Sync теперь встроен в SpaceFunPay: старый плагин
+                # не загружается параллельно с нативной синхронизацией,
+                # даже если его включили обратно в панели, — иначе дубли
+                # сообщений в темах. Файл сохранён.
+                info.enabled = False
+                info.error = OLD_CHAT_SYNC_BLOCKED
+                logger.info(
+                    "Старый плагин Chat Sync (%s) не загружен: включена "
+                    "встроенная синхронизация чатов", path.name)
             self.infos[path.stem] = info
             if info.uuid:
                 if info.uuid in seen_uuids:

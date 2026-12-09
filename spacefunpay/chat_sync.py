@@ -70,10 +70,30 @@ SETTING_TITLES = {
     "tag_admins_on_reply": "@ админам при сообщении покупателя",
 }
 
-TOPIC_COMMANDS = ("watch", "history", "full_history", "templates")
+TOPIC_COMMANDS = ("watch", "history", "full_history", "templates", "link")
 GROUP_COMMANDS = ("setup_sync_chat", "delete_sync_chat", "sync_chats")
 
 _TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
+
+# Название темы, созданной ещё старым плагином/Cardinal:
+# «v1nbrownn (113813858)», «0|30|1 👤 denchuk47 (198056094)» —
+# ник и числовой ID FunPay-чата в скобках в конце, иногда префикс
+# статистики «оплачено|закрыто|возвраты» и эмодзи перед ником.
+_TOPIC_TITLE_RE = re.compile(
+    r"^(?:[^\w\s]+\s*)?(?:\d+\|\d+\|\d+\s*)?(?:[^\w\s]+\s*)?"
+    r"(.+?)\s*\((\d+)\)\s*$")
+
+
+def parse_topic_title(title: Any) -> tuple[str, str] | None:
+    """(funpay_chat_id, ник) из названия темы или None."""
+    match = _TOPIC_TITLE_RE.match(str(title or "").strip())
+    if not match:
+        return None
+    name = match.group(1).strip(" 👤💎💰")
+    chat_id = match.group(2)
+    if not name or name.casefold() == "чат":
+        name = ""
+    return chat_id, name
 
 
 def _esc(value: Any) -> str:
@@ -954,6 +974,81 @@ class ChatSyncService:
     def stop_sync(self) -> None:
         self._sync_stop.set()
 
+    def shutdown(self) -> None:
+        """Быстрая остановка: пул не держит процесс при SIGTERM."""
+        self._sync_stop.set()
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:  # старый Python без cancel_futures
+            self._pool.shutdown(wait=False)
+
+    # --- усыновление старых тем -------------------------------------------------
+    @staticmethod
+    def _topic_title_from_message(message: Any) -> str:
+        """Название темы из служебных полей сообщения Telegram.
+
+        У обычного сообщения в теме reply_to_message — служебное
+        сообщение создания темы (forum_topic_created.name); после
+        переименования может приходить forum_topic_edited. Проверяем
+        все источники: само сообщение и reply_to_message.
+        """
+        for source in (message, getattr(message, "reply_to_message", None)):
+            if source is None:
+                continue
+            for attr in ("forum_topic_edited", "forum_topic_created"):
+                topic = getattr(source, attr, None)
+                name = str(getattr(topic, "name", "") or "").strip()
+                if name:
+                    return name
+        return ""
+
+    @staticmethod
+    def _is_topic_message(message: Any) -> bool:
+        thread_id = getattr(message, "message_thread_id", None)
+        if thread_id is None:
+            return False
+        is_topic = getattr(message, "is_topic_message", None)
+        if is_topic is not None:
+            return bool(is_topic)
+        # General — тема с id 1, обычные сообщения там не топик-сообщения.
+        return str(thread_id) != "1"
+
+    def adopt_thread(self, thread_id: Any, title: str) -> str | None:
+        """Привязать существующую (старую) тему к FunPay-чату по названию.
+
+        Возвращает funpay_chat_id или None, если название не распознано.
+        Если чат уже был привязан к другой (новой) теме, привязка
+        переезжает на старую: админ пишет именно в неё.
+        """
+        parsed = parse_topic_title(title)
+        if parsed is None or thread_id is None:
+            return None
+        chat_id, name = parsed
+        with self._lock:
+            previous = self.threads.get(chat_id)
+            self.threads[chat_id] = int(thread_id)
+            if name:
+                self._chat_names[chat_id] = name
+            self.save_threads()
+        if previous is None or str(previous) != str(thread_id):
+            logger.info(
+                "Синхронизация чатов: старая тема %s усыновлена для чата "
+                "%s (%s)", thread_id, name or "?", chat_id)
+        return chat_id
+
+    def link_thread(self, thread_id: Any, funpay_chat_id: Any,
+                    chat_name: str = "") -> str:
+        """Ручная привязка темы командой /link <chat_id> [ник]."""
+        chat_id = str(funpay_chat_id).strip()
+        with self._lock:
+            self.threads[chat_id] = int(thread_id)
+            if chat_name:
+                self._chat_names[chat_id] = chat_name
+            self.save_threads()
+        logger.info("Синхронизация чатов: тема %s вручную привязана к "
+                    "чату %s", thread_id, chat_id)
+        return chat_id
+
     # --- группа: привязка ------------------------------------------------------------
     def set_group(self, chat_id: int) -> None:
         with self._lock:
@@ -1011,9 +1106,9 @@ class ChatSyncService:
             return True
         if self.group_id is None or str(chat_id) != str(self.group_id):
             return False
-        thread_id = getattr(message, "message_thread_id", None)
-        return thread_id is not None \
-            and self.funpay_chat_for_thread(thread_id) is not None
+        # Известная тема — наша; неизвестная тема синк-группы — возможно
+        # старая тема Cardinal, её усыновим по названию в обработчике.
+        return self._is_topic_message(message)
 
     def handle_telegram_message(self, message: Any) -> bool:
         """Сообщение из синк-группы. True — обработано, панели не отдаём."""
@@ -1030,13 +1125,56 @@ class ChatSyncService:
             return True
         if self.group_id is None or str(chat_id) != str(self.group_id):
             return False
+        if not self._is_topic_message(message):
+            return False
         thread_id = getattr(message, "message_thread_id", None)
         funpay_chat_id = self.funpay_chat_for_thread(thread_id)
         if funpay_chat_id is None:
-            return False
+            # Старая тема, созданная ещё Cardinal: привязки в данных нет,
+            # но в названии темы есть ник и ID FunPay-чата — усыновляем.
+            funpay_chat_id = self.adopt_thread(
+                thread_id, self._topic_title_from_message(message))
+        if funpay_chat_id is None:
+            if command == "link":
+                self._submit(
+                    f"thread:{thread_id}",
+                    lambda: self._link_command(message, thread_id))
+                return True
+            if getattr(message, "forum_topic_created", None) is not None \
+                    or getattr(message, "forum_topic_edited", None) \
+                    is not None:
+                return True  # служебное сообщение темы, не покупателю
+            self._submit(
+                f"thread:{thread_id}",
+                lambda: self._reply(
+                    message,
+                    "❓ Эта тема не привязана к FunPay-чату, сообщение "
+                    "покупателю не отправлено. Если это старая тема, "
+                    "переименуйте её в «ник (ID чата)» или привяжите "
+                    "командой /link <ID чата> [ник] прямо здесь."))
+            return True
+        if getattr(message, "forum_topic_created", None) is not None \
+                or getattr(message, "forum_topic_edited", None) is not None:
+            return True  # служебное сообщение темы, привязка уже есть
         self._submit(funpay_chat_id,
                      lambda: self._topic_message(message, funpay_chat_id))
         return True
+
+    def _link_command(self, message: Any, thread_id: Any) -> None:
+        """Ручная привязка темы: /link <ID FunPay-чата> [ник покупателя]."""
+        parts = str(getattr(message, "text", "") or "").strip().split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            self._reply(message, "Использование: /link <ID FunPay-чата> "
+                                 "[ник покупателя]. ID виден в названии "
+                                 "старой темы и в ссылке чата на FunPay.")
+            return
+        chat_name = " ".join(parts[2:]).strip()
+        chat_id = self.link_thread(thread_id, parts[1], chat_name)
+        self._reply(message, f"✅ Тема привязана к FunPay-чату "
+                             f"<code>{_esc(chat_id)}</code>"
+                             + (f" ({_esc(chat_name)})" if chat_name else "")
+                             + ". Сообщения из этой темы теперь уходят "
+                               "покупателю.")
 
     def _reply(self, message: Any, text: str,
                reply_markup: Any = None) -> None:
@@ -1175,7 +1313,7 @@ class ChatSyncService:
                 self._reply(message, "❌ Неизвестная команда, покупателю "
                                      "она не отправлена. Команды темы: "
                                      "/watch, /history, /full_history, "
-                                     "/templates, /готово")
+                                     "/templates, /link, /готово")
             return
         # Заготовка с reply-клавиатуры: «<невидимый>N)<невидимый> текст».
         if stripped.startswith(SPECIAL_SYMBOL):
@@ -1271,6 +1409,10 @@ class ChatSyncService:
                        funpay_chat_id: str) -> None:
         chat_name = self._chat_names.get(funpay_chat_id, "")
         account = getattr(self.engine, "account", None)
+        if command == "link":
+            self._link_command(
+                message, getattr(message, "message_thread_id", None))
+            return
         if command == "watch":
             text = ""
             if account is not None:

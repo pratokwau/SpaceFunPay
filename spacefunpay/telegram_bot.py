@@ -251,6 +251,15 @@ class TelegramPanel(PanelExtraMixin):
                 self.bot.stop_polling()
             except Exception:
                 pass
+            # Worker pool telebot — не-демонные потоки, без закрытия
+            # держат процесс при остановке.
+            pool = getattr(self.bot, "worker_pool", None)
+            close = getattr(pool, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------- уведомления
     def notify(self, text: str, funpay_chat_id: Any = None,
@@ -689,6 +698,14 @@ class TelegramPanel(PanelExtraMixin):
                     bot.answer_callback_query(call.id)
                 except Exception:
                     pass
+
+        @bot.message_handler(content_types=[
+            "forum_topic_created", "forum_topic_edited",
+            "forum_topic_closed", "forum_topic_reopened"])
+        def _topic_service(message: Any) -> None:
+            # Служебные сообщения тем: по названию старой темы Cardinal
+            # нативная синхронизация усыновляет её (ник + ID чата).
+            self._dispatch_chat_sync_message(message)
 
         @bot.message_handler(content_types=["sticker"])
         def _sticker(message: Any) -> None:

@@ -860,6 +860,20 @@ class PanelExtraMixin:
             self._show_plugin(chat_id, stem, message_id)
         elif action == "toggle":
             disabled = [str(n) for n in self.config.section("plugins").get("disabled") or []]
+            infos = {i.stem: i for i in
+                     (self.plugins.list_plugins() if self.plugins else [])}
+            info = infos.get(stem)
+            if info is not None and self.plugins \
+                    and self.plugins.old_chat_sync_blocked(info):
+                # Старый Chat Sync нельзя включить параллельно с
+                # встроенной синхронизацией — будут дубли в темах.
+                self._note(chat_id, "⛔ Этот плагин заменён встроенной "
+                                    "«Синхронизацией чатов» SpaceFunPay и "
+                                    "не включается, пока она включена. "
+                                    "Сначала выключите её: /menu → 💬 "
+                                    "Синхронизация чатов.")
+                self._show_plugin(chat_id, stem, message_id)
+                return
             if stem in disabled:
                 disabled.remove(stem)
             else:
@@ -977,6 +991,11 @@ class PanelExtraMixin:
             self._show_chat_sync_settings(chat_id, message_id)
         elif action == "toggle_enabled":
             sync.set_enabled(not sync.enabled)
+            if sync.enabled and self.plugins is not None:
+                # Старый плагин Chat Sync не должен работать параллельно:
+                # перезагрузка плагинов его выгрузит/заблокирует.
+                threading.Thread(target=self.plugins.reload,
+                                 daemon=True).start()
             self._show_chat_sync(chat_id, message_id)
         elif action == "bot_add":
             self._pending[user_id] = {"action": "sync_add_bot", "data": {}}

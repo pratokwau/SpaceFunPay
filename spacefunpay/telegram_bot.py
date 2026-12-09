@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import html
+import io
 import logging
+import os
 import re
 import threading
 import time
@@ -452,7 +454,8 @@ class TelegramPanel(PanelExtraMixin):
                     kind = "prompt"
                 if str(data).endswith((":yes", "_yes")) or ":confirm" in str(data):
                     kind = "confirm"
-        if "⏳" in (text or ""):
+        plain = re.sub(r"<[^>]+>", "", text or "").lstrip()
+        if plain.startswith("⏳"):
             kind = "loading"
         signature = self._nav_signature(rows)
         current = self._nav_current.get(chat_id)
@@ -492,7 +495,12 @@ class TelegramPanel(PanelExtraMixin):
         chat_id = call.message.chat.id
         self._pending.pop(call.from_user.id, None)
         stack = self._nav_stack.get(chat_id) or []
-        target = stack.pop() if stack else "menu:main"
+        target = stack.pop() if stack else None
+        if not target or target == "panel:back":
+            current = self._nav_current.get(chat_id)
+            fallback = current[3] if current else None
+            target = fallback if fallback and fallback != "panel:back" \
+                else "menu:main"
         self._nav_suppress_push.add(chat_id)
         self._handle_callback(_FakeCall(call, target))
 
@@ -510,6 +518,7 @@ class TelegramPanel(PanelExtraMixin):
         notes = self._panel_notes.pop(chat_id, [])
         if notes:
             text = "\n".join(notes) + "\n\n" + text
+        original_rows = rows
         if rows:
             rows = [[(label, "panel:back"
                        if str(label).startswith("⬅️")
@@ -518,7 +527,7 @@ class TelegramPanel(PanelExtraMixin):
                        and str(label).strip() != "⬅️"
                        else data)
                       for label, data in row] for row in rows]
-        self._nav_record(chat_id, text, rows,
+        self._nav_record(chat_id, text, original_rows,
                          screen_id or self._rendering_for.get(chat_id),
                          fresh=fresh)
         markup = self._keyboard(rows) if rows else None
@@ -576,7 +585,7 @@ class TelegramPanel(PanelExtraMixin):
         """
         if rows is None:
             rows = [[("⬅️ Отмена", "panel:cancel")]] if self._pending \
-                else [[("⬅️ В меню", "menu:main")]]
+                else [[("⬅️ Назад", "panel:back")]]
         self._show(chat_id, text, rows)
 
     def _on_panel_screen(self, chat_id: int, *prefixes: str) -> bool:
@@ -1050,9 +1059,13 @@ class TelegramPanel(PanelExtraMixin):
             self._show_delivery(chat_id)
 
     def _photo_uploaded(self, chat_id: int, image_id: Any,
-                        data: dict) -> None:
-        """Фото загружено на FunPay: номер photo<id>, реестр, привязка."""
-        number = self._register_photo(image_id)
+                        data: dict, payload: bytes | None = None) -> None:
+        """Фото загружено на FunPay: номер photo<id>, реестр, привязка.
+
+        Локальная копия файла хранится в storage/delivery_photos/ —
+        по ней фото можно посмотреть в панели по номеру.
+        """
+        number = self._register_photo(image_id, payload)
         rule_index = data.get("rule_index")
         bound = ""
         if rule_index is not None:
@@ -1104,7 +1117,7 @@ class TelegramPanel(PanelExtraMixin):
                 try:
                     payload = self._download_file_id(file_id)
                     image_id = self.engine.upload_image(payload, image_type)
-                    self._photo_uploaded(chat_id, image_id, data)
+                    self._photo_uploaded(chat_id, image_id, data, payload)
                 except Exception as exc:
                     self._screen(chat_id, f"❌ Загрузка не удалась: {_esc(exc)}")
             threading.Thread(target=_upload, daemon=True).start()
@@ -1510,7 +1523,7 @@ class TelegramPanel(PanelExtraMixin):
         rows.append([(f"{'✅' if self.config.module_enabled('thank_you') else '⬜'} "
                       "Благодарность после выдачи", "del:thankyou"),
                      ("🧪 Тест автовыдачи", "del:test_info")])
-        rows.append([("⬅️ Назад", "menu:main")])
+        rows.append([("⬅️ В меню", "menu:main")])
         text = ("🚀 <b>Автовыдача</b>\n\n"
                 f"Состояние: {'✅ включена' if enabled else '⬜ выключена'}. "
                 + ("Правил пока нет. Добавьте правило по вашему лоту — "
@@ -1558,7 +1571,9 @@ class TelegramPanel(PanelExtraMixin):
              ("🔎 Поиск по складу", f"del:search:{index}")],
             [("✏️ Шаблон", f"del:template:{index}"),
              ("🏷 Переименовать", f"del:rename:{index}")],
-            [(f"📷 Фото: {photo_label}", f"del:photo:{index}")],
+            [(f"📷 Фото: {photo_label}", f"del:photo:{index}")] + (
+                [("👁 Посмотреть", f"del:photo_view:{rule.photo_id}")]
+                if rule.photo_id else []),
             [(f"{_flag(rule.multi_delivery, 'multi_delivery')} Мультивыдача", f"del:multi:{index}"),
              (f"{'✅' if rule.infinite else '⬜'} Без файла (∞)", f"del:infinite:{index}")],
             [(f"{_flag(rule.auto_restore, 'restore_lots')} Восстановление лота", f"del:restore:{index}"),
@@ -1578,32 +1593,151 @@ class TelegramPanel(PanelExtraMixin):
         return [ph for ph in photos if isinstance(ph, dict)
                 and str(ph.get("id") or "").isdigit()]
 
-    def _register_photo(self, image_id: Any) -> str:
+    def _photo_dir(self) -> Path:
+        return self.base_dir / "storage" / "delivery_photos"
+
+    @staticmethod
+    def _photo_ext(payload: bytes) -> str:
+        if payload.startswith(b"\x89PNG"):
+            return "png"
+        if payload.startswith(b"\xff\xd8"):
+            return "jpg"
+        if payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+            return "webp"
+        if payload.startswith((b"GIF87a", b"GIF89a")):
+            return "gif"
+        return "jpg"
+
+    def _save_photo_copy(self, photo_id: int,
+                         payload: bytes) -> str | None:
+        """Локальная копия фото для превью; возвращает имя файла."""
+        try:
+            folder = self._photo_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(folder, 0o700)
+            except OSError:
+                pass
+            name = f"{photo_id}.{self._photo_ext(payload)}"
+            path = folder / name
+            path.write_bytes(payload)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return name
+        except Exception:  # noqa: BLE001
+            logger.exception("Не удалось сохранить копию фото %s", photo_id)
+            return None
+
+    def _register_photo(self, image_id: Any,
+                        payload: bytes | None = None) -> str:
         """Запомнить загруженное фото; возвращает номер вида photo123."""
         photo_id = int(image_id)
+        filename = self._save_photo_copy(photo_id, payload) if payload else None
         with self.config._lock:
             photos = self._uploaded_photos()
-            if photo_id not in [int(ph["id"]) for ph in photos]:
-                photos.append({"id": photo_id, "at": int(time.time())})
-                self.config.data["uploaded_photos"] = photos
-                self.config.save()
+            entry = next((ph for ph in photos
+                          if int(ph["id"]) == photo_id), None)
+            if entry is None:
+                entry = {"id": photo_id, "at": int(time.time())}
+                photos.append(entry)
+            if filename:
+                entry["file"] = filename
+            self.config.data["uploaded_photos"] = photos
+            self.config.save()
         return f"photo{photo_id}"
 
+    def _photo_preview_path(self, photo_id: Any) -> Path | None:
+        """Локальная копия фото для превью, если она есть."""
+        try:
+            pid = int(photo_id)
+        except (TypeError, ValueError):
+            return None
+        folder = self._photo_dir()
+        for ph in self._uploaded_photos():
+            if int(ph["id"]) == pid and ph.get("file"):
+                path = folder / Path(str(ph["file"])).name
+                if path.is_file():
+                    return path
+        for ext in ("png", "jpg", "jpeg", "webp", "gif"):
+            path = folder / f"{pid}.{ext}"
+            if path.is_file():
+                return path
+        return None
+
+    def _all_delivery_photos(self) -> list[dict]:
+        """Все фото автовыдачи: загруженные + привязанные к правилам."""
+        merged: dict[int, dict] = {}
+        for ph in self._uploaded_photos():
+            merged[int(ph["id"])] = {"id": int(ph["id"]),
+                                     "registered": True}
+        for rule in self._delivery_rules():
+            ids = []
+            if rule.photo_id:
+                ids.append(int(rule.photo_id))
+            ids += [int(m) for m in
+                    re.findall(r"\$photo=(\d+)", rule.template or "")]
+            for pid in ids:
+                merged.setdefault(pid, {"id": pid, "registered": False})
+        return [merged[pid] for pid in sorted(merged)]
+
+    def _send_photo_preview(self, chat_id: int, photo_id: Any) -> None:
+        """Прислать само фото отдельным сообщением с подписью номера.
+
+        Панельное сообщение не трогается. Без локальной копии (старое
+        фото) — честный текст отдельным сообщением.
+        """
+        pid = int(photo_id)
+        path = self._photo_preview_path(pid)
+        if path is None:
+            self.bot.send_message(
+                chat_id,
+                f"📷 <code>photo{pid}</code>\n\n"
+                "Превью нет: это фото загружено раньше, локальной копии "
+                "у бота не осталось — есть только номер на FunPay. "
+                "Загрузи фото заново через «📷 Фото» в автовыдаче, и "
+                "дальше его можно будет смотреть по номеру.")
+            return
+        try:
+            buffer = io.BytesIO(path.read_bytes())
+            buffer.name = path.name
+            self.bot.send_photo(
+                chat_id, buffer,
+                caption=f"📷 <code>photo{pid}</code> — фото автовыдачи")
+        except Exception as exc:  # noqa: BLE001
+            self.bot.send_message(
+                chat_id,
+                f"❌ Не удалось прислать превью photo{pid}: {_esc(exc)}")
+
     def _show_delivery_photos(self, chat_id: int,
-                              message_id: int | None = None) -> None:
-        photos = self._uploaded_photos()
+                              message_id: int | None = None,
+                              page: int = 0) -> None:
+        photos = self._all_delivery_photos()
+        page_photos, page, total = paginate(photos, page)
         lines = ["📷 <b>Фото автовыдачи</b>", "",
                  "Отправь фото боту — он загрузит его на FunPay и "
                  "присвоит номер вида photo1234567890. Номер можно "
                  "привязать к правилу автовыдачи: при выдаче фото "
-                 "сразу уйдёт покупателю в чат.", ""]
+                 "сразу уйдёт покупателю в чат.", "",
+                 "Нажми «👁» у номера, чтобы посмотреть само фото.", ""]
         rows = [[("➕ Загрузить фото", "del:photo_upload")]]
         if photos:
-            lines.append("Загруженные фото:")
-            for ph in photos:
-                lines.append(f"📷 photo{ph['id']}")
-                rows.append([(f"🗑 photo{ph['id']}",
-                              f"del:photo_del:{ph['id']}")])
+            lines.append(f"Фото автовыдачи ({len(photos)}):")
+            for ph in page_photos:
+                has_preview = self._photo_preview_path(ph["id"]) is not None
+                lines.append(
+                    f"📷 photo{ph['id']}"
+                    + ("" if has_preview else " — превью нет (старое фото)"))
+                row = [(f"👁 photo{ph['id']}",
+                        f"del:photo_view:{ph['id']}")]
+                if ph["registered"]:
+                    row.append((f"🗑 photo{ph['id']}",
+                                f"del:photo_del:{ph['id']}"))
+                rows.append(row)
+            nav = page_nav_row("del:photos", page, total)
+            if nav:
+                rows.append(nav)
         else:
             lines.append("Загруженных фото пока нет.")
         rows.append([("⬅️ Назад", "menu:delivery")])
@@ -1626,10 +1760,14 @@ class TelegramPanel(PanelExtraMixin):
                  "(photo123… или просто число) или загрузи новое.", ""]
         rows = [[("➕ Загрузить фото", f"del:photo_upload_rule:{index}")],
                 [("✏️ Указать номер", f"del:photo_number:{index}")]]
+        if rule.photo_id:
+            rows.append([(f"👁 Посмотреть photo{rule.photo_id}",
+                          f"del:photo_view:{rule.photo_id}")])
         for ph in photos:
             mark = "✅ " if int(ph["id"]) == rule.photo_id else ""
             rows.append([(f"{mark}📷 photo{ph['id']}",
-                          f"del:photo_pick:{index}:{ph['id']}")])
+                          f"del:photo_pick:{index}:{ph['id']}"),
+                         ("👁", f"del:photo_view:{ph['id']}")])
         if rule.photo_id:
             rows.append([("⬜ Отвязать фото", f"del:photo_clear:{index}")])
         rows.append([("⬅️ Назад", f"del:rule:{index}")])
@@ -1761,7 +1899,13 @@ class TelegramPanel(PanelExtraMixin):
             return
 
         if action == "photos":
-            self._show_delivery_photos(chat_id, message_id)
+            page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            self._show_delivery_photos(chat_id, message_id, page)
+            return
+        if action == "photo_view" and len(parts) > 2 \
+                and parts[2].isdigit():
+            # Отдельное сообщение с фото, панель и стек не трогаем.
+            self._send_photo_preview(chat_id, int(parts[2]))
             return
         if action == "photo_upload":
             self._pending[user_id] = {
@@ -1781,6 +1925,12 @@ class TelegramPanel(PanelExtraMixin):
                     ph for ph in self._uploaded_photos()
                     if str(ph["id"]) != photo_id]
                 self.config.save()
+            preview = self._photo_preview_path(photo_id)
+            if preview is not None:
+                try:
+                    preview.unlink()
+                except OSError:
+                    pass
             self._note(chat_id, f"🗑 photo{_esc(photo_id)} убрано из списка "
                                 "(правила с этим фото не тронуты).")
             self._show_delivery_photos(chat_id, message_id)

@@ -2349,7 +2349,7 @@ class PanelExtraMixin:
             except Exception as exc:  # noqa: BLE001
                 self._screen(chat_id, f"❌ Загрузка не удалась: {_esc(exc)}")
                 return True
-            self._photo_uploaded(chat_id, image_id, data)
+            self._photo_uploaded(chat_id, image_id, data, content)
             return True
         if action == "goods_file":
             rules = self._delivery_rules()

@@ -425,7 +425,8 @@ class PanelExtraMixin:
             proxies = [str(x) for x in self.config.data.get("proxies") or []]
             idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
             if action == "proxy_check":
-                self._show(chat_id, "⏳ Проверяю прокси…")
+                self._show(chat_id, "⏳ Проверяю прокси…",
+                           [[("⬅️ Назад", "menu:settings")]])
                 threading.Thread(target=lambda: self._check_proxies(chat_id),
                                  daemon=True).start()
                 return
@@ -440,13 +441,15 @@ class PanelExtraMixin:
             else:
                 self.config.section("funpay")["proxy"] = proxies[idx]
                 self.config.save()
-                self._show(chat_id, "🧦 Прокси выбран, переподключаюсь к FunPay…")
+                self._show(chat_id, "🧦 Прокси выбран, переподключаюсь к FunPay…",
+                           [[("⬅️ Назад", "menu:settings")]])
                 threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                                  daemon=True).start()
         elif action == "proxy_off":
             self.config.section("funpay")["proxy"] = None
             self.config.save()
-            self._show(chat_id, "🧦 Прокси FunPay выключен, переподключаюсь…")
+            self._show(chat_id, "🧦 Прокси FunPay выключен, переподключаюсь…",
+                           [[("⬅️ Назад", "menu:settings")]])
             threading.Thread(target=lambda: self._reconnect_and_report(chat_id),
                              daemon=True).start()
         elif action == "backup":
@@ -591,7 +594,8 @@ class PanelExtraMixin:
     def _check_proxies(self, chat_id: int) -> None:
         proxies = [str(x) for x in self.config.data.get("proxies") or []]
         if not proxies:
-            self._screen(chat_id, "Список прокси пуст.")
+            if self._on_panel_screen(chat_id, "menu:settings", "set:"):
+                self._screen(chat_id, "Список прокси пуст.")
             return
         lines = []
         for proxy in proxies:
@@ -605,7 +609,8 @@ class PanelExtraMixin:
             except Exception:
                 ok = False
             lines.append(f"{'🟢' if ok else '🔴'} {_esc(self._mask_proxy(proxy))}")
-        self._screen(chat_id, "🧦 <b>Проверка прокси</b>\n" + "\n".join(lines))
+        if self._on_panel_screen(chat_id, "menu:settings", "set:"):
+            self._screen(chat_id, "🧦 <b>Проверка прокси</b>\n" + "\n".join(lines))
 
     # --- статистика ---------------------------------------------------------------------------
     def _stats_text(self) -> str:
@@ -1078,6 +1083,7 @@ class PanelExtraMixin:
             games = self.engine.cached_games()
             status = self.engine.lots_scan_status()
         page_items, page, total = paginate(games, page)
+        self._lots_page[chat_id] = page
         rows = []
         for game in page_items:
             cat = game["category_id"]
@@ -1090,12 +1096,13 @@ class PanelExtraMixin:
             rows.append(nav)
         if status.get("running"):
             rows.append([("⏹ Остановить скан", "lot:scan_stop"),
-                         ("🔁 Обновить список", "lot:games:0")])
+                         ("🔄 Обновить", "lot:refresh")])
         else:
             label = ("🔄 Продолжить скан всех игр"
                      if status.get("state") == "stopped"
                      else "🔄 Сканировать все игры")
-            rows.append([(label, "lot:scan")])
+            rows.append([(label, "lot:scan"),
+                         ("🔄 Обновить", "lot:refresh")])
         other = ("🐢 Обычный скан" if self.engine.lots_scan_speed() == "fast"
                  else "🚀 Быстрый скан")
         rows.append([(f"Скорость: {self._lots_speed_label()} → {other}",
@@ -1112,6 +1119,7 @@ class PanelExtraMixin:
 
     def _show_game_lots(self, chat_id: int, category_id: str,
                         page: int = 0, message_id: int | None = None) -> None:
+        self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
         lots = self.engine.lots_cache.lots_of_game(category_id)
         game_name = (lots[0].get("category_name") if lots else "") or "Игра"
         page_items, page, total = paginate(lots, page)
@@ -1127,9 +1135,13 @@ class PanelExtraMixin:
         nav = page_nav_row(f"lot:gpage:{category_id}", page, total)
         if nav:
             rows.append(nav)
+        refresh_row = [("🔄 Обновить", f"lot:grefresh:{category_id}:{page}")]
         if category_id != "none":
-            rows.append([("🔄 Обновить эту игру", f"lot:scan_game:{category_id}")])
-        rows.append([("⬅️ К играм", "lot:games:0")])
+            refresh_row.append(
+                ("🔎 Пересканировать игру", f"lot:scan_game:{category_id}"))
+        rows.append(refresh_row)
+        rows.append([("⬅️ К играм",
+                      f"lot:games:{self._lots_page.get(chat_id, 0)}")])
         active = sum(1 for lot in lots if lot.get("active"))
         self._show(
             chat_id,
@@ -1138,18 +1150,34 @@ class PanelExtraMixin:
             "🟢 активен, 🔴 деактивирован. Нажмите лот для управления.",
             rows, message_id)
 
+    def _on_lots_games_screen(self, chat_id: int) -> bool:
+        """Админ на главном экране «Мои лоты» (список игр), не ждёт ввода.
+
+        Только там авто-прогресс скана вправе перерисовывать экран. На
+        экране лотов игры, конкретного лота, в другом разделе или при
+        ожидании ввода прогресс ничего не трогает.
+        """
+        if chat_id in self._pending:
+            return False
+        screen = self._panel_screen.get(chat_id, "")
+        return screen in ("menu:lots", "lot:refresh", "lot:scan",
+                          "lot:scan_stop", "lot:speed") \
+            or screen.startswith(("lot:games", "lot:page"))
+
     def _start_lots_scan_ui(self, chat_id: int,
-                            only_category_id: int | None = None) -> None:
+                            only_category_id: int | None = None) -> bool:
         """Скан в фоне; прогресс — edit панельного сообщения (троттлинг 15 c).
 
-        Если админ ушёл с экрана лотов в другой раздел, прогресс панель
-        не перехватывает: статус виден при возврате в «Мои лоты».
+        Прогресс перерисовывает ПОЛНЫЙ экран «Мои лоты»: строка прогресса
+        сверху + кнопки игр на той же странице пагинации + управление
+        сканом. Голым текстом прогресса экран не затирается никогда, а
+        если админ ушёл с экрана игр (лоты игры, лот, другой раздел,
+        ввод), авто-edit вообще не делается.
         """
         progress_state: dict[str, Any] = {"at": 0.0, "shown": False}
 
         def progress(status: dict[str, Any]) -> None:
-            screen = self._panel_screen.get(chat_id, "")
-            if not (screen.startswith("lot:") or screen == "menu:lots"):
+            if not self._on_lots_games_screen(chat_id):
                 return
             now = time.time()
             finished = status.get("state") in ("done", "stopped")
@@ -1158,25 +1186,25 @@ class PanelExtraMixin:
                 return
             progress_state["at"] = now
             progress_state["shown"] = True
-            if finished:
-                self._show_lots(chat_id)
-                return
-            text = "🏷 <b>Мои лоты</b>\n\n" + self._lots_scan_text()
-            rows = [[("⏹ Остановить скан", "lot:scan_stop")],
-                    [("🎮 К списку игр", "lot:games:0")]]
-            self._show(chat_id, text, rows)
+            try:
+                self._show_lots(chat_id,
+                                page=self._lots_page.get(chat_id, 0))
+            except Exception:  # noqa: BLE001
+                # Лучше пропустить тик, чем затереть экран чем попало.
+                logger.exception("Не удалось обновить экран лотов прогрессом скана")
 
         ok, message = self.engine.start_lots_scan(
             progress=progress, only_category_id=only_category_id)
         if not ok:
             self._note(chat_id, f"ℹ️ {_esc(message)}")
-            self._show_lots(chat_id)
+        return ok
 
     def _find_lot(self, chat_id: int, lot_id: str):
         return self.engine.lots_cache.get_lot(lot_id)
 
     def _show_lot(self, chat_id: int, lot_id: str,
                   message_id: int | None = None) -> None:
+        self._panel_screen[chat_id] = f"lot:info:{lot_id}"
         cached = self._find_lot(chat_id, lot_id) or {}
         title = str(cached.get("title") or f"Лот {lot_id}")
         category_id = cached.get("category_id")
@@ -1227,7 +1255,10 @@ class PanelExtraMixin:
                  ("🔢 Изменить количество", f"lot:amount:{lot_id}")],
                 [("⬅️ К лотам игры", back)],
             ]
-            self._show(chat_id, "\n".join(lines), rows)
+            # Пока читали параметры, админ мог уйти с экрана лота.
+            if self._panel_screen.get(chat_id) in (
+                    f"lot:info:{lot_id}", f"lot:toggle:{lot_id}"):
+                self._show(chat_id, "\n".join(lines), rows)
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -1239,6 +1270,12 @@ class PanelExtraMixin:
         if action in ("games", "page"):
             self._show_lots(chat_id, message_id,
                             int(arg) if arg.isdigit() else 0)
+        elif action == "refresh":
+            self._show_lots(chat_id, message_id,
+                            self._lots_page.get(chat_id, 0))
+        elif action == "grefresh":
+            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            self._show_game_lots(chat_id, arg, page, message_id)
         elif action == "game":
             page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
             self._show_game_lots(chat_id, arg, page, message_id)
@@ -1250,12 +1287,15 @@ class PanelExtraMixin:
                 self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
                 return
             self._start_lots_scan_ui(chat_id)
-            self._show_lots(chat_id, message_id)
+            self._show_lots(chat_id, message_id,
+                            self._lots_page.get(chat_id, 0))
         elif action == "scan_game":
             if not self.engine.running:
                 self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
                 return
-            self._start_lots_scan_ui(chat_id, only_category_id=int(arg))
+            if self._start_lots_scan_ui(chat_id, only_category_id=int(arg)):
+                self._note(chat_id, "🔎 Сканирую эту игру в фоне…")
+            self._show_game_lots(chat_id, arg, message_id=message_id)
         elif action == "speed":
             new_speed = ("normal" if self.engine.lots_scan_speed() == "fast"
                          else "fast")
@@ -1267,7 +1307,8 @@ class PanelExtraMixin:
                  if new_speed == "fast" else
                  "🐢 Обычный скан включён: паузы 2.5→1.2 сек, мягче к 429.")
                 + " Применится к следующему запуску скана.")
-            self._show_lots(chat_id, message_id)
+            self._show_lots(chat_id, message_id,
+                            self._lots_page.get(chat_id, 0))
         elif action == "scan_stop":
             stopped = self.engine.stop_lots_scan()
             self._note(
@@ -1275,11 +1316,13 @@ class PanelExtraMixin:
                 "⏹ Останавливаю скан… Найденные лоты уже в списке, "
                 "продолжить можно кнопкой «Продолжить скан»."
                 if stopped else "Скан сейчас не идёт.")
-            self._show_lots(chat_id, message_id)
+            self._show_lots(chat_id, message_id,
+                            self._lots_page.get(chat_id, 0))
         elif action == "info":
             self._show_lot(chat_id, arg, message_id)
         elif action == "toggle":
-            self._show(chat_id, "⏳ Меняю состояние лота…")
+            self._show(chat_id, "⏳ Меняю состояние лота…",
+                       [[("⬅️ К играм", "lot:games:0")]])
 
             def _work() -> None:
                 try:
@@ -1287,12 +1330,17 @@ class PanelExtraMixin:
                     new_active = not bool(getattr(fields, "active", False))
                     self.engine.set_lot_active(int(arg), new_active)
                 except Exception as exc:  # noqa: BLE001
-                    self._screen(chat_id, f"❌ Не получилось: {_esc(exc)}")
+                    if self._panel_screen.get(chat_id) == f"lot:toggle:{arg}":
+                        self._screen(chat_id, f"❌ Не получилось: {_esc(exc)}")
+                    else:
+                        self._note(chat_id, f"❌ Не получилось: {_esc(exc)}")
                     return
                 self._note(
                     chat_id,
                     f"{'🟢 Лот активирован' if new_active else '🔴 Лот деактивирован'}.")
-                self._show_lot(chat_id, arg)
+                if self._panel_screen.get(chat_id) in (
+                        f"lot:toggle:{arg}", f"lot:info:{arg}"):
+                    self._show_lot(chat_id, arg)
 
             threading.Thread(target=_work, daemon=True).start()
         elif action in ("price", "amount"):

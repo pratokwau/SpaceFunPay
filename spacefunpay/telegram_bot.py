@@ -109,6 +109,9 @@ class TelegramPanel(PanelExtraMixin):
         self._panel_message: dict[int, int] = {}
         self._panel_notes: dict[int, list[str]] = {}
         self._panel_screen: dict[int, str] = {}
+        # Страница пагинации игр «Мои лоты» на чат: авто-прогресс скана
+        # перерисовывает экран на той же странице, а не сбрасывает на первую.
+        self._lots_page: dict[int, int] = {}
         self._callback_toast: dict[int, Any] = {}
 
     # ------------------------------------------------------------------ запуск
@@ -305,6 +308,19 @@ class TelegramPanel(PanelExtraMixin):
             rows = [[("⬅️ Отмена", "panel:cancel")]] if self._pending \
                 else [[("⬅️ В меню", "menu:main")]]
         self._show(chat_id, text, rows)
+
+    def _on_panel_screen(self, chat_id: int, *prefixes: str) -> bool:
+        """Админ сейчас именно на одном из этих экранов и не ждёт ввода.
+
+        Фоновые авто-edit-ы (прогресс скана/обновления, проверка
+        подключения) обязаны проверять это перед перерисовкой: иначе они
+        затирают чужой экран, на который админ уже ушёл.
+        """
+        if chat_id in self._pending:
+            return False
+        screen = self._panel_screen.get(chat_id, "")
+        return any(screen == prefix or screen.startswith(prefix)
+                   for prefix in prefixes)
 
     def _delivery_rules(self) -> list[DeliveryRule]:
         raw = self.config.section("delivery").get("rules") or []
@@ -670,7 +686,8 @@ class TelegramPanel(PanelExtraMixin):
         )
 
     def _wizard_finish(self, chat_id: int) -> None:
-        self._show(chat_id, "⏳ Проверяю подключение к FunPay…")
+        self._show(chat_id, "⏳ Проверяю подключение к FunPay…",
+                   [[("⬅️ В меню", "menu:main")]])
 
         def _work() -> None:
             ok, message, _account = test_connection(self.config)
@@ -919,7 +936,8 @@ class TelegramPanel(PanelExtraMixin):
                 "<code>socks5://хост:порт</code>.\n"
                 "Чтобы выключить прокси, пришлите слово <b>выкл</b>. /cancel — отмена.")
         elif action in ("test", "restart"):
-            self._show(chat_id, "⏳ Проверяю подключение к FunPay…")
+            self._show(chat_id, "⏳ Проверяю подключение к FunPay…",
+                       [[("⬅️ Назад", "menu:funpay")]])
 
             def _work() -> None:
                 if action == "restart":
@@ -927,7 +945,10 @@ class TelegramPanel(PanelExtraMixin):
                 else:
                     ok, message, _ = test_connection(self.config)
                 self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
-                self._show_funpay(chat_id)
+                # Админ мог уйти в другой раздел, пока шла проверка, —
+                # не затираем его экран результатом.
+                if self._on_panel_screen(chat_id, "menu:funpay", "funpay:"):
+                    self._show_funpay(chat_id)
 
             threading.Thread(target=_work, daemon=True).start()
 
@@ -1491,7 +1512,8 @@ class TelegramPanel(PanelExtraMixin):
 
         def _work() -> None:
             check = self.updater.check_updates()
-            self._render_update(chat_id, check, message_id)
+            if self._on_panel_screen(chat_id, "menu:update", "upd:"):
+                self._render_update(chat_id, check, message_id)
 
         threading.Thread(target=_work, name="spacefunpay-update-check",
                          daemon=True).start()
@@ -1569,32 +1591,49 @@ class TelegramPanel(PanelExtraMixin):
     def _perform_update_work(self, chat_id: int) -> None:
         try:
             def progress(text: str) -> None:
-                # Прогресс обновления — edit того же панельного сообщения.
-                self._show(chat_id, text)
+                # Прогресс обновления — edit того же панельного сообщения,
+                # но только пока админ на экране обновления: чужой экран
+                # голым текстом прогресса не затираем.
+                if self._on_panel_screen(chat_id, "menu:update", "upd:"):
+                    self._show(chat_id, text,
+                               [[("⬅️ В меню", "menu:main")]])
 
             result = self.updater.perform_update(progress=progress)
+            on_update = self._on_panel_screen(chat_id, "menu:update", "upd:")
             if not result.success:
-                self._show(
-                    chat_id,
-                    f"❌ <b>Обновление не удалось.</b>\n{_esc(result.error or '')}",
-                    [[("🔄 К обновлению", "menu:update")],
-                     [("⬅️ В меню", "menu:main")]])
+                if on_update:
+                    self._show(
+                        chat_id,
+                        f"❌ <b>Обновление не удалось.</b>\n{_esc(result.error or '')}",
+                        [[("🔄 К обновлению", "menu:update")],
+                         [("⬅️ В меню", "menu:main")]])
+                else:
+                    self._note(chat_id, "❌ Обновление не удалось: "
+                               + _esc(result.error or ""))
                 return
             self.updater.write_pending(
                 chat_id, result.from_commit, result.to_commit,
                 version=result.version or None)
-            self._show(
-                chat_id,
-                "♻️ Перезапускаюсь на новой версии… "
-                "Как поднимусь, напишу сюда.")
+            if on_update:
+                self._show(
+                    chat_id,
+                    "♻️ Перезапускаюсь на новой версии… "
+                    "Как поднимусь, напишу сюда.",
+                    [[("⬅️ В меню", "menu:main")]])
             self.updater.schedule_restart(self.restart_argv)
         except Exception:
             logger.exception("Ошибка обновления бота")
             try:
-                self._screen(
-                    chat_id,
-                    "❌ Обновление упало с неожиданной ошибкой, смотрите логи. "
-                    "Бот продолжает работать на старой версии.")
+                if self._on_panel_screen(chat_id, "menu:update", "upd:"):
+                    self._screen(
+                        chat_id,
+                        "❌ Обновление упало с неожиданной ошибкой, смотрите логи. "
+                        "Бот продолжает работать на старой версии.")
+                else:
+                    self._note(
+                        chat_id,
+                        "❌ Обновление упало с неожиданной ошибкой, смотрите логи. "
+                        "Бот продолжает работать на старой версии.")
             except Exception:
                 pass
         finally:
@@ -1773,7 +1812,9 @@ class TelegramPanel(PanelExtraMixin):
             return
         ok, message = self.engine.restart()
         self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
-        self._show_funpay(chat_id)
+        if self._on_panel_screen(chat_id, "menu:funpay", "funpay:",
+                                 "menu:settings", "set:"):
+            self._show_funpay(chat_id)
 
 
 class _FakeCall:

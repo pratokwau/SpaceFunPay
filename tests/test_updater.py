@@ -333,6 +333,8 @@ class TestUpdatePanel(UpdaterCase):
         self.assertEqual(self.restarts, [])
 
     def test_perform_work_success_writes_pending_and_restarts(self):
+        # Админ на экране обновления: прогресс и результат — в панель.
+        self.panel._panel_screen[111] = "upd:do"
         self.panel._perform_update_work(111)
         texts = [text for _chat, text, _m in self.panel.bot.sent]
         self.assertTrue(any("Скачиваю" in text for text in texts))
@@ -348,6 +350,7 @@ class TestUpdatePanel(UpdaterCase):
         self.panel.updater = self.updater(FakeRunner(pull_ok=False))
         self.panel.updater.schedule_restart = (
             lambda argv=None, **kw: self.restarts.append(argv))
+        self.panel._panel_screen[111] = "upd:do"
         self.panel._perform_update_work(111)
         self.assertIn("не удалось", self.panel.bot.sent[-1][1])
         self.assertIsNone(self.panel.updater.read_and_clear_pending())

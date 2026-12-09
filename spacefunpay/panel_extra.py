@@ -794,6 +794,12 @@ class PanelExtraMixin:
             lines.append(f"Версия: {_esc(info.version)}")
         if info.author:
             lines.append(f"Автор: {_esc(info.author)}")
+        if info.credits:
+            lines.append(f"Авторы: {_esc(info.credits)}")
+        if info.format == "cardinal":
+            lines.append("Формат: плагин FunPayCardinal (слой совместимости)")
+        if info.uuid:
+            lines.append(f"UUID: <code>{_esc(info.uuid)}</code>")
         if info.description:
             lines.append(f"\n{_esc(info.description)}")
         pinned = [str(x) for x in self.config.section("plugins").get("pinned") or []]
@@ -802,7 +808,11 @@ class PanelExtraMixin:
             lines.append("Хуки: " + ", ".join(info.hooks))
         if info.error:
             lines.append(f"Ошибка: {_esc(info.error)}")
-        rows = [
+        rows = []
+        if info.settings_page and info.loaded and info.uuid:
+            rows.append([("⚙️ Настройки плагина",
+                          f"plugin_settings:{info.uuid}:0")])
+        rows += [
             [("⬜ Выключить" if info.enabled else "✅ Включить", f"plg:toggle:{stem}"),
              ("📌 Открепить" if stem in pinned else "📌 Закрепить", f"plg:pin:{stem}")],
             [("🗑 Удалить", f"plg:delete:{stem}")],
@@ -823,8 +833,9 @@ class PanelExtraMixin:
             self._screen(
                 chat_id,
                 "Пришлите файл плагина .py документом. Он сразу загрузится "
-                "без перезапуска бота.\n\n⚠️ Плагин получит полный доступ "
-                "к аккаунту FunPay и серверу. /cancel — отмена.")
+                "без перезапуска бота. Поддерживаются плагины SpaceFunPay "
+                "и FunPayCardinal (BIND_TO_PRE_INIT).\n\n⚠️ Плагин получит "
+                "полный доступ к аккаунту FunPay и серверу. /cancel — отмена.")
         elif action == "reload":
             loaded = self.plugins.reload() if self.plugins else []
             self._note(
@@ -876,6 +887,20 @@ class PanelExtraMixin:
         chat_id = message.chat.id
         pending = self._pending.get(user_id)
         if not pending:
+            # Просто присланный админом .py — плагин, ставим сразу.
+            filename = str(getattr(message.document, "file_name", "") or "")
+            if filename.lower().endswith(".py") and self.plugins is not None:
+                try:
+                    filename, content = self._download_document(message)
+                except Exception as exc:  # noqa: BLE001
+                    self._screen(chat_id,
+                                 f"❌ Не удалось скачать файл: {_esc(exc)}")
+                    return True
+                ok, message_text = self.plugins.install(filename, content)
+                self._note(chat_id, ("✅ " if ok else "❌ ")
+                           + _esc(message_text))
+                self._show_plugins(chat_id)
+                return True
             self._screen(
                 chat_id,
                 "📄 Файл получил, но не знаю, что с ним делать. Сначала выберите "

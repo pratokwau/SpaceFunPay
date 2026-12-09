@@ -66,6 +66,9 @@ def load_funpay_api() -> Any:
     """Импортировать FunPayAPI или понятно объяснить, что её нет."""
     try:
         import FunPayAPI  # type: ignore
+
+        if getattr(FunPayAPI, "__spacefunpay_stub__", False):
+            raise ImportError("FunPayAPI — заглушка compat-слоя плагинов")
     except ImportError as exc:
         raise RuntimeError(
             "Библиотека FunPayAPI не найдена. Запустите установку заново "
@@ -206,12 +209,20 @@ class EventHandler:
     def handle(self, event: Any) -> None:
         kind = type(event).__name__
         try:
+            # Плагины Cardinal первыми: они могут пометить событие
+            # sync_ignore (своё сообщение из Telegram-темы) и создать
+            # тему чата до наших уведомлений.
+            if self.plugins and kind in ("NewMessageEvent", "NewOrderEvent",
+                                         "InitialChatEvent"):
+                self.plugins.dispatch_cardinal_event(event)
             if kind == "NewOrderEvent":
                 self.on_new_order(event.order)
             elif kind == "OrderStatusChangedEvent":
                 self.on_order_status(event.order)
             elif kind == "NewMessageEvent":
-                self.on_new_message(event.message)
+                self.on_new_message(event.message,
+                                    sync_ignore=bool(
+                                        getattr(event, "sync_ignore", False)))
             elif "Review" in kind:
                 review = (getattr(event, "review", None)
                           or getattr(event, "order", None) or event)
@@ -677,9 +688,14 @@ class EventHandler:
         )
 
     # --- сообщения -------------------------------------------------------------
-    def on_new_message(self, message: Any) -> None:
+    def on_new_message(self, message: Any, sync_ignore: bool = False) -> None:
         # Команда продавца (/готово) — до пропуска своих сообщений.
+        # Работает и из Telegram-темы синк-плагина (sync_ignore её не глушит).
         if self._maybe_seller_done_command(message):
+            return
+        if sync_ignore:
+            # Своё сообщение, отправленное из Telegram через плагин
+            # синхронизации: ни уведомлений, ни автоответов — без эха.
             return
         author_id = getattr(message, "author_id", None)
         my_id = getattr(self.account, "id", None)
@@ -856,6 +872,7 @@ class FunPayEngine:
 
         if self.plugins:
             self.plugins.emit("on_start")
+            self.plugins.dispatch_initial()
         logger.info("SpaceFunPay подключён к FunPay как %s", self.username)
         return True, message
 

@@ -123,7 +123,12 @@ class TelegramPanel(PanelExtraMixin):
         self._callback_toast: dict[int, Any] = {}
 
     # ------------------------------------------------------------------ запуск
-    def start(self) -> None:
+    def prepare(self) -> None:
+        """Создать Telegram-бота и обработчики (без polling).
+
+        Плагины Cardinal при инициализации уже дёргают telegram.bot,
+        поэтому бот создаётся до загрузки плагинов, polling — после.
+        """
         import telebot  # pyTelegramBotAPI, импорт здесь — чтобы тесты жили без него
 
         proxy = self.config.telegram_proxy
@@ -133,11 +138,49 @@ class TelegramPanel(PanelExtraMixin):
             logger.info("Telegram API через прокси")
         self.bot = telebot.TeleBot(self.config.telegram_token, parse_mode="HTML")
         self._register_handlers()
+
+    def start_polling(self) -> None:
+        self.refresh_bot_commands()
         thread = threading.Thread(
             target=self._poll, name="spacefunpay-telegram", daemon=True
         )
         thread.start()
         logger.info("Telegram-панель запущена")
+
+    def start(self) -> None:
+        self.prepare()
+        self.start_polling()
+
+    def refresh_bot_commands(self) -> None:
+        """Список команд бота: свои + команды плагинов Cardinal."""
+        if self.bot is None or not hasattr(self.bot, "set_my_commands"):
+            return
+        commands = [
+            ("menu", "Панель управления"),
+            ("status", "Состояние бота"),
+            ("profile", "Баланс FunPay"),
+            ("help", "Справка"),
+            ("cancel", "Отменить ввод"),
+        ]
+        if self.plugins is not None:
+            for plugin_commands in self.plugins.compat.plugin_commands.values():
+                for entry in plugin_commands:
+                    if len(entry) >= 2:
+                        commands.append((str(entry[0]), str(entry[1])[:256]))
+        seen: set[str] = set()
+        unique = []
+        for name, description in commands:
+            if name not in seen:
+                seen.add(name)
+                unique.append((name, description))
+        try:
+            from telebot import types
+
+            self.bot.set_my_commands([
+                types.BotCommand(name, description)
+                for name, description in unique])
+        except Exception:  # noqa: BLE001
+            logger.debug("Не удалось обновить команды бота", exc_info=True)
 
     def _poll(self) -> None:
         try:
@@ -158,6 +201,13 @@ class TelegramPanel(PanelExtraMixin):
         """Отправить уведомление во все чаты уведомлений (+кнопка «Ответить»)."""
         if self.bot is None:
             logger.info("Уведомление (Telegram ещё не запущен): %s", text)
+            return
+        # Готовый плагин синхронизации чатов: сообщение покупателя и так
+        # падает в тему синк-группы, уведомление о заказе уходит туда же
+        # его логикой — дублей в личке админа нет.
+        if self.plugins is not None and self.plugins.compat.notification_bridge(
+                text, kind=kind, funpay_chat_id=funpay_chat_id,
+                order_id=order_id):
             return
         markup = None
         if funpay_chat_id is None and order_id:
@@ -405,6 +455,62 @@ class TelegramPanel(PanelExtraMixin):
         self._show(chat_id, tr(self.config.language, "menu_title"),
                    self.main_menu_rows(), message_id)
 
+    def _dispatch_plugin_message(self, message: Any) -> bool:
+        """Сообщение обработчикам плагинов Cardinal (только админы панели).
+
+        В синк-группе плагина писать покупателям могут только админы
+        SpaceFunPay, чужие сообщения плагину не отдаём.
+        """
+        if self.plugins is None:
+            return False
+        user = getattr(message, "from_user", None)
+        if user is None or getattr(user, "is_bot", False):
+            return False
+        if not self._is_admin(getattr(user, "id", None)):
+            return False
+        compat = self.plugins.compat
+        # /готово прямо в теме синк-группы: шаблон «Заказ выполнен»
+        # покупателю, сама команда покупателю не уходит.
+        text = str(getattr(message, "text", "") or "").strip()
+        if text.casefold() in self.config.seller_done_commands():
+            ready, sync_chat_id, sync_obj = compat.sync_plugin_state()
+            thread_id = getattr(message, "message_thread_id", None)
+            threads = getattr(sync_obj, "threads", {}) or {}
+            funpay_chat_id = next(
+                (fp_id for fp_id, tid in threads.items()
+                 if str(tid) == str(thread_id)), None)
+            if ready and str(message.chat.id) == str(sync_chat_id) \
+                    and funpay_chat_id is not None:
+                template = self.config.template("order_done")
+                if template:
+                    try:
+                        self.engine.handler.send_to_buyer(
+                            int(funpay_chat_id), templates.render(template, {
+                                "chat_id": funpay_chat_id,
+                                "seller": self.engine.username,
+                            }))
+                    except Exception:
+                        logger.exception(
+                            "Шаблон «Заказ выполнен» из синк-темы не ушёл")
+                return True
+        # Ввод ответа покупателю после кнопки «Ответить» (состояние
+        # SEND_FP_MESSAGE из compat-слоя) завершаем сами.
+        if compat.telegram.check_state(message.chat.id, user.id,
+                                       "send_fp_message"):
+            state = compat.telegram.get_state(message.chat.id, user.id)
+            compat.telegram.clear_state(message.chat.id, user.id, True)
+            data = state.get("data") or {}
+            try:
+                self.engine.handler.send_to_buyer(
+                    int(data.get("node_id")), message.text or "")
+                self._note(message.chat.id, "✅ Отправлено покупателю в FunPay.")
+                self.show_main_menu(message.chat.id)
+            except Exception as exc:  # noqa: BLE001
+                self._screen(message.chat.id,
+                             f"❌ Не отправилось: {_esc(exc)}")
+            return True
+        return compat.dispatch_message(message)
+
     # --------------------------------------------------------------- обработчики
     def _register_handlers(self) -> None:
         bot = self.bot
@@ -480,6 +586,8 @@ class TelegramPanel(PanelExtraMixin):
         def _photo(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
                 return
+            if self._dispatch_plugin_message(message):
+                return
             try:
                 self._handle_photo(message)
             except Exception:
@@ -502,10 +610,22 @@ class TelegramPanel(PanelExtraMixin):
                 except Exception:
                     pass
 
+        @bot.message_handler(content_types=["sticker"])
+        def _sticker(message: Any) -> None:
+            if self._is_admin(message.from_user.id):
+                self._dispatch_plugin_message(message)
+
         @bot.message_handler(content_types=["document"])
         def _document(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
                 return
+            # Документ в синк-теме плагина — картинка покупателю, а не
+            # файл для панели; плагин сам решает по своему фильтру.
+            if self.plugins is not None and \
+                    self.plugins.compat.has_message_handler_for(message) and \
+                    message.from_user.id not in self._pending:
+                if self._dispatch_plugin_message(message):
+                    return
             try:
                 self._handle_document(message)
             except Exception:
@@ -516,6 +636,16 @@ class TelegramPanel(PanelExtraMixin):
         def _text(message: Any) -> None:
             if not self._is_admin(message.from_user.id):
                 return
+            # Плагины Cardinal: команды в синк-группе, ввод токена бота
+            # плагина (его состояние), ответы в темах. Если панель ждёт
+            # свой ввод и плагин это сообщение не ждёт — ввод панели важнее.
+            if self.plugins is not None:
+                compat = self.plugins.compat
+                plugin_waits = bool(compat.states.get(
+                    (message.chat.id, message.from_user.id)))
+                if plugin_waits or message.from_user.id not in self._pending:
+                    if self._dispatch_plugin_message(message):
+                        return
             if message.text.startswith("/"):
                 return
             pending = self._pending.get(message.from_user.id)
@@ -750,6 +880,26 @@ class TelegramPanel(PanelExtraMixin):
             self._note(chat_id, "Отменено.")
             self.show_main_menu(chat_id, message_id)
             return
+
+        # Плагины Cardinal: свои callback-и (настройки плагина, кнопки в
+        # синк-группе) маршрутизируются в их обработчики.
+        if self.plugins is not None:
+            compat = self.plugins.compat
+            if data.startswith("edit_plugin:"):
+                uuid = data.split(":")[1] if len(data.split(":")) > 1 else ""
+                info = self.plugins.info_by_uuid(uuid)
+                if info is not None:
+                    self._show_plugin(chat_id, info.stem, message_id)
+                else:
+                    self._show_plugins(chat_id, message_id)
+                return
+            if data.startswith("send_fp_message:"):
+                # Метод мог подменить плагин (Chat Sync блокирует ответ
+                # кнопкой внутри синк-темы) — вызываем именно его.
+                compat.telegram.act_send_funpay_message(call)
+                return
+            if compat.dispatch_callback(call):
+                return
 
         if data.startswith("reply:"):
             funpay_chat_id = self._reply_tokens.get(data.split(":", 1)[1])

@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import logging
 import logging.handlers
+import os
 import signal
 import sys
 import threading
 from pathlib import Path
 
 from . import __version__
+from .cardinal_compat import TokenMaskingFilter
 from .config import Config
 from .engine import FunPayEngine
 from .plugins import PluginContext, PluginManager
@@ -37,6 +39,9 @@ def setup_logging(base_dir: Path) -> None:
         encoding="utf-8",
     )
     file_handler.setFormatter(formatter)
+    # Токены Telegram-ботов (в т.ч. ботов плагинов) в логи не попадают.
+    for handler in (console, file_handler):
+        handler.addFilter(TokenMaskingFilter())
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.handlers = [console, file_handler]
@@ -59,7 +64,9 @@ class SpaceFunPayApp:
                 logger.info("Уведомление: %s", text)
 
         self._notifier = notifier
-        plugin_context = PluginContext(config=self.config, notify_telegram=notifier)
+        plugin_context = PluginContext(
+            config=self.config, notify_telegram=notifier,
+            base_dir=self.base_dir)
         self.plugins = PluginManager(
             self.base_dir / "plugins", plugin_context,
             disabled=lambda: [str(x) for x in
@@ -67,6 +74,7 @@ class SpaceFunPayApp:
         self.engine = FunPayEngine(
             self.config, self.base_dir, self.state, notifier, self.plugins
         )
+        plugin_context.engine = self.engine
         self.updater = BotUpdater(self.base_dir)
         # Аргументы повторного запуска после обновления из Telegram:
         # тот же интерпретатор (venv), тот же main.py, та же папка.
@@ -81,6 +89,7 @@ class SpaceFunPayApp:
             updater=self.updater, restart_argv=self.restart_argv,
             on_stop=self.request_stop,
         )
+        plugin_context.panel = self.panel
 
     def request_stop(self) -> None:
         """Остановка из Telegram-панели: корректное завершение процесса.
@@ -106,12 +115,20 @@ class SpaceFunPayApp:
             return 2
 
         self.state.mark_started()
+        # Плагины Cardinal пишут storage/plugins/<UUID>/ относительным
+        # путём — процесс живёт в папке установки.
+        try:
+            os.chdir(self.base_dir)
+        except OSError:
+            pass
+        assert self.panel is not None
+        # Сначала создаём Telegram-бота (плагинам Cardinal он нужен при
+        # инициализации), потом грузим плагины, потом polling и движок.
+        self.panel.prepare()
         loaded = self.plugins.load()
         if loaded:
             logger.info("Плагины: %s", ", ".join(loaded))
-
-        assert self.panel is not None
-        self.panel.start()
+        self.panel.start_polling()
 
         if self.config.golden_key:
             ok, message = self.engine.start()

@@ -4,3 +4,4 @@ beautifulsoup4>=4.11
 lxml>=5.3
 requests-toolbelt>=0.10
 PySocks>=1.7
+Pillow>=10,<12

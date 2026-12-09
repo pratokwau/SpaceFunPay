@@ -396,8 +396,14 @@ class TestPanelLots(Base):
                             and "🔴1" in text for text, _ in game_buttons))
         self.assertTrue(any(data == "lot:scan" for _t, data in buttons))
 
+        # 1.4.0: игра -> разделы -> лоты.
         panel.bot.sent.clear()
         panel._callback_lots("lot:game:129:0", 111, 1, 111)
+        buttons = self.buttons(panel)
+        self.assertTrue(any(data == "lot:sec:948:0" and "Алмазы" in text
+                            for text, data in buttons))
+        panel.bot.sent.clear()
+        panel._callback_lots("lot:sec:948:0", 111, 1, 111)
         buttons = self.buttons(panel)
         lot_buttons = [text for text, data in buttons
                        if data.startswith("lot:info:")]
@@ -415,9 +421,9 @@ class TestPanelLots(Base):
             lot_to_dict(make_lot(200 + i, f"Алмазы {i}"), category_id=129,
                         category_name="Mobile Legends", subcategory_id=948,
                         subcategory_name="Алмазы") for i in range(10)])
-        panel._show_game_lots(111, "129", page=1)
+        panel._show_section(111, "948", page=1)
         buttons = self.buttons(panel)
-        self.assertTrue(any(data.startswith("lot:gpage:129:")
+        self.assertTrue(any(data.startswith("lot:spage:948:")
                             for _t, data in buttons))
         # Экран деактивированного лота: активация доступна.
         panel.bot.sent.clear()

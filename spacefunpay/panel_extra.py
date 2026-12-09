@@ -36,6 +36,29 @@ TEMPLATE_TITLES = {
 
 PAGE_SIZE = 8
 
+# Поля лота, редактируемые из панели (только RU: EN не трогаем).
+LOT_FIELD_LABELS = {
+    "price": "Цена",
+    "amount": "Количество",
+    "title_ru": "Название (RU)",
+    "description_ru": "Описание (RU)",
+    "payment_msg_ru": "Сообщение после оплаты (RU)",
+}
+
+LOT_SORTS = [
+    ("active", "🟢 активные первыми"),
+    ("price_asc", "💰 цена ↑"),
+    ("price_desc", "💰 цена ↓"),
+    ("title", "🔤 по названию"),
+]
+
+
+def _short_value(value: Any, limit: int = 300) -> str:
+    if value in (None, ""):
+        return "—"
+    text = str(value)
+    return text if len(text) <= limit else text[:limit] + "…"
+
 
 def _esc(value: Any) -> str:
     return html.escape(str(value))
@@ -1021,6 +1044,70 @@ class PanelExtraMixin:
                 "/menu → Система и логи → Перезапустить.")
             self._show_settings(chat_id)
             return True
+        if action in ("lot_price", "lot_amount", "lot_edit"):
+            # Ввод нового значения поля лота -> экран подтверждения было→станет.
+            field = {"lot_price": "price", "lot_amount": "amount"}.get(
+                action, str(data.get("field") or ""))
+            lot_id = str(data.get("lot_id") or "")
+            label = LOT_FIELD_LABELS.get(field, field)
+            raw = message.text or ""
+            value: Any = raw.strip()
+            if field == "price":
+                try:
+                    value = float(value.replace(",", ".").replace(" ", ""))
+                    if value <= 0:
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Цена должна быть числом больше нуля, "
+                                          "например 199 или 199.50. Ещё раз или /cancel.")
+                    return True
+            elif field == "amount":
+                try:
+                    value = int(value)
+                    if value < 0:
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Количество должно быть целым числом "
+                                          "не меньше нуля. Ещё раз или /cancel.")
+                    return True
+            elif field in ("description_ru", "payment_msg_ru"):
+                value = "" if value == "-" else raw.strip()
+            elif not value:
+                self._screen(chat_id, "Пустое значение. Пришлите текст или /cancel.")
+                return True
+            old = data.get("old")
+            self._pending[user_id] = {
+                "action": "lot_edit_confirm",
+                "data": {"lot_id": lot_id, "field": field, "value": value}}
+            self._panel_screen[chat_id] = f"lot:editask:{lot_id}:{field}"
+            self._show(
+                chat_id,
+                f"✏️ <b>{_esc(label)}</b>\n\n"
+                f"Было: <code>{_esc(_short_value(old))}</code>\n"
+                f"Станет: <code>{_esc(_short_value(value))}</code>\n\n"
+                "Сохранить на FunPay?",
+                [[("✅ Сохранить", f"lot:editdo:{lot_id}:{field}")],
+                 [("⬅️ Отмена", f"lot:info:{lot_id}")]])
+            return True
+        if action == "lot_search":
+            done()
+            self._show_lot_search(chat_id, text, page=0)
+            return True
+        if action == "lot_pct":
+            try:
+                percent = float(text.replace(",", ".").replace("%", "")
+                                .replace(" ", ""))
+                if percent == 0 or percent <= -100 or percent > 1000:
+                    raise ValueError
+            except ValueError:
+                self._screen(chat_id, "Нужен процент от -99 до 1000, не ноль. "
+                                      "Например: 10 или -15. Ещё раз или /cancel.")
+                return True
+            done()
+            self._lot_pct[chat_id] = percent
+            self._show_pct_confirm(chat_id, str(data.get("scope") or ""),
+                                   str(data.get("id") or ""), percent)
+            return True
         return False
 
     # --- мои лоты: игры -> лоты (🟢 активен / 🔴 деактивирован) -------------------
@@ -1069,6 +1156,7 @@ class PanelExtraMixin:
 
     def _show_lots(self, chat_id: int, message_id: int | None = None,
                    page: int = 0) -> None:
+        """🏷 Мои лоты: список игр (дальше игра → раздел → лоты)."""
         self._panel_screen[chat_id] = "menu:lots"
         if not self.engine.running and not self.engine.cached_games():
             self._show(chat_id, "🏷 <b>Мои лоты</b>\n\nFunPay не подключён: /menu → 🔑 FunPay.",
@@ -1088,12 +1176,15 @@ class PanelExtraMixin:
         for game in page_items:
             cat = game["category_id"]
             rows.append([(
-                f"🎮 {game['name'][:40]} ({game['total']}) "
-                f"🟢{game['active']} 🔴{game['inactive']}",
+                f"🎮 {game['name'][:34]} ({game['total']}) "
+                f"🟢{game['active']} 🔴{game['inactive']} · "
+                f"разделов {game.get('sections', 1)}",
                 f"lot:game:{cat if cat is not None else 'none'}:0")])
         nav = page_nav_row("lot:games", page, total)
         if nav:
             rows.append(nav)
+        if games:
+            rows.append([("🔍 Найти лот по названию", "lot:search")])
         if status.get("running"):
             rows.append([("⏹ Остановить скан", "lot:scan_stop"),
                          ("🔄 Обновить", "lot:refresh")])
@@ -1110,52 +1201,165 @@ class PanelExtraMixin:
         rows.append(self._back_row())
         text = "🏷 <b>Мои лоты</b>\n\n" + self._lots_scan_text()
         if games:
-            text += "\n\nВыберите игру:"
+            text += "\n\nВыберите игру, внутри — разделы как на сайте FunPay:"
         elif not status.get("running"):
             text += ("\n\nПока пусто. Нажмите «Сканировать все игры» — бот в "
                      "фоне обойдёт каталог и найдёт ваши лоты, включая "
                      "деактивированные.")
         self._show(chat_id, text, rows, message_id)
 
-    def _show_game_lots(self, chat_id: int, category_id: str,
-                        page: int = 0, message_id: int | None = None) -> None:
-        self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
+    # --- игра: разделы + действия игры -------------------------------------------
+    def _game_stats(self, category_id: str) -> tuple[str, list, list]:
         lots = self.engine.lots_cache.lots_of_game(category_id)
-        game_name = (lots[0].get("category_name") if lots else "") or "Игра"
-        page_items, page, total = paginate(lots, page)
+        sections = self.engine.lots_cache.sections_of_game(category_id)
+        name = (lots[0].get("category_name") if lots else "") or "Игра"
+        return name, lots, sections
+
+    def _show_game(self, chat_id: int, category_id: str, page: int = 0,
+                   message_id: int | None = None) -> None:
+        self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
+        name, lots, sections = self._game_stats(category_id)
+        page_items, page, total = paginate(sections, page)
+        self._game_sections_page[(chat_id, category_id)] = page
+        self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
         rows = []
-        for lot in page_items:
-            mark = "🟢" if lot.get("active") else "🔴"
-            title = str(lot.get("title") or f"Лот {lot.get('id')}")[:42]
-            price = lot.get("price")
-            currency = lot.get("currency") or ""
-            suffix = f" — {price:g} {currency}".rstrip() \
-                if isinstance(price, (int, float)) else ""
-            rows.append([(f"{mark} {title}{suffix}", f"lot:info:{lot.get('id')}")])
+        for section in page_items:
+            sub = section["subcategory_id"]
+            rows.append([(
+                f"📂 {section['name'][:36]} ({section['total']}) "
+                f"🟢{section['active']} 🔴{section['inactive']}",
+                f"lot:sec:{sub if sub is not None else 'none'}:0")])
         nav = page_nav_row(f"lot:gpage:{category_id}", page, total)
         if nav:
             rows.append(nav)
-        refresh_row = [("🔄 Обновить", f"lot:grefresh:{category_id}:{page}")]
-        if category_id != "none":
-            refresh_row.append(
-                ("🔎 Пересканировать игру", f"lot:scan_game:{category_id}"))
-        rows.append(refresh_row)
-        rows.append([("⬅️ К играм",
-                      f"lot:games:{self._lots_page.get(chat_id, 0)}")])
         active = sum(1 for lot in lots if lot.get("active"))
+        if category_id != "none":
+            rows.append([("🔎 Пересканировать игру",
+                          f"lot:scan_game:{category_id}"),
+                         ("⬆️ Поднять лоты игры",
+                          f"lot:raise_game:{category_id}")])
+        if lots:
+            rows.append([("🟢 Включить все лоты игры",
+                          f"lot:bulk:g:{category_id}:on"),
+                         ("🔴 Выключить все",
+                          f"lot:bulk:g:{category_id}:off")])
+            rows.append([("💰 Цены игры ±%", f"lot:pct:g:{category_id}")])
+        rows.append([("🔄 Обновить", f"lot:grefresh:{category_id}:{page}"),
+                     ("⬅️ К играм",
+                      f"lot:games:{self._lots_page.get(chat_id, 0)}")])
         self._show(
             chat_id,
-            f"🎮 <b>{_esc(game_name)}</b> — лотов {len(lots)} "
-            f"(🟢 {active} · 🔴 {len(lots) - active})\n\n"
+            f"🎮 <b>{_esc(name)}</b>\n"
+            f"Лотов: {len(lots)} (🟢 {active} · 🔴 {len(lots) - active}), "
+            f"разделов с лотами: {len(sections)}\n\n"
+            "Выберите раздел (как на сайте FunPay: донат, аккаунты и т.д.):",
+            rows, message_id)
+
+    # --- раздел: лоты + действия раздела ------------------------------------------
+    def _section_info(self, subcategory_id: str) -> tuple[str, str, str, list]:
+        lots = self.engine.lots_cache.lots_of_section(subcategory_id)
+        first = lots[0] if lots else {}
+        section_name = first.get("subcategory_name") or "Раздел"
+        game_name = first.get("category_name") or "Игра"
+        category_id = first.get("category_id")
+        return (game_name, section_name,
+                "none" if category_id is None else str(category_id), lots)
+
+    def _sorted_lots(self, chat_id: int, lots: list) -> list:
+        sort = self._lots_sort.get(chat_id, "active")
+        if sort == "price_asc":
+            return sorted(lots, key=lambda e: (
+                e.get("price") is None, e.get("price") or 0,
+                str(e.get("title") or "")))
+        if sort == "price_desc":
+            return sorted(lots, key=lambda e: (
+                e.get("price") is None, -(e.get("price") or 0),
+                str(e.get("title") or "")))
+        if sort == "title":
+            return sorted(lots, key=lambda e: str(e.get("title") or "").casefold())
+        return sorted(lots, key=lambda e: (
+            not e.get("active"), str(e.get("title") or "")))
+
+    def _lot_button(self, lot: dict) -> tuple[str, str]:
+        mark = "🟢" if lot.get("active") else "🔴"
+        title = str(lot.get("title") or f"Лот {lot.get('id')}")[:42]
+        price = lot.get("price")
+        currency = lot.get("currency") or ""
+        suffix = f" — {price:g} {currency}".rstrip() \
+            if isinstance(price, (int, float)) else ""
+        return (f"{mark} {title}{suffix}", f"lot:info:{lot.get('id')}")
+
+    def _show_section(self, chat_id: int, subcategory_id: str, page: int = 0,
+                      message_id: int | None = None) -> None:
+        game_name, section_name, category_id, lots = self._section_info(
+            subcategory_id)
+        lots = self._sorted_lots(chat_id, lots)
+        page_items, page, total = paginate(lots, page)
+        self._section_lots_page[(chat_id, subcategory_id)] = page
+        self._panel_screen[chat_id] = f"lot:sec:{subcategory_id}:{page}"
+        self._lot_return[chat_id] = f"lot:sec:{subcategory_id}:{page}"
+        rows = [[self._lot_button(lot)] for lot in page_items]
+        nav = page_nav_row(f"lot:spage:{subcategory_id}", page, total)
+        if nav:
+            rows.append(nav)
+        active = sum(1 for lot in lots if lot.get("active"))
+        sort_label = dict(LOT_SORTS).get(
+            self._lots_sort.get(chat_id, "active"), LOT_SORTS[0][1])
+        if subcategory_id != "none":
+            rows.append([("🔄 Обновить раздел",
+                          f"lot:secrefresh:{subcategory_id}:{page}"),
+                         (f"Сортировка: {sort_label}",
+                          f"lot:sort:{subcategory_id}")])
+        if lots:
+            rows.append([("🟢 Включить все в разделе",
+                          f"lot:bulk:s:{subcategory_id}:on"),
+                         ("🔴 Выключить все",
+                          f"lot:bulk:s:{subcategory_id}:off")])
+            rows.append([("💰 Цены раздела ±%", f"lot:pct:s:{subcategory_id}")])
+        game_page = self._game_sections_page.get((chat_id, category_id), 0)
+        rows.append([("⬅️ К разделам игры",
+                      f"lot:game:{category_id}:{game_page}")])
+        self._show(
+            chat_id,
+            f"🎮 <b>{_esc(game_name)}</b> → 📂 <b>{_esc(section_name)}</b>\n"
+            f"Лотов: {len(lots)} (🟢 {active} · 🔴 {len(lots) - active})\n\n"
             "🟢 активен, 🔴 деактивирован. Нажмите лот для управления.",
+            rows, message_id)
+
+    def _show_lot_search(self, chat_id: int, query: str, page: int = 0,
+                         message_id: int | None = None) -> None:
+        self._lot_search[chat_id] = {"query": query}
+        results = self.engine.lots_cache.search_lots(query)
+        page_items, page, total = paginate(results, page)
+        self._panel_screen[chat_id] = f"lot:searchres:{page}"
+        self._lot_return[chat_id] = f"lot:searchres:{page}"
+        rows = []
+        for lot in page_items:
+            text, data = self._lot_button(lot)
+            where = " → ".join(x for x in (lot.get("category_name"),
+                                           lot.get("subcategory_name")) if x)
+            rows.append([(f"{text[:34]} · {where[:26]}" if where else text,
+                          data)])
+        nav = page_nav_row("lot:searchres", page, total)
+        if nav:
+            rows.append(nav)
+        rows.append([("🔍 Искать ещё", "lot:search"),
+                     ("⬅️ К играм",
+                      f"lot:games:{self._lots_page.get(chat_id, 0)}")])
+        self._show(
+            chat_id,
+            f"🔍 <b>Поиск лотов:</b> {_esc(query)}\n"
+            f"Найдено: {len(results)}"
+            + ("" if results else "\n\nНичего не нашлось в кэше скана. "
+               "Если лот новый, пересканируйте игру или все игры."),
             rows, message_id)
 
     def _on_lots_games_screen(self, chat_id: int) -> bool:
         """Админ на главном экране «Мои лоты» (список игр), не ждёт ввода.
 
         Только там авто-прогресс скана вправе перерисовывать экран. На
-        экране лотов игры, конкретного лота, в другом разделе или при
-        ожидании ввода прогресс ничего не трогает.
+        экране игры, раздела, лота, в другом разделе или при ожидании
+        ввода прогресс ничего не трогает.
         """
         if chat_id in self._pending:
             return False
@@ -1171,7 +1375,7 @@ class PanelExtraMixin:
         Прогресс перерисовывает ПОЛНЫЙ экран «Мои лоты»: строка прогресса
         сверху + кнопки игр на той же странице пагинации + управление
         сканом. Голым текстом прогресса экран не затирается никогда, а
-        если админ ушёл с экрана игр (лоты игры, лот, другой раздел,
+        если админ ушёл с экрана игр (игра, раздел, лот, другой раздел,
         ввод), авто-edit вообще не делается.
         """
         progress_state: dict[str, Any] = {"at": 0.0, "shown": False}
@@ -1202,38 +1406,47 @@ class PanelExtraMixin:
     def _find_lot(self, chat_id: int, lot_id: str):
         return self.engine.lots_cache.get_lot(lot_id)
 
+    # --- лот: детальный экран и правки ---------------------------------------------
+    def _lot_detail_cache(self) -> dict:
+        cache = getattr(self, "_lot_details", None)
+        if cache is None:
+            cache = self._lot_details = {}
+        return cache
+
     def _show_lot(self, chat_id: int, lot_id: str,
-                  message_id: int | None = None) -> None:
+                  message_id: int | None = None,
+                  show_description: bool = False) -> None:
         self._panel_screen[chat_id] = f"lot:info:{lot_id}"
         cached = self._find_lot(chat_id, lot_id) or {}
         title = str(cached.get("title") or f"Лот {lot_id}")
-        category_id = cached.get("category_id")
-        back = (f"lot:game:{category_id}:0" if category_id is not None
-                else "lot:games:0")
+        back = self._lot_return.get(chat_id)
+        if not back:
+            sub = cached.get("subcategory_id")
+            back = (f"lot:sec:{sub}:0" if sub is not None
+                    else f"lot:games:{self._lots_page.get(chat_id, 0)}")
         self._show(chat_id, f"🏷 <b>{_esc(title)}</b>\n\n⏳ Читаю параметры лота…",
-                   [[("⬅️ К лотам игры", back)]], message_id)
+                   [[("⬅️ Назад к лотам", back)]], message_id)
 
         def _work() -> None:
-            fields = None
+            detail = None
             error = ""
             try:
-                fields = self.engine.lot_fields(int(lot_id))
+                detail = self.engine.lot_detail(int(lot_id))
+                self._lot_detail_cache()[str(lot_id)] = detail
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
-            if fields is not None:
-                active = bool(getattr(fields, "active", False))
-                price = getattr(fields, "price", None)
-                amount = getattr(fields, "amount", None)
-                self.engine.lots_cache.update_lot(
-                    lot_id, active=active,
-                    **({"price": price} if price is not None else {}),
-                    **({"amount": amount} if amount is not None else {}))
+            if detail is not None:
+                active = detail["active"]
+                price = detail["price"]
+                amount = detail["amount"]
+                shown_title = detail["title_ru"] or title
             else:
                 active = bool(cached.get("active"))
                 price = cached.get("price")
                 amount = cached.get("amount")
+                shown_title = title
             mark = "🟢" if active else "🔴"
-            lines = [f"{mark} <b>{_esc(title)}</b>",
+            lines = [f"{mark} <b>{_esc(shown_title)}</b>",
                      f"ID: <code>{_esc(lot_id)}</code>",
                      f"Состояние: {'🟢 активен' if active else '🔴 деактивирован'}"]
             if cached.get("category_name"):
@@ -1242,46 +1455,314 @@ class PanelExtraMixin:
                     + (f" → {_esc(cached['subcategory_name'])}"
                        if cached.get("subcategory_name") else ""))
             if price not in (None, ""):
-                lines.append(f"Цена: {_esc(price)} {_esc(cached.get('currency') or '')}".rstrip())
+                currency = (detail or {}).get("currency") \
+                    or cached.get("currency") or ""
+                lines.append(f"Цена: {_esc(price)} {_esc(currency)}".rstrip())
             if amount not in (None, ""):
                 lines.append(f"Количество: {_esc(amount)}")
+            if cached.get("server"):
+                lines.append(f"Сервер: {_esc(cached['server'])}")
+            if cached.get("side"):
+                lines.append(f"Сторона: {_esc(cached['side'])}")
+            if detail is not None:
+                lines.append("Автовыдача: "
+                             + ("✅ включена" if detail["auto_delivery"]
+                                else "⬜ выключена"))
+                lines.append("Деактивировать после продажи: "
+                             + ("✅ да" if detail["deactivate_after_sale"]
+                                else "⬜ нет"))
+                if detail["images"]:
+                    lines.append(f"Картинок: {len(detail['images'])}")
+                lines.append(
+                    "\n💳 <b>Сообщение после оплаты:</b>\n"
+                    + (_esc(detail["payment_msg_ru"])
+                       if detail["payment_msg_ru"] else "<i>не задано</i>"))
+                if show_description:
+                    lines.append(
+                        "\n📝 <b>Описание (RU):</b>\n"
+                        + (_esc(_short_value(detail["description_ru"], 1500))
+                           if detail["description_ru"] else "<i>не задано</i>"))
             if error:
                 lines.append(f"\n⚠️ Живые параметры не прочитались ({_esc(error)}), "
                              "показываю данные из кэша скана.")
             rows = [
                 [("🔴 Деактивировать" if active else "🟢 Активировать",
-                  f"lot:toggle:{lot_id}")],
+                  f"lot:toggle:{lot_id}"),
+                 ("🔄 Обновить данные", f"lot:info:{lot_id}")],
                 [("💰 Изменить цену", f"lot:price:{lot_id}"),
                  ("🔢 Изменить количество", f"lot:amount:{lot_id}")],
-                [("⬅️ К лотам игры", back)],
+                [("✏️ Название (RU)", f"lot:edit:{lot_id}:title_ru"),
+                 ("📝 Описание (RU)", f"lot:edit:{lot_id}:description_ru")],
+                [("💳 Сообщение после оплаты",
+                  f"lot:edit:{lot_id}:payment_msg_ru"),
+                 ("📖 Показать описание" if not show_description
+                  else "📖 Скрыть описание",
+                  f"lot:desc:{lot_id}:{'0' if show_description else '1'}")],
+                [("⏸ Деакт. после продажи: "
+                  + ("✅" if (detail or {}).get("deactivate_after_sale")
+                     else "⬜"),
+                  f"lot:das:{lot_id}")],
             ]
+            link = str(cached.get("public_link") or "")
+            if link.startswith("http"):
+                rows.append([("🌐 Открыть лот на FunPay", f"url:{link}")])
+            rows.append([("🗑 Удалить лот", f"lot:del:{lot_id}")])
+            rows.append([("⬅️ Назад к лотам", back)])
             # Пока читали параметры, админ мог уйти с экрана лота.
             if self._panel_screen.get(chat_id) in (
-                    f"lot:info:{lot_id}", f"lot:toggle:{lot_id}"):
+                    f"lot:info:{lot_id}", f"lot:toggle:{lot_id}",
+                    f"lot:desc:{lot_id}:1", f"lot:desc:{lot_id}:0"):
                 self._show(chat_id, "\n".join(lines), rows)
 
         threading.Thread(target=_work, daemon=True).start()
 
+    def _ask_lot_edit(self, chat_id: int, user_id: int, lot_id: str,
+                      field: str) -> None:
+        detail = self._lot_detail_cache().get(str(lot_id)) or {}
+        cached = self._find_lot(chat_id, lot_id) or {}
+        old = detail.get(field)
+        if old in (None, ""):
+            old = {"title_ru": cached.get("title"),
+                   "price": cached.get("price"),
+                   "amount": cached.get("amount")}.get(field)
+        self._pending[user_id] = {
+            "action": "lot_edit",
+            "data": {"lot_id": lot_id, "field": field, "old": old}}
+        self._panel_screen[chat_id] = f"lot:edit:{lot_id}:{field}"
+        label = LOT_FIELD_LABELS.get(field, field)
+        hint = {
+            "price": "Пришлите новую цену (число, например 199 или 199.50).",
+            "amount": "Пришлите новое количество (целое число).",
+            "description_ru": "Пришлите новое описание. «-» — очистить.",
+            "payment_msg_ru": "Пришлите новое сообщение покупателю после "
+                              "оплаты. «-» — очистить.",
+        }.get(field, f"Пришлите новое значение: {label}.")
+        self._screen(
+            chat_id,
+            f"✏️ <b>{_esc(label)}</b>\n"
+            f"Сейчас: <code>{_esc(_short_value(old))}</code>\n\n"
+            f"{hint} /cancel — отмена.\n"
+            "Редактируется только RU-версия, EN на FunPay не трогаю.")
+
+    # --- массовые операции ---------------------------------------------------------
+    def _bulk_scope(self, scope: str, scope_id: str) -> tuple[str, list, str]:
+        """(название, лоты, callback возврата) для игры g / раздела s."""
+        if scope == "g":
+            name, lots, _sections = self._game_stats(scope_id)
+            page = self._game_sections_page.get(
+                (0, scope_id), 0)  # страница уточняется вызывающим по чату
+            return f"игра «{name}»", lots, f"lot:game:{scope_id}:{page}"
+        game_name, section_name, _cat, lots = self._section_info(scope_id)
+        return (f"раздел «{game_name} → {section_name}»", lots,
+                f"lot:sec:{scope_id}:0")
+
+    def _bulk_back(self, chat_id: int, scope: str, scope_id: str) -> str:
+        if scope == "g":
+            page = self._game_sections_page.get((chat_id, scope_id), 0)
+            return f"lot:game:{scope_id}:{page}"
+        page = self._section_lots_page.get((chat_id, scope_id), 0)
+        return f"lot:sec:{scope_id}:{page}"
+
+    def _show_bulk_confirm(self, chat_id: int, scope: str, scope_id: str,
+                           mode: str, message_id: int | None = None) -> None:
+        title, lots, _back = self._bulk_scope(scope, scope_id)
+        want_active = mode == "on"
+        targets = [lot for lot in lots
+                   if bool(lot.get("active")) != want_active]
+        self._panel_screen[chat_id] = f"lot:bulk:{scope}:{scope_id}:{mode}"
+        verb = "Включить" if want_active else "Выключить"
+        back = self._bulk_back(chat_id, scope, scope_id)
+        if not targets:
+            self._note(chat_id, f"ℹ️ Все лоты ({len(lots)}) уже "
+                                f"{'включены' if want_active else 'выключены'}.")
+            self._show_scope(chat_id, scope, scope_id, message_id)
+            return
+        self._show(
+            chat_id,
+            f"{'🟢' if want_active else '🔴'} <b>{verb} лоты: {_esc(title)}</b>\n\n"
+            f"Будет изменено лотов: <b>{len(targets)}</b> из {len(lots)} "
+            f"(уже {'включённые' if want_active else 'выключенные'} пропущу).\n"
+            "Операция идёт по одному лоту с паузами, при 429 от FunPay "
+            "сама замедлится. Продолжить?",
+            [[(f"✅ Да, {verb.lower()} {len(targets)}",
+               f"lot:bulkdo:{scope}:{scope_id}:{mode}")],
+             [("⬅️ Отмена", back)]],
+            message_id)
+
+    def _show_scope(self, chat_id: int, scope: str, scope_id: str,
+                    message_id: int | None = None) -> None:
+        if scope == "g":
+            page = self._game_sections_page.get((chat_id, scope_id), 0)
+            self._show_game(chat_id, scope_id, page, message_id)
+        else:
+            page = self._section_lots_page.get((chat_id, scope_id), 0)
+            self._show_section(chat_id, scope_id, page, message_id)
+
+    def _show_pct_confirm(self, chat_id: int, scope: str, scope_id: str,
+                          percent: float) -> None:
+        title, lots, _back = self._bulk_scope(scope, scope_id)
+        priced = [lot for lot in lots
+                  if isinstance(lot.get("price"), (int, float))
+                  and lot["price"] > 0]
+        self._panel_screen[chat_id] = f"lot:pctask:{scope}:{scope_id}"
+        back = self._bulk_back(chat_id, scope, scope_id)
+        factor = 1.0 + percent / 100.0
+        preview = "\n".join(
+            f"• {_esc(str(lot.get('title') or lot.get('id'))[:40])}: "
+            f"{lot['price']:g} → {max(0.01, round(lot['price'] * factor, 2)):g}"
+            for lot in priced[:5])
+        sign = f"+{percent:g}" if percent > 0 else f"{percent:g}"
+        self._show(
+            chat_id,
+            f"💰 <b>Цены {sign}%: {_esc(title)}</b>\n\n"
+            f"Лотов с ценой: <b>{len(priced)}</b> из {len(lots)}.\n"
+            + (preview + "\n" if preview else "")
+            + ("…и остальные так же.\n" if len(priced) > 5 else "")
+            + "Операция идёт по одному лоту с паузами, при 429 сама "
+              "замедлится. Продолжить?",
+            [[(f"✅ Да, изменить цены {len(priced)} лотов",
+               f"lot:pctdo:{scope}:{scope_id}")],
+             [("⬅️ Отмена", back)]])
+
+    def _run_bulk(self, chat_id: int, scope: str, scope_id: str,
+                  kind: str, mode: str = "") -> None:
+        """Массовая операция в фоне с прогрессом в том же сообщении."""
+        title, lots, _back = self._bulk_scope(scope, scope_id)
+        if kind == "active":
+            want_active = mode == "on"
+            targets = [int(lot["id"]) for lot in lots
+                       if bool(lot.get("active")) != want_active]
+            label = ("🟢 Включаю" if want_active else "🔴 Выключаю")
+        else:
+            percent = self._lot_pct.get(chat_id, 0)
+            targets = [int(lot["id"]) for lot in lots
+                       if isinstance(lot.get("price"), (int, float))
+                       and lot["price"] > 0]
+            sign = f"+{percent:g}" if percent > 0 else f"{percent:g}"
+            label = f"💰 Меняю цены {sign}%"
+        screen = f"lot:bulkdo:{scope}:{scope_id}:{mode or kind}"
+        self._panel_screen[chat_id] = screen
+        back = self._bulk_back(chat_id, scope, scope_id)
+        self._show(chat_id,
+                   f"{label} лоты: {_esc(title)}\n⏳ 0 из {len(targets)}…",
+                   [[("⬅️ Назад (операция продолжится)", back)]])
+        progress_state = {"at": 0.0}
+
+        def progress(status: dict[str, Any]) -> None:
+            if self._panel_screen.get(chat_id) != screen:
+                return
+            now = time.time()
+            if now - progress_state["at"] < 3:
+                return
+            progress_state["at"] = now
+            try:
+                self._show(
+                    chat_id,
+                    f"{label} лоты: {_esc(title)}\n"
+                    f"⏳ {status['done']} из {status['total']}: "
+                    f"успешно {status['ok']}, пропущено {status['skipped']}, "
+                    f"ошибок {status['errors']}.",
+                    [[("⬅️ Назад (операция продолжится)", back)]])
+            except Exception:  # noqa: BLE001
+                logger.debug("Прогресс массовой операции не показался",
+                             exc_info=True)
+
+        def _work() -> None:
+            try:
+                if kind == "active":
+                    result = self.engine.bulk_set_lots_active(
+                        targets, want_active, progress=progress)
+                else:
+                    result = self.engine.bulk_adjust_lots_price(
+                        targets, percent, progress=progress)
+            except Exception as exc:  # noqa: BLE001
+                self._note(chat_id, f"❌ Массовая операция упала: {_esc(exc)}")
+                if self._panel_screen.get(chat_id) == screen:
+                    self._show_scope(chat_id, scope, scope_id)
+                return
+            summary = (f"✅ Готово: {_esc(title)}. Успешно {result['ok']}, "
+                       f"пропущено {result['skipped']}, "
+                       f"ошибок {result['errors']} из {result['total']}.")
+            if result["error_texts"]:
+                summary += "\n" + "\n".join(
+                    f"⚠️ {_esc(text)}" for text in result["error_texts"])
+            self._note(chat_id, summary)
+            if self._panel_screen.get(chat_id) == screen:
+                self._show_scope(chat_id, scope, scope_id)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    # --- callback-роутер лотов -------------------------------------------------------
     def _callback_lots(self, data: str, chat_id: int, message_id: int,
                        user_id: int) -> None:
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else ""
         arg = parts[2] if len(parts) > 2 else ""
+
+        def _page(index: int) -> int:
+            return int(parts[index]) if len(parts) > index \
+                and parts[index].isdigit() else 0
+
         if action in ("games", "page"):
-            self._show_lots(chat_id, message_id,
-                            int(arg) if arg.isdigit() else 0)
+            self._show_lots(chat_id, message_id, _page(2))
         elif action == "refresh":
             self._show_lots(chat_id, message_id,
                             self._lots_page.get(chat_id, 0))
-        elif action == "grefresh":
-            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-            self._show_game_lots(chat_id, arg, page, message_id)
+        elif action == "noop":
+            pass
         elif action == "game":
-            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-            self._show_game_lots(chat_id, arg, page, message_id)
+            self._show_game(chat_id, arg, _page(3), message_id)
         elif action == "gpage":
-            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-            self._show_game_lots(chat_id, arg, page, message_id)
+            self._show_game(chat_id, arg, _page(3), message_id)
+        elif action == "grefresh":
+            self._show_game(chat_id, arg, _page(3), message_id)
+        elif action == "sec":
+            self._show_section(chat_id, arg, _page(3), message_id)
+        elif action == "spage":
+            self._show_section(chat_id, arg, _page(3), message_id)
+        elif action == "sort":
+            current = self._lots_sort.get(chat_id, "active")
+            names = [name for name, _label in LOT_SORTS]
+            nxt = names[(names.index(current) + 1) % len(names)] \
+                if current in names else names[0]
+            self._lots_sort[chat_id] = nxt
+            self._note(chat_id, f"Сортировка: {dict(LOT_SORTS)[nxt]}")
+            self._show_section(
+                chat_id, arg,
+                self._section_lots_page.get((chat_id, arg), 0), message_id)
+        elif action == "secrefresh":
+            if not self.engine.running:
+                self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
+                return
+            page = _page(3)
+            self._panel_screen[chat_id] = f"lot:sec:{arg}:{page}"
+            self._show(chat_id, "⏳ Обновляю раздел с FunPay…",
+                       [[("⬅️ К лотам раздела", f"lot:sec:{arg}:{page}")]],
+                       message_id)
+
+            def _refresh_section() -> None:
+                try:
+                    entries = self.engine.refresh_section(int(arg))
+                except Exception as exc:  # noqa: BLE001
+                    self._note(chat_id,
+                               f"❌ Раздел не обновился: {_esc(exc)}")
+                else:
+                    self._note(chat_id,
+                               f"✅ Раздел обновлён: лотов {len(entries)}.")
+                if self._panel_screen.get(chat_id) == f"lot:sec:{arg}:{page}":
+                    self._show_section(chat_id, arg, page)
+
+            threading.Thread(target=_refresh_section, daemon=True).start()
+        elif action == "search":
+            self._pending[user_id] = {"action": "lot_search", "data": {}}
+            self._panel_screen[chat_id] = "lot:search"
+            self._screen(
+                chat_id,
+                "🔍 Пришлите часть названия лота, игры или раздела — "
+                "например «алмазов» или «Mobile Legends». /cancel — отмена.")
+        elif action == "searchres":
+            query = (self._lot_search.get(chat_id) or {}).get("query", "")
+            self._show_lot_search(chat_id, query, _page(2), message_id)
         elif action == "scan":
             if not self.engine.running:
                 self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
@@ -1294,8 +1775,40 @@ class PanelExtraMixin:
                 self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
                 return
             if self._start_lots_scan_ui(chat_id, only_category_id=int(arg)):
-                self._note(chat_id, "🔎 Сканирую эту игру в фоне…")
-            self._show_game_lots(chat_id, arg, message_id=message_id)
+                self._note(chat_id,
+                           "🔎 Сканирую эту игру в фоне, список разделов "
+                           "обновлю кнопкой «Обновить».")
+            self._show_game(chat_id, arg,
+                            self._game_sections_page.get((chat_id, arg), 0),
+                            message_id)
+        elif action == "raise_game":
+            if not self.engine.running:
+                self._screen(chat_id, "FunPay не подключён: /menu → 🔑 FunPay.")
+                return
+            name, _lots, _sections = self._game_stats(arg)
+            screen = f"lot:game:{arg}:{self._game_sections_page.get((chat_id, arg), 0)}"
+            self._show(chat_id, f"⬆️ Поднимаю лоты игры {_esc(name)}…",
+                       [[("⬅️ К игре", screen)]], message_id)
+
+            def _raise() -> None:
+                try:
+                    wait = self.engine.raise_game(int(arg))
+                except Exception as exc:  # noqa: BLE001
+                    self._note(chat_id, f"❌ Поднятие не удалось: {_esc(exc)}")
+                else:
+                    wait_text = ""
+                    seconds = self.engine._extract_wait(wait, time.time())
+                    if seconds:
+                        wait_text = (f" Следующее поднятие FunPay разрешит "
+                                     f"примерно через {format_eta(seconds)}.")
+                    self._note(chat_id,
+                               f"⬆️ Лоты игры «{_esc(name)}» подняты.{wait_text}")
+                if self._panel_screen.get(chat_id) == screen:
+                    self._show_game(
+                        chat_id, arg,
+                        self._game_sections_page.get((chat_id, arg), 0))
+
+            threading.Thread(target=_raise, daemon=True).start()
         elif action == "speed":
             new_speed = ("normal" if self.engine.lots_scan_speed() == "fast"
                          else "fast")
@@ -1320,20 +1833,23 @@ class PanelExtraMixin:
                             self._lots_page.get(chat_id, 0))
         elif action == "info":
             self._show_lot(chat_id, arg, message_id)
+        elif action == "desc":
+            self._show_lot(chat_id, arg, message_id,
+                           show_description=_page(3) == 1)
         elif action == "toggle":
+            self._panel_screen[chat_id] = f"lot:toggle:{arg}"
             self._show(chat_id, "⏳ Меняю состояние лота…",
-                       [[("⬅️ К играм", "lot:games:0")]])
+                       [[("⬅️ К лоту", f"lot:info:{arg}")]], message_id)
 
-            def _work() -> None:
+            def _toggle() -> None:
                 try:
                     fields = self.engine.lot_fields(int(arg))
                     new_active = not bool(getattr(fields, "active", False))
                     self.engine.set_lot_active(int(arg), new_active)
                 except Exception as exc:  # noqa: BLE001
+                    self._note(chat_id, f"❌ Не получилось: {_esc(exc)}")
                     if self._panel_screen.get(chat_id) == f"lot:toggle:{arg}":
-                        self._screen(chat_id, f"❌ Не получилось: {_esc(exc)}")
-                    else:
-                        self._note(chat_id, f"❌ Не получилось: {_esc(exc)}")
+                        self._show_lot(chat_id, arg)
                     return
                 self._note(
                     chat_id,
@@ -1342,13 +1858,140 @@ class PanelExtraMixin:
                         f"lot:toggle:{arg}", f"lot:info:{arg}"):
                     self._show_lot(chat_id, arg)
 
-            threading.Thread(target=_work, daemon=True).start()
+            threading.Thread(target=_toggle, daemon=True).start()
+        elif action == "das":
+            self._panel_screen[chat_id] = f"lot:das:{arg}"
+            self._show(chat_id, "⏳ Меняю «деактивировать после продажи»…",
+                       [[("⬅️ К лоту", f"lot:info:{arg}")]], message_id)
+
+            def _das() -> None:
+                try:
+                    detail = self.engine.lot_detail(int(arg))
+                    new_value = not detail["deactivate_after_sale"]
+                    self.engine.update_lot_field(
+                        int(arg), "deactivate_after_sale", new_value)
+                except Exception as exc:  # noqa: BLE001
+                    self._note(chat_id, f"❌ Не получилось: {_esc(exc)}")
+                else:
+                    self._note(
+                        chat_id,
+                        "⏸ Деактивировать после продажи: "
+                        + ("✅ включено." if new_value else "⬜ выключено."))
+                if self._panel_screen.get(chat_id) in (
+                        f"lot:das:{arg}", f"lot:info:{arg}"):
+                    self._show_lot(chat_id, arg)
+
+            threading.Thread(target=_das, daemon=True).start()
         elif action in ("price", "amount"):
-            self._pending[user_id] = {"action": f"lot_{action}",
-                                      "data": {"lot_id": arg}}
+            self._ask_lot_edit(chat_id, user_id, arg, action)
+        elif action == "edit":
+            field = parts[3] if len(parts) > 3 else ""
+            if field in LOT_FIELD_LABELS:
+                self._ask_lot_edit(chat_id, user_id, arg, field)
+            else:
+                self._show_lot(chat_id, arg, message_id)
+        elif action == "editdo":
+            field = parts[3] if len(parts) > 3 else ""
+            pending = self._pending.get(user_id) or {}
+            data_pending = pending.get("data") or {}
+            if pending.get("action") != "lot_edit_confirm" \
+                    or str(data_pending.get("lot_id")) != arg \
+                    or data_pending.get("field") != field:
+                self._note(chat_id, "ℹ️ Подтверждение устарело, откройте лот заново.")
+                self._show_lot(chat_id, arg, message_id)
+                return
+            value = data_pending.get("value")
+            self._pending.pop(user_id, None)
+            self._panel_screen[chat_id] = f"lot:editdo:{arg}:{field}"
+            self._show(chat_id, "⏳ Сохраняю на FunPay…",
+                       [[("⬅️ К лоту", f"lot:info:{arg}")]], message_id)
+
+            def _edit() -> None:
+                try:
+                    self.engine.update_lot_field(int(arg), field, value)
+                except Exception as exc:  # noqa: BLE001
+                    self._note(chat_id, f"❌ Не сохранилось: {_esc(exc)}")
+                else:
+                    self._note(
+                        chat_id,
+                        f"✅ {LOT_FIELD_LABELS.get(field, field)}: "
+                        f"{_esc(_short_value(value))}")
+                if self._panel_screen.get(chat_id) in (
+                        f"lot:editdo:{arg}:{field}", f"lot:info:{arg}"):
+                    self._show_lot(chat_id, arg)
+
+            threading.Thread(target=_edit, daemon=True).start()
+        elif action == "del":
+            cached = self._find_lot(chat_id, arg) or {}
+            title = str(cached.get("title") or f"Лот {arg}")
+            self._panel_screen[chat_id] = f"lot:del:{arg}"
+            self._show(
+                chat_id,
+                f"🗑 <b>Удалить лот?</b>\n\n«{_esc(title)}»\n"
+                f"ID: <code>{_esc(arg)}</code>\n\n"
+                "⚠️ Лот будет удалён на FunPay безвозвратно. "
+                "Если нужно просто скрыть — деактивируйте его.",
+                [[("🗑 Да, удалить навсегда", f"lot:deldo:{arg}")],
+                 [("⬅️ Отмена", f"lot:info:{arg}")]],
+                message_id)
+        elif action == "deldo":
+            cached = self._find_lot(chat_id, arg) or {}
+            title = str(cached.get("title") or f"Лот {arg}")
+            sub = cached.get("subcategory_id")
+            back = (f"lot:sec:{sub}:0" if sub is not None
+                    else f"lot:games:{self._lots_page.get(chat_id, 0)}")
+            self._panel_screen[chat_id] = f"lot:deldo:{arg}"
+            self._show(chat_id, "⏳ Удаляю лот на FunPay…",
+                       [[("⬅️ К лотам", back)]], message_id)
+
+            def _delete() -> None:
+                try:
+                    self.engine.delete_lot(int(arg))
+                except Exception as exc:  # noqa: BLE001
+                    self._note(chat_id, f"❌ Не удалился: {_esc(exc)}")
+                    if self._panel_screen.get(chat_id) == f"lot:deldo:{arg}":
+                        self._show_lot(chat_id, arg)
+                    return
+                self._note(chat_id, f"🗑 Лот «{_esc(title)}» удалён.")
+                if self._panel_screen.get(chat_id) == f"lot:deldo:{arg}":
+                    if sub is not None:
+                        self._show_section(chat_id, str(sub), 0)
+                    else:
+                        self._show_lots(chat_id,
+                                        page=self._lots_page.get(chat_id, 0))
+
+            threading.Thread(target=_delete, daemon=True).start()
+        elif action == "bulk":
+            scope = arg
+            scope_id = parts[3] if len(parts) > 3 else ""
+            mode = parts[4] if len(parts) > 4 else "on"
+            self._show_bulk_confirm(chat_id, scope, scope_id, mode,
+                                    message_id)
+        elif action == "bulkdo":
+            scope = arg
+            scope_id = parts[3] if len(parts) > 3 else ""
+            mode = parts[4] if len(parts) > 4 else "on"
+            self._run_bulk(chat_id, scope, scope_id, "active", mode)
+        elif action == "pct":
+            scope = arg
+            scope_id = parts[3] if len(parts) > 3 else ""
+            title, _lots, _back = self._bulk_scope(scope, scope_id)
+            self._pending[user_id] = {
+                "action": "lot_pct",
+                "data": {"scope": scope, "id": scope_id}}
+            self._panel_screen[chat_id] = f"lot:pct:{scope}:{scope_id}"
             self._screen(
                 chat_id,
-                ("Пришлите новую цену лота (число, например 199 или 199.50)."
-                 if action == "price" else
-                 "Пришлите новое количество товара на лоте (целое число).")
-                + " /cancel — отмена.")
+                f"💰 <b>Цены ±%: {_esc(title)}</b>\n\n"
+                "Пришлите процент изменения цен всех лотов: например "
+                "<code>10</code> — поднять на 10%, <code>-15</code> — "
+                "снизить на 15%. Потом покажу примеры было→станет и "
+                "спрошу подтверждение. /cancel — отмена.")
+        elif action == "pctdo":
+            scope = arg
+            scope_id = parts[3] if len(parts) > 3 else ""
+            if not self._lot_pct.get(chat_id):
+                self._note(chat_id, "ℹ️ Процент не задан, начните заново.")
+                self._show_scope(chat_id, scope, scope_id, message_id)
+                return
+            self._run_bulk(chat_id, scope, scope_id, "price")

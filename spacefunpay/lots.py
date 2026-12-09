@@ -201,7 +201,8 @@ class LotsCache:
             return dict(entry) if isinstance(entry, dict) else None
 
     def games(self) -> list[dict[str, Any]]:
-        """Игры с лотами: id, название, всего/активных/деактивированных."""
+        """Игры с лотами: id, название, всего/активных/деактивированных,
+        число разделов (подкатегорий) с лотами."""
         grouped: dict[Any, dict[str, Any]] = {}
         for lot in self.all_lots():
             key = lot.get("category_id")
@@ -209,12 +210,19 @@ class LotsCache:
                 "category_id": key,
                 "name": lot.get("category_name") or "Без игры",
                 "total": 0, "active": 0, "inactive": 0,
+                "_sections": set(),
             })
             if lot.get("category_name"):
                 game["name"] = lot["category_name"]
             game["total"] += 1
             game["active" if lot.get("active") else "inactive"] += 1
-        return sorted(grouped.values(),
+            game["_sections"].add(lot.get("subcategory_id"))
+        result = []
+        for game in grouped.values():
+            game = dict(game)
+            game["sections"] = len(game.pop("_sections"))
+            result.append(game)
+        return sorted(result,
                       key=lambda g: (-g["total"], str(g["name"]).casefold()))
 
     def lots_of_game(self, category_id: Any) -> list[dict[str, Any]]:
@@ -223,6 +231,53 @@ class LotsCache:
         return sorted(lots, key=lambda e: (
             not e.get("active"), str(e.get("subcategory_name") or ""),
             str(e.get("title") or "")))
+
+    def sections_of_game(self, category_id: Any) -> list[dict[str, Any]]:
+        """Разделы (подкатегории) игры с лотами: как на сайте FunPay —
+        у одной игры могут быть «Донат», «Аккаунты», «Алмазы» и т.д."""
+        grouped: dict[Any, dict[str, Any]] = {}
+        for lot in self.lots_of_game(category_id):
+            key = lot.get("subcategory_id")
+            section = grouped.setdefault(key, {
+                "subcategory_id": key,
+                "name": lot.get("subcategory_name") or "Без раздела",
+                "category_id": lot.get("category_id"),
+                "category_name": lot.get("category_name") or "",
+                "total": 0, "active": 0, "inactive": 0,
+            })
+            if lot.get("subcategory_name"):
+                section["name"] = lot["subcategory_name"]
+            section["total"] += 1
+            section["active" if lot.get("active") else "inactive"] += 1
+        return sorted(grouped.values(), key=lambda s: (
+            -s["total"], str(s["name"]).casefold()))
+
+    def lots_of_section(self, subcategory_id: Any) -> list[dict[str, Any]]:
+        wanted = (None if subcategory_id in (None, "none")
+                  else int(subcategory_id))
+        return [e for e in self.all_lots()
+                if e.get("subcategory_id") == wanted]
+
+    def search_lots(self, query: str) -> list[dict[str, Any]]:
+        """Поиск лотов по названию/игре/разделу (подстрока, без регистра)."""
+        needle = str(query or "").strip().casefold()
+        if not needle:
+            return []
+        result = []
+        for lot in self.all_lots():
+            haystack = " ".join(str(lot.get(k) or "") for k in
+                                ("title", "category_name",
+                                 "subcategory_name")).casefold()
+            if needle in haystack:
+                result.append(lot)
+        return result
+
+    def remove_lot(self, lot_id: Any) -> None:
+        with self._lock:
+            lots = self._data.get("lots") or {}
+            if lots.pop(str(lot_id), None) is not None:
+                self._data["updated_at"] = time.time()
+                self._save_locked()
 
     def categories_with_lots(self) -> dict[int, str]:
         """{category_id: название игры} по кэшу — для поднятия лотов."""

@@ -112,6 +112,14 @@ class TelegramPanel(PanelExtraMixin):
         # Страница пагинации игр «Мои лоты» на чат: авто-прогресс скана
         # перерисовывает экран на той же странице, а не сбрасывает на первую.
         self._lots_page: dict[int, int] = {}
+        # Иерархия лотов игра → раздел → лоты: страницы и сортировка на чат,
+        # чтобы возврат назад не сбрасывал список на первую страницу.
+        self._game_sections_page: dict[tuple[int, str], int] = {}
+        self._section_lots_page: dict[tuple[int, str], int] = {}
+        self._lots_sort: dict[int, str] = {}
+        self._lot_return: dict[int, str] = {}
+        self._lot_search: dict[int, dict[str, Any]] = {}
+        self._lot_pct: dict[int, float] = {}
         self._callback_toast: dict[int, Any] = {}
 
     # ------------------------------------------------------------------ запуск
@@ -241,8 +249,18 @@ class TelegramPanel(PanelExtraMixin):
 
         markup = types.InlineKeyboardMarkup()
         for row in rows:
-            markup.row(*[types.InlineKeyboardButton(text, callback_data=data)
-                         for text, data in row])
+            buttons = []
+            for text, data in row:
+                if str(data).startswith("url:"):
+                    try:
+                        buttons.append(types.InlineKeyboardButton(
+                            text, url=str(data)[4:]))
+                        continue
+                    except TypeError:
+                        data = "lot:noop"
+                buttons.append(types.InlineKeyboardButton(
+                    text, callback_data=data))
+            markup.row(*buttons)
         return markup
 
     def _show(self, chat_id: int, text: str, rows: list[list[tuple[str, str]]] | None = None,

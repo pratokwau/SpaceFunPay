@@ -1356,6 +1356,209 @@ class FunPayEngine:
         self._save_lot_fields(fields)
         self.lots_cache.update_lot(lot_id, amount=int(amount))
 
+    # --- детальное управление лотами (1.4.0) ------------------------------------
+    # Поля LotFields, которые панель вправе показывать/менять. csrf_token и
+    # secrets (товар автовыдачи) сюда сознательно не входят.
+    LOT_EDITABLE_FIELDS = (
+        "title_ru", "description_ru", "payment_msg_ru",
+        "price", "amount", "active", "deactivate_after_sale",
+    )
+
+    def lot_detail(self, lot_id: int) -> dict[str, Any]:
+        """Живые параметры лота безопасным dict (без csrf/секретов)."""
+        fields = self.lot_fields(int(lot_id))
+        subcategory = getattr(fields, "subcategory", None)
+        detail = {
+            "id": int(lot_id),
+            "title_ru": str(getattr(fields, "title_ru", "") or ""),
+            "title_en": str(getattr(fields, "title_en", "") or ""),
+            "description_ru": str(getattr(fields, "description_ru", "") or ""),
+            "description_en": str(getattr(fields, "description_en", "") or ""),
+            "payment_msg_ru": str(getattr(fields, "payment_msg_ru", "") or ""),
+            "payment_msg_en": str(getattr(fields, "payment_msg_en", "") or ""),
+            "images": list(getattr(fields, "images", None) or []),
+            "auto_delivery": bool(getattr(fields, "auto_delivery", False)),
+            "price": getattr(fields, "price", None),
+            "amount": getattr(fields, "amount", None),
+            "active": bool(getattr(fields, "active", False)),
+            "deactivate_after_sale": bool(
+                getattr(fields, "deactivate_after_sale", False)),
+            "currency": str(getattr(getattr(fields, "currency", ""), "name",
+                                    getattr(fields, "currency", "") or "")),
+            "subcategory_id": getattr(subcategory, "id", None),
+            "subcategory_name": str(getattr(subcategory, "name", "") or ""),
+        }
+        cache_fields: dict[str, Any] = {"active": detail["active"]}
+        if detail["title_ru"]:
+            cache_fields["title"] = detail["title_ru"]
+        if detail["price"] is not None:
+            cache_fields["price"] = detail["price"]
+        if detail["amount"] is not None:
+            cache_fields["amount"] = detail["amount"]
+        self.lots_cache.update_lot(lot_id, **cache_fields)
+        return detail
+
+    def update_lot_field(self, lot_id: int, field: str, value: Any) -> Any:
+        """Изменить одно поле лота: get_lot_fields → поле → save_lot.
+
+        Возвращает прежнее значение (для «было → стало»). Кэш обновляется,
+        чтобы списки показывали актуальное без перескана.
+        """
+        if field not in self.LOT_EDITABLE_FIELDS:
+            raise RuntimeError(f"Поле {field} панель не редактирует.")
+        fields = self.lot_fields(int(lot_id))
+        if not hasattr(fields, field):
+            raise RuntimeError(f"FunPayAPI не отдаёт поле {field} лота.")
+        old = getattr(fields, field)
+        setattr(fields, field, value)
+        self._save_lot_fields(fields)
+        cache_map = {"title_ru": "title"}
+        if field in ("title_ru", "price", "amount", "active"):
+            self.lots_cache.update_lot(
+                lot_id, **{cache_map.get(field, field): value})
+        return old
+
+    def delete_lot(self, lot_id: int) -> None:
+        if self.account is None:
+            raise RuntimeError("Аккаунт FunPay не подключён.")
+        self.account.delete_lot(int(lot_id))
+        self.lots_cache.remove_lot(lot_id)
+
+    def raise_game(self, category_id: int) -> Any:
+        """Поднять лоты одной игры вручную. Возвращает ответ FunPay (wait)."""
+        if self.account is None:
+            raise RuntimeError("Аккаунт FunPay не подключён.")
+        return self.account.raise_lots(int(category_id))
+
+    def refresh_section(self, subcategory_id: int) -> list[dict[str, Any]]:
+        """Пересканировать один раздел (подкатегорию) прямо сейчас."""
+        if self.account is None:
+            raise RuntimeError("Аккаунт FunPay не подключён.")
+        subcategory_id = int(subcategory_id)
+        known = self.lots_cache.lots_of_section(subcategory_id)
+        checked = self.lots_cache.checked().get(str(subcategory_id)) or {}
+        category_id = (known[0].get("category_id") if known
+                       else checked.get("category_id"))
+        category_name = (known[0].get("category_name") if known
+                         else checked.get("category_name") or "")
+        subcategory_name = (known[0].get("subcategory_name") if known
+                            else checked.get("subcategory_name") or "")
+        raw_lots = self.account.get_my_subcategory_lots(subcategory_id) or []
+        entries = [lot_to_dict(
+            lot, category_id=category_id, category_name=category_name or "",
+            subcategory_id=subcategory_id,
+            subcategory_name=subcategory_name or "", source="scan")
+            for lot in raw_lots]
+        self.lots_cache.replace_subcategory_lots(subcategory_id, entries)
+        self.lots_cache.mark_checked(
+            {"subcategory_id": subcategory_id, "category_id": category_id,
+             "category_name": category_name or "",
+             "subcategory_name": subcategory_name or ""}, len(entries))
+        return entries
+
+    def _bulk_lots(self, lot_ids: list[int],
+                   apply_one: Callable[[int], str],
+                   progress: Callable[[dict[str, Any]], None] | None = None,
+                   pause_seconds: float = 1.5,
+                   sleep: Callable[[float], None] | None = None
+                   ) -> dict[str, Any]:
+        """Массовая операция по лотам: последовательно, с паузами и 429.
+
+        apply_one(lot_id) возвращает "ok" или "skipped" и бросает при
+        ошибке. Ошибка одного лота не валит всю операцию; при 429 —
+        нарастающая пауза и повтор того же лота, а не шквал запросов.
+        """
+        sleep = sleep or time.sleep
+        result: dict[str, Any] = {"total": len(lot_ids), "ok": 0,
+                                  "skipped": 0, "errors": 0,
+                                  "error_texts": []}
+        pause = max(0.0, float(pause_seconds))
+        for index, lot_id in enumerate(lot_ids):
+            if index and pause:
+                sleep(pause)
+            backoff = 60.0
+            retries = 0
+            while True:
+                try:
+                    outcome = apply_one(int(lot_id))
+                    result["ok" if outcome == "ok" else "skipped"] += 1
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if self._is_rate_limit(exc) and retries < 10:
+                        retries += 1
+                        pause = min(30.0, max(pause * 2, 3.0))
+                        logger.warning(
+                            "Массовая операция лотов: 429 на лоте %s, "
+                            "пауза %.0f сек", lot_id, backoff)
+                        sleep(backoff)
+                        backoff = min(600.0, backoff * 2)
+                        continue
+                    result["errors"] += 1
+                    if len(result["error_texts"]) < 3:
+                        result["error_texts"].append(
+                            f"лот {lot_id}: {exc}")
+                    logger.warning("Массовая операция: лот %s не обработался: %s",
+                                   lot_id, exc)
+                    break
+            if progress:
+                try:
+                    progress({**result, "done": index + 1})
+                except Exception:
+                    logger.debug("Прогресс массовой операции не отправился",
+                                 exc_info=True)
+        return result
+
+    def bulk_set_lots_active(
+            self, lot_ids: list[int], active: bool,
+            progress: Callable[[dict[str, Any]], None] | None = None,
+            pause_seconds: float = 1.5,
+            sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
+        """Включить/выключить много лотов. Уже в нужном состоянии — пропуск."""
+        def apply_one(lot_id: int) -> str:
+            fields = self.lot_fields(lot_id)
+            if bool(getattr(fields, "active", False)) == bool(active):
+                self.lots_cache.update_lot(lot_id, active=bool(active))
+                return "skipped"
+            fields.active = bool(active)
+            try:
+                self._save_lot_fields(fields)
+            except Exception:
+                fields.active = not bool(active)  # повтор при 429 — с чистого
+                raise
+            self.lots_cache.update_lot(lot_id, active=bool(active))
+            return "ok"
+
+        return self._bulk_lots(lot_ids, apply_one, progress,
+                               pause_seconds, sleep)
+
+    def bulk_adjust_lots_price(
+            self, lot_ids: list[int], percent: float,
+            progress: Callable[[dict[str, Any]], None] | None = None,
+            pause_seconds: float = 1.5,
+            sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
+        """Цены лотов на ±percent%. Без цены/нулевая цена — пропуск."""
+        factor = 1.0 + float(percent) / 100.0
+
+        def apply_one(lot_id: int) -> str:
+            fields = self.lot_fields(lot_id)
+            price = getattr(fields, "price", None)
+            if not isinstance(price, (int, float)) or price <= 0:
+                return "skipped"
+            new_price = max(0.01, round(float(price) * factor, 2))
+            if new_price == float(price):
+                return "skipped"
+            fields.price = new_price
+            try:
+                self._save_lot_fields(fields)
+            except Exception:
+                fields.price = price  # повтор при 429 не должен удвоить %
+                raise
+            self.lots_cache.update_lot(lot_id, price=new_price)
+            return "ok"
+
+        return self._bulk_lots(lot_ids, apply_one, progress,
+                               pause_seconds, sleep)
+
     def balance_text(self) -> str:
         """Баланс аккаунта текстом или пустая строка, если API не отдаёт."""
         if self.account is None:

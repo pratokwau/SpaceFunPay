@@ -215,6 +215,12 @@ class PanelExtraMixin:
                 "(узнать можно у @userinfobot). /cancel — отмена.")
             return
         target = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else None
+        if action == "page":
+            # Пагинация списка админов (раньше кнопка страницы
+            # ничего не делала).
+            self._show_users(chat_id, message_id, user_id,
+                             page=target or 0)
+            return
         if target is None:
             self._show_users(chat_id, message_id, user_id)
             return

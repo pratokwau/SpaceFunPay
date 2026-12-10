@@ -429,6 +429,24 @@ class TelegramPanel(PanelExtraMixin):
         return markup
 
     @staticmethod
+    def _page_nav_prefix(rows) -> str | None:
+        """Префикс пагинации экрана («lot:spage:123» из строки «2/5»).
+
+        Страницы одного списка — один экран навигации: листание не
+        должно плодить уровни стека, иначе «Назад» переключает
+        страницы вместо возврата в прошлое меню (жалоба Maxim).
+        Подпись экрана для этого не годится: на неполной последней
+        странице кнопок меньше, и подпись отличается.
+        """
+        for row in rows or []:
+            for label, data in row:
+                if re.fullmatch(r"\d+/\d+", str(label).strip()):
+                    data = str(data)
+                    if ":" in data and data.rsplit(":", 1)[1].isdigit():
+                        return data.rsplit(":", 1)[0]
+        return None
+
+    @staticmethod
     def _nav_signature(rows) -> tuple:
         """Подпись экрана по кнопкам: цифры нормализованы, чтобы пагинация
         и тогглы считались тем же экраном, а не новым уровнем стека."""
@@ -483,28 +501,40 @@ class TelegramPanel(PanelExtraMixin):
         if plain.startswith("⏳"):
             kind = "loading"
         signature = self._nav_signature(rows)
+        page_prefix = self._page_nav_prefix(rows)
         snapshot = (text, [list(row) for row in (rows or [])])
         current = self._nav_current.get(chat_id)
         if fresh or current is None:
             if fresh:
                 self._nav_stack[chat_id] = []
             self._nav_current[chat_id] = (screen_id, signature, kind,
-                                          fallback, snapshot)
+                                          fallback, snapshot, page_prefix)
             return
-        cur_id, cur_sig, cur_kind, cur_fallback, cur_snapshot = current
+        (cur_id, cur_sig, cur_kind, cur_fallback, cur_snapshot,
+         cur_page_prefix) = current
         if chat_id in self._nav_suppress_push:
             # Рендер по кнопке Назад: уровень стека не растёт.
             self._nav_suppress_push.discard(chat_id)
             self._nav_current[chat_id] = (screen_id, signature, kind,
-                                          fallback, snapshot)
+                                          fallback, snapshot, page_prefix)
             return
-        if signature == cur_sig and kind == cur_kind:
+        same_page_list = (page_prefix is not None
+                          and page_prefix == cur_page_prefix)
+        if (signature == cur_sig or same_page_list) \
+                and kind == cur_kind:
             # Тот же экран перерисован (тоггл, пагинация, прогресс,
-            # заметка сверху): уровень стека не растёт, id сохраняем,
-            # снапшот обновляем свежим видом экрана.
-            self._nav_current[chat_id] = (cur_id, signature, kind,
+            # заметка сверху): уровень стека не растёт, снапшот
+            # обновляем свежим видом экрана. Id сохраняем, кроме
+            # листания страниц: тогда id — текущая страница, чтобы
+            # назад из вложенного экрана вернул на неё же, а не на
+            # первую страницу списка.
+            new_id = cur_id
+            if same_page_list and screen_id \
+                    and str(screen_id).startswith(page_prefix + ":"):
+                new_id = screen_id
+            self._nav_current[chat_id] = (new_id, signature, kind,
                                           fallback or cur_fallback,
-                                          snapshot)
+                                          snapshot, page_prefix)
             return
         if cur_kind in ("transient", "loading"):
             # Уходим с приглашения/подтверждения/загрузки на результат:
@@ -512,7 +542,7 @@ class TelegramPanel(PanelExtraMixin):
             # результата — его владелец (fallback), не сам prompt.
             self._nav_current[chat_id] = (fallback or screen_id,
                                           signature, kind, fallback,
-                                          snapshot)
+                                          snapshot, page_prefix)
             return
         back_target = cur_id or cur_fallback or "menu:main"
         if back_target != screen_id:
@@ -524,7 +554,7 @@ class TelegramPanel(PanelExtraMixin):
                 stack.append(entry)
             del stack[:-30]
         self._nav_current[chat_id] = (screen_id or fallback, signature,
-                                      kind, fallback, snapshot)
+                                      kind, fallback, snapshot, page_prefix)
 
     def _nav_back(self, call: Any) -> None:
         """Кнопка «Назад»/«Отмена»: возврат по стеку в меню-источник."""

@@ -128,6 +128,22 @@ def parse_offers_hidden(html_text: str) -> bool | None:
     return None
 
 
+def parse_csrf_token(html_text: str) -> str | None:
+    """csrf-token из data-app-data страницы FunPay (для POST настроек)."""
+    match = re.search(r'csrf-token&quot;:&quot;([^&"]+)', html_text or "")
+    if match:
+        return match.group(1)
+    match = re.search(r'"csrf-token"\s*:\s*"([^"]+)"', html_text or "")
+    return match.group(1) if match else None
+
+
+def parse_trade_lock_user(html_text: str) -> str | None:
+    """userId из блока trade-lock-setting-box страницы настроек."""
+    match = re.search(r'trade-lock-setting-box"\s+data-user="(\d+)"',
+                      html_text or "")
+    return match.group(1) if match else None
+
+
 class EventHandler:
     """Обработка событий FunPay. Вся бизнес-логика — здесь, транспорт снаружи."""
 
@@ -1108,6 +1124,56 @@ class FunPayEngine:
                      "Бот функционирует полностью."),
                     kind="system")
         return hidden
+
+    def set_offers_hidden(self, hidden: bool) -> tuple[bool, str]:
+        """Переключить торговлю на FunPay: скрыть/показывать предложения.
+
+        Тот же запрос, что делает сайт в account/settings → Торговля:
+        POST trade/tradeLockSettings (csrf_token, userId, mode 0/1).
+        После переключения режим перечитывается с сайта — сайт источник
+        правды, уведомление о смене шлёт check_offers_hidden.
+        """
+        if self.account is None:
+            return False, "FunPay не подключён."
+        try:
+            response = self.account.method(
+                "get", "account/settings", {"accept": "*/*"}, {},
+                raise_not_200=True)
+            html_text = response.content.decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Не прочиталась страница настроек FunPay: {exc}"
+        current = parse_offers_hidden(html_text)
+        if current is hidden:
+            self.offers_hidden = hidden
+            self.handler.offers_hidden = hidden
+            return True, ("Предложения уже скрыты." if hidden
+                          else "Предложения уже показываются.")
+        csrf = parse_csrf_token(html_text)
+        user_id = parse_trade_lock_user(html_text) or getattr(
+            self.account, "id", None)
+        if not csrf or not user_id:
+            return False, ("Не нашёл csrf/аккаунт на странице настроек — "
+                           "переключить не получилось, режим не изменён.")
+        try:
+            self.account.method(
+                "post", "trade/tradeLockSettings",
+                {"accept": "application/json, text/javascript, */*",
+                 "x-requested-with": "XMLHttpRequest"},
+                {"csrf_token": csrf, "userId": str(user_id),
+                 "mode": "1" if hidden else "0"},
+                raise_not_200=True)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"FunPay не принял переключение торговли: {exc}"
+        # Перечитываем режим с сайта; смена даст обычное уведомление.
+        if self.offers_hidden is None and current is not None:
+            self.offers_hidden = current
+            self.handler.offers_hidden = current
+        actual = self.check_offers_hidden(force=True)
+        if actual is not hidden:
+            return False, ("Запрос отправлен, но сайт показывает прежний "
+                           "режим — проверь торговлю на FunPay вручную.")
+        return True, ("Предложения скрыты." if hidden
+                      else "Предложения показываются.")
 
     def stop(self) -> None:
         """Остановить движок. Поток runner замораживается через pause().

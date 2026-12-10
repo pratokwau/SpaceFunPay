@@ -1660,16 +1660,22 @@ class PanelExtraMixin:
             amount_label = (f"{amount:g}" if isinstance(amount, (int, float))
                             else str(amount))
             info_lines.append(f"📦 Количество: {_esc(amount_label)}")
-        money_lines = [
-            f"💵 Цена: {base_price:.2f} ₽",
-            "📊 Ставка СБП категории: "
-            + (f"+{(coef - 1) * 100:.2f}%" if coef
-               else "ещё не проверена"),
-            f"🛡 Мин. цена по СБП: {floor:.2f} ₽"
-            + (f" (цена {base_price:.2f} + мин. прибыль "
-               f"{min_profit:g} ₽, по СБП)" if min_profit > 0 else ""),
-            f"💰 Макс. цена по СБП: {rule.get('max_price', 99999)} ₽",
-        ]
+        # Цена продажи не вводится кнопкой: она рассчитывается из
+        # закупа и показывается только текстом (1.9.11).
+        money_lines = []
+        if breakdown is None:
+            money_lines += [
+                "🛒 Цена закупа: не задана — задай кнопкой ниже, "
+                "бот сам посчитает цену продажи.",
+                f"🏷 Цена продажи (базовая): {base_price:.2f} ₽",
+                "📊 Ставка СБП категории: "
+                + (f"+{(coef - 1) * 100:.2f}%" if coef
+                   else "ещё не проверена"),
+                f"🛡 Мин. цена по СБП: {floor:.2f} ₽"
+                + (f" (цена {base_price:.2f} + мин. прибыль "
+                   f"{min_profit:g} ₽, по СБП)" if min_profit > 0 else ""),
+                f"💰 Макс. цена по СБП: {rule.get('max_price', 99999)} ₽",
+            ]
         if breakdown is not None:
             group = native.cashback_group_of(game_key)
             group_label = {
@@ -1677,8 +1683,7 @@ class PanelExtraMixin:
                 "cashback_no_games": "кэшбек не применяется",
             }.get(group or "", "игра не в группах кэшбека")
             money_lines += [
-                "",
-                f"🛒 Цена покупки без кэшбека: {purchase_price:.2f} ₽",
+                f"🛒 Цена закупа без кэшбека: {purchase_price:.2f} ₽",
                 f"💳 Кэшбек: −{breakdown['cashback']:.2f} ₽ "
                 f"(режим {'с кэшбеком' if native.cashback_mode() == 'with' else 'без кэшбека'}, "
                 f"{group_label})",
@@ -1692,6 +1697,7 @@ class PanelExtraMixin:
                 + (f"+{(coef - 1) * 100:.2f}%" if coef
                    else "ещё не проверена"),
                 f"🛡 Итоговый мин по СБП: {floor:.2f} ₽",
+                f"💰 Макс. цена по СБП: {rule.get('max_price', 99999)} ₽",
             ]
         if last.get("price") is not None:
             money_lines.append(
@@ -1703,9 +1709,8 @@ class PanelExtraMixin:
             f"📉 <b>Настройки лота #{_esc(lot_id)}</b>\n\n"
             + "\n".join(info_lines)
             + "\n\n" + "\n".join(money_lines)
-            + "\n\nУказывай просто цену — пол по СБП бот ставит сам "
-              "по ставке категории и перепроверяет её по расписанию "
-              "проверки ставок СБП."
+            + "\n\nВводи только цену закупа — цену продажи и пол "
+              "по СБП бот посчитает сам."
             + "\n\nВыбери параметр ниже.")
         rows = [
             [(f"🔍 Ключи: {clip_label(str(rule.get('triggers') or '—'), 34)}",
@@ -1713,13 +1718,11 @@ class PanelExtraMixin:
             [(f"🆔 ID: {lot_id}", f"nat:demp_r_edit:{lot_id}:offer_id"),
              (f"{'🟢 Активно' if rule.get('active', True) else '🔴 Выключено'}",
               f"nat:demp_r_toggle:{lot_id}")],
-            [(f"💵 Цена: {base_price:.2f} ₽ (мин СБП {floor:.2f})",
-              f"nat:demp_r_edit:{lot_id}:min_price"),
+            [(f"🛒 Цена закупа: {purchase_price:.2f} ₽"
+              if purchase_price > 0 else "🛒 Цена закупа: не задана",
+              f"nat:demp_r_edit:{lot_id}:purchase_price"),
              (f"💰 Макс: {rule.get('max_price', 99999)} ₽",
               f"nat:demp_r_edit:{lot_id}:max_price")],
-            [(f"🛒 Цена покупки: {purchase_price:.2f} ₽"
-              if purchase_price > 0 else "🛒 Цена покупки: не задана",
-              f"nat:demp_r_edit:{lot_id}:purchase_price")],
             [(f"📏 Шаг: {rule.get('price_step', 0.01)}",
               f"nat:demp_r_edit:{lot_id}:price_step"),
              (f"🔢 Округл.: {rule.get('rounding', 0.01)}",
@@ -2211,7 +2214,7 @@ class PanelExtraMixin:
                               "категории этого лота и поставит мин. цену "
                               "по СБП; ставка перепроверяется по расписанию, "
                               "пол пересчитывается сам."),
-                "purchase_price": ("🛒 Цена покупки без кэшбека",
+                "purchase_price": ("🛒 Цена закупа без кэшбека",
                                    "Пришли обычную цену в рублях, за "
                                    "которую покупаешь товар без кэшбека. "
                                    "Бот сам вычтет кэшбек (если режим и "

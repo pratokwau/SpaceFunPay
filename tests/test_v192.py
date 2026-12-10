@@ -44,7 +44,7 @@ class TestDempingGeneral(DempingBase):
         ]
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.10")
+        self.assertEqual(__version__, "1.9.12")
 
     def test_auto_change_reports_to_general_with_reason(self):
         self.native.save_price_rules({"111": self.rule(min_price=216.0)})
@@ -215,11 +215,11 @@ class TestDempingScreensFormatting(PanelBase):
         self.assertIn("\n📂 Раздел: Алмазы\n", text)
         self.assertIn("\n🖥 Сервер: RU\n", text)
         self.assertIn("\n📦 Количество: 10\n", text)
-        self.assertIn("\n\n💵 Цена: 1580.27 ₽\n", text)
+        self.assertIn("🏷 Цена продажи (базовая): 1580.27 ₽\n", text)
         self.assertIn("\n📊 Ставка СБП категории: +14.05%\n", text)
         self.assertIn("\n🛡 Мин. цена по СБП: 1802.30 ₽\n", text)
         self.assertIn("\n💰 Макс. цена по СБП: 99999 ₽\n", text)
-        self.assertIn("\n\nУказывай просто цену", text)
+        self.assertIn("\n\nВводи только цену закупа", text)
         self.assertTrue(text.endswith("Выбери параметр ниже."))
         # Слитной строки «цена · ставка · пол» больше нет.
         self.assertNotIn("₽ · ставка СБП", text)

@@ -1,4 +1,4 @@
-"""1.9.8/1.9.10: выбор игр кэшбека — только игры из демпинга."""
+"""1.9.8/1.9.12: выбор игр кэшбека — только игры из демпинга."""
 from __future__ import annotations
 
 import importlib.util
@@ -44,7 +44,7 @@ class TestCashbackGamesList(PanelBase):
         ])
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.10")
+        self.assertEqual(__version__, "1.9.12")
 
     def test_games_only_from_demping(self):
         games = self.panel._cashback_games_list()

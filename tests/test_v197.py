@@ -24,7 +24,7 @@ from spacefunpay.native_modules import (  # noqa: E402
 
 class TestCashbackMath(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.10")
+        self.assertEqual(__version__, "1.9.12")
 
     def test_cashback_whole_hundreds(self):
         self.assertEqual(cashback_amount(100), 1)
@@ -184,7 +184,7 @@ class TestCashbackPanel(PanelBase):
         self.panel.show_main_menu(111, fresh=True)
         self.panel._handle_callback(self.call("nat:demp_rule:111"))
         text = self.last_text()
-        self.assertIn("🛒 Цена покупки без кэшбека: 100.00 ₽", text)
+        self.assertIn("🛒 Цена закупа без кэшбека: 100.00 ₽", text)
         self.assertIn("💳 Кэшбек: −1.00 ₽", text)
         self.assertIn("🧾 Себестоимость: 99.00 ₽", text)
         self.assertIn("🏦 Комиссия на вывод 3% от цены продажи: +3.37 ₽", text)
@@ -337,7 +337,7 @@ class TestBackNavigation(PanelBase):
                    ("nat:demp_section:129:1425:0", "Алмазы"),
                    ("nat:demp_rule:111", "Настройки лота"),
                    ("nat:demp_r_edit:111:purchase_price",
-                    "Цена покупки")])
+                    "Цена закупа")])
         self.walk([("menu:demping", "Демпинг цен"),
                    ("nat:demp_cashback", "Кэшбек в демпинге"),
                    ("nat:demp_cb_games:cashback_games:0",

@@ -743,6 +743,7 @@ class TelegramPanel(PanelExtraMixin):
         self._show(chat_id, text,
                    [[("🔁 Обновить", "menu:status"),
                      ("📊 Полная статистика FunPay", "nat:stats")],
+                    [self._trade_button()],
                     [("🕰 Старые заказы", "nat:old")],
                     [("⬅️ Назад", "menu:main")]], message_id)
 
@@ -1467,6 +1468,30 @@ class TelegramPanel(PanelExtraMixin):
             self._callback_raise(data, chat_id, message_id, user_id)
 
     # --- FunPay -----------------------------------------------------------------
+    def _trade_button(self) -> tuple[str, str]:
+        hidden = getattr(self.engine, "offers_hidden", None)
+        if hidden:
+            return ("🛒 Торговля: скрыты — показывать", "funpay:trade:show")
+        if hidden is False:
+            return ("🛒 Торговля: показываются — скрыть", "funpay:trade:hide")
+        return ("🛒 Торговля: режим не прочитан", "funpay:trade:hide")
+
+    def _show_trade_confirm(self, chat_id: int, hide: bool) -> None:
+        text = (
+            "🛒 <b>Торговля на FunPay</b>\n\n"
+            + ("Скрыть все твои предложения на FunPay?\n"
+               "Покупатели их не увидят. Бот перейдёт в тихий режим: "
+               "вечный онлайн, автовыдача и приветствие выключатся, "
+               "команды продавца продолжат работать."
+               if hide else
+               "Показывать твои предложения на FunPay?\n"
+               "Покупатели снова их увидят, бот заработает полностью.")
+        )
+        self._show(chat_id, text,
+                   [[("✅ Да, " + ("скрыть" if hide else "показывать"),
+                      "funpay:trade_go:" + ("hide" if hide else "show"))],
+                    [("⬅️ Отмена", "menu:funpay")]])
+
     def _show_funpay(self, chat_id: int, message_id: int | None = None) -> None:
         funpay = self.config.section("funpay")
         golden = "задан" if self.config.golden_key else "не задан"
@@ -1484,10 +1509,11 @@ class TelegramPanel(PanelExtraMixin):
                if getattr(self.engine, "offers_hidden", None)
                else "✅ включён всегда, пока бот активен") + "\n"
             f"{self._offers_mode_line()}\n"
-            "Режим предложений бот сам смотрит на сайте "
-            "(настройки аккаунта → Торговля), ручного тумблера нет."
+            "Торговлю можно переключать прямо здесь кнопкой ниже — "
+            "бот сам меняет настройку на FunPay."
         )
         rows = [
+            [self._trade_button()],
             [("🔑 Сменить golden_key", "funpay:golden")],
             [("🌐 Сменить user-agent", "funpay:ua"),
              ("🧦 Прокси FunPay", "set:proxies")],
@@ -1516,6 +1542,20 @@ class TelegramPanel(PanelExtraMixin):
                 "<code>http://логин:пароль@хост:порт</code> или "
                 "<code>socks5://хост:порт</code>.\n"
                 "Чтобы выключить прокси, пришлите слово <b>выкл</b>. /cancel — отмена.")
+        elif action.startswith("trade:"):
+            self._show_trade_confirm(chat_id, action == "trade:hide")
+        elif action.startswith("trade_go:"):
+            hide = action == "trade_go:hide"
+            self._show(chat_id, "⏳ Переключаю торговлю на FunPay…",
+                       [[("⬅️ Назад", "menu:funpay")]])
+
+            def _work_trade() -> None:
+                ok, message = self.engine.set_offers_hidden(hide)
+                self._note(chat_id, ("✅ " if ok else "❌ ") + _esc(message))
+                if self._on_panel_screen(chat_id, "menu:funpay", "funpay:"):
+                    self._show_funpay(chat_id)
+
+            threading.Thread(target=_work_trade, daemon=True).start()
         elif action in ("test", "restart"):
             self._show(chat_id, "⏳ Проверяю подключение к FunPay…",
                        [[("⬅️ Назад", "menu:funpay")]])

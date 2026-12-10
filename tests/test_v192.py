@@ -44,7 +44,7 @@ class TestDempingGeneral(DempingBase):
         ]
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.15")
+        self.assertEqual(__version__, "1.9.16")
 
     def test_auto_change_reports_to_general_with_reason(self):
         self.native.save_price_rules({"111": self.rule(min_price=216.0)})
@@ -56,17 +56,16 @@ class TestDempingGeneral(DempingBase):
         self.assertEqual(self.notes, [])             # в личку не дублируем
         self.assertEqual(len(self.group), 1)
         text = self.group[0]
-        self.assertIn("цена изменена", text)
+        self.assertIn("Обновил лот:", text)
         self.assertIn("300 gold", text)
-        self.assertIn("#111", text)
         self.assertIn("funpay.com/lots/offer?id=111", text)
         self.assertIn("Mobile Legends → Алмазы", text)
-        self.assertIn("СБП: 300.00 → <b>249.99 ₽</b>", text)
-        self.assertIn("базовая:", text)
-        self.assertIn("конкурент rival — 250.00 ₽", text)
-        self.assertIn("шаг 0.01 ₽", text)
-        self.assertIn("мин по СБП 216.00 ₽", text)
-        self.assertIn("ставка СБП +16.09%", text)
+        self.assertIn("Было: 300.00 ₽ → Стало: <b>249.99 ₽</b>", text)
+        self.assertIn("Базовая:", text)
+        self.assertIn("Из-за конкурента:", text)
+        self.assertIn("rival", text)
+        self.assertIn("funpay.com/lots/offer?id=222", text)
+        self.assertIn("250.00 ₽", text)
 
     def test_notify_mode_marks_price_untouched(self):
         self.native.save_price_rules({"111": self.rule(min_price=216.0)})
@@ -75,7 +74,7 @@ class TestDempingGeneral(DempingBase):
         self.assertEqual(stats["changed"], 0)
         self.assertEqual(self.sent, [])
         self.assertEqual(len(self.group), 1)
-        self.assertIn("изменил бы цену", self.group[0])
+        self.assertIn("Обновил бы лот:", self.group[0])
         self.assertIn("цена на FunPay не тронута", self.group[0])
         # Та же цель вторым циклом — дедуп, General не спамим.
         self.native.price_cycle()
@@ -94,8 +93,8 @@ class TestDempingGeneral(DempingBase):
         stats = self.native.price_cycle()
         self.assertEqual(stats["changed"], 7)
         self.assertEqual(len(self.group), 1)         # одно сводное
-        self.assertIn("изменено цен — 7", self.group[0])
-        self.assertIn("#100", self.group[0])
+        self.assertIn("Обновил лотов: 7", self.group[0])
+        self.assertIn("offer?id=100", self.group[0])
         self.assertIn("конкурент rival 200.00 ₽", self.group[0])
 
     def test_fallback_to_admin_without_group(self):
@@ -105,7 +104,7 @@ class TestDempingGeneral(DempingBase):
         self.native.price_cycle()
         self.assertEqual(self.group, [])
         self.assertEqual(len(self.notes), 1)
-        self.assertIn("изменил бы цену", self.notes[0])
+        self.assertIn("Обновил бы лот:", self.notes[0])
 
     def test_notify_toggle_off_is_silent(self):
         self.native.set_setting("price_optimizer", "notify_admin", False)

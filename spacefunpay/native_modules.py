@@ -383,13 +383,36 @@ def _esc_title(title: str) -> str:
     return html.escape(str(title))
 
 
+def choose_competitor(competitors: list[Any],
+                      floor: float) -> tuple[Any | None, int]:
+    """Цель демпинга: первый конкурент ВЫШЕ пола (1.9.16).
+
+    Конкуренты с ценой не выше пола (мин. цены по СБП от закупа)
+    игнорируются полностью — они продают в минус, гнаться за ними
+    незачем. competitors уже отсортированы по цене и прошли фильтры
+    правила (рейтинг, без рейтинга, оффлайн). Возвращает
+    (лот-цель или None, сколько конкурентов проигнорировано ниже пола).
+    """
+    if not floor:
+        return (competitors[0] if competitors else None), 0
+    ignored = 0
+    for lot in competitors:
+        if float(getattr(lot, "price", 0) or 0) > floor:
+            return lot, ignored
+        ignored += 1
+    return None, ignored
+
+
 def target_price(competitor_price: float | None, rule: dict[str, Any],
-                 current_price: float | None) -> float | None:
+                 current_price: float | None,
+                 all_below_floor: bool = False) -> float | None:
     """Целевая цена по правилу демпинга или None, если менять не надо.
 
-    Подрезаем самого дешёвого подходящего конкурента на шаг, но не ниже
-    min_price и не выше max_price; без конкурентов — поднимаемся к max,
-    если он задан осмысленно (< 99999). Округление к rounding.
+    Подрезаем конкурента-цель (первого выше пола, см. choose_competitor)
+    на шаг, но не ниже min_price и не выше max_price; цена может и
+    подниматься к цели, и опускаться. Все конкуренты ниже пола —
+    стоим на поле. Без конкурентов — поднимаемся к max, если он задан
+    осмысленно (< 99999). Округление к rounding.
     """
     step = float(rule.get("price_step") or 0.01)
     floor = float(rule.get("min_price") or 0)
@@ -397,6 +420,8 @@ def target_price(competitor_price: float | None, rule: dict[str, Any],
     rounding = float(rule.get("rounding") or 0.01) or 0.01
     if competitor_price is not None:
         target = competitor_price - step
+    elif all_below_floor and floor:
+        target = floor
     elif cap and cap < 99999:
         target = cap
     else:
@@ -669,9 +694,9 @@ class NativeModules:
             messages = [full for full, _short in events]
         else:
             header = (
-                f"📉 <b>Демпинг: изменено цен — {len(events)}</b>"
+                f"📉 <b>Обновил лотов: {len(events)}</b>"
                 if auto else
-                f"📉 <b>Демпинг: изменил бы цен — {len(events)}</b> "
+                f"📉 <b>Обновил бы лотов: {len(events)}</b> "
                 "(режим уведомлений, цены на FunPay не тронуты)")
             lines = [header]
             shown = 0
@@ -1505,7 +1530,6 @@ class NativeModules:
             return stats
         auto = str(cfg.get("mode") or "notify") == "auto"
         demping_events: list[tuple[str, str]] = []
-        limit = max(1, int(cfg.get("competitors_limit") or 10))
         my_id = getattr(self.account, "id", None)
         by_subcategory: dict[int, list[tuple[str, dict[str, Any]]]] = {}
         cache = {}
@@ -1594,9 +1618,6 @@ class NativeModules:
                     competitors.append(lot)
                 competitors.sort(key=lambda lot: float(
                     getattr(lot, "price", 0) or 0))
-                best_lot = competitors[0] if competitors[:limit] else None
-                best = float(getattr(best_lot, "price", 0)) \
-                    if best_lot is not None else None
                 # Пол ведётся от просто цены Maxim и текущей ставки
                 # категории: ставка поменялась — пол пересчитан здесь
                 # и ежечасной проверкой, даже между её запусками.
@@ -1606,7 +1627,18 @@ class NativeModules:
                     cashback_applies=self.cashback_applies(
                         self.rule_game_key(lot_id, cache)),
                     fee_percent=self.withdraw_fee_percent())
-                target = target_price(best, effective, current)
+                # 1.9.16: конкуренты не выше пола игнорируются (в минус),
+                # цель — первый конкурент выше пола; все ниже — стоим
+                # на поле, а не упираемся в самого дешёвого.
+                floor = float(effective.get("min_price") or 0)
+                best_lot, ignored_below = choose_competitor(
+                    competitors, floor)
+                best = float(getattr(best_lot, "price", 0)) \
+                    if best_lot is not None else None
+                all_below = bool(competitors) and best_lot is None \
+                    and ignored_below == len(competitors)
+                target = target_price(best, effective, current,
+                                      all_below_floor=all_below)
                 if target is None:
                     continue
                 last = (self.state.get("price_last") or {}).get(lot_id) or {}
@@ -1644,7 +1676,8 @@ class NativeModules:
                     stats["notified"] += 1
                     demping_events.append(self._demping_event(
                         lot_id, rule, effective, cached, current, target,
-                        best, best_lot, coef, auto))
+                        best, best_lot, coef, auto,
+                        ignored_below=ignored_below))
             self._sleep(0.5)  # пауза между разделами, бережём 429
         else:
             with self._lock:
@@ -1663,34 +1696,22 @@ class NativeModules:
                        current: float | None, target: float,
                        best: float | None, best_lot: Any,
                        coef: float | None,
-                       auto: bool) -> tuple[str, str]:
-        """(полный текст, короткая строка) уведомления о смене цены."""
+                       auto: bool,
+                       ignored_below: int = 0) -> tuple[str, str]:
+        """(полный текст, короткая строка) уведомления о смене цены.
+
+        Формат Maxim (1.9.16): коротко блоками — обновил лот со ссылкой,
+        было → стало, из-за какого конкурента (ник ссылкой на его лот).
+        """
         title = str(cached.get("title") or rule.get("title") or lot_id)
         seller_name = ""
-        if best_lot is not None and \
-                getattr(best_lot, "seller", None) is not None:
-            seller_name = str(getattr(best_lot.seller, "username", "")
-                              or "")
-        step = float(rule.get("price_step") or 0.01)
+        competitor_id = ""
+        if best_lot is not None:
+            competitor_id = str(getattr(best_lot, "id", "") or "")
+            if getattr(best_lot, "seller", None) is not None:
+                seller_name = str(getattr(best_lot.seller, "username", "")
+                                  or "")
         floor = float(effective.get("min_price") or 0)
-        cap = float(rule.get("max_price") or 0)
-        if best is not None:
-            reason = (f"конкурент "
-                      f"{html.escape(seller_name) + ' — ' if seller_name else ''}"
-                      f"{best:.2f} ₽, шаг {step:g} ₽")
-            if floor and best - step < floor:
-                reason += f"; ниже мин. цены по СБП {floor:.2f} ₽ не опускаемся"
-            elif cap and cap < 99999 and target >= cap:
-                reason += f"; упёрлись в макс. цену {cap:.2f} ₽"
-        else:
-            reason = "конкурентов по ключам нет, поднимаемся к макс. цене"
-        limits = []
-        if floor:
-            limits.append(f"мин по СБП {floor:.2f} ₽")
-        if cap and cap < 99999:
-            limits.append(f"макс {cap:.2f} ₽")
-        if coef:
-            limits.append(f"ставка СБП +{(coef - 1) * 100:.2f}%")
         place = " → ".join(x for x in (
             str(cached.get("category_name") or ""),
             str(cached.get("subcategory_name") or "")) if x)
@@ -1699,25 +1720,38 @@ class NativeModules:
         if coef:
             current_base = ("—" if current is None
                             else f"{current / coef:.2f}")
-            base_line = (f" · базовая: {current_base} → "
+            base_line = (f"\nБазовая: {current_base} → "
                          f"{buyer_to_base_price(target, coef):.2f} ₽")
+        if best is not None:
+            who = html.escape(seller_name) if seller_name else "конкурент"
+            if competitor_id:
+                who = (f'<a href="https://funpay.com/lots/offer'
+                       f'?id={competitor_id}">{who}</a>')
+            reason = f"👤 Из-за конкурента: {who} — {best:.2f} ₽"
+            if ignored_below:
+                reason += (f"\n🚫 Ниже мин. цены конкурентов: "
+                           f"{ignored_below} — игнорирую")
+        elif ignored_below:
+            reason = (f"👤 Конкуренты ниже мин. цены {floor:.2f} ₽ — "
+                      f"стою на ней")
+        else:
+            reason = "👤 Конкурентов нет — поднял к макс. цене"
         full = (
-            f"📉 <b>Демпинг: {'цена изменена' if auto else 'изменил бы цену'}"
-            f"</b>\n"
-            f"<a href=\"https://funpay.com/lots/offer?id={lot_id}\">"
-            f"{_esc_title(title)}</a> · #{lot_id}"
+            f"📉 <b>{'Обновил лот' if auto else 'Обновил бы лот'}:</b> "
+            f'<a href="https://funpay.com/lots/offer?id={lot_id}">'
+            f"{_esc_title(title)}</a>"
             + (f"\n🎮 {html.escape(place)}" if place else "")
-            + f"\n💰 СБП: {current_s} → <b>{target:.2f} ₽</b>{base_line}"
-            + f"\n🤔 Почему: {reason}"
-            + (f"\n⚙️ {', '.join(limits)}" if limits else "")
+            + f"\n💰 Было: {current_s} ₽ → Стало: <b>{target:.2f} ₽</b>"
+              f" (по СБП){base_line}"
+            + f"\n{reason}"
             + ("" if auto else
                "\n👀 Режим уведомлений: цена на FunPay не тронута."))
         short = (
-            f"• <a href=\"https://funpay.com/lots/offer?id={lot_id}\">"
-            f"#{lot_id}</a> {_esc_title(title)}: СБП {current_s} → "
-            f"{target:.2f} ₽ ("
+            f'• <a href="https://funpay.com/lots/offer?id={lot_id}">'
+            f"{_esc_title(title)}</a>: было {current_s} ₽ → "
+            f"стало {target:.2f} ₽ ("
             + (f"конкурент {html.escape(seller_name)} {best:.2f} ₽"
-               if best is not None else "конкурентов нет")
+               if best is not None else "конкурентов выше мин. цены нет")
             + ")")
         return full, short
 

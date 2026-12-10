@@ -74,7 +74,7 @@ class TestTradeToggle(Base):
         return engine, notes
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.15")
+        self.assertEqual(__version__, "1.9.16")
 
     def test_parse_csrf_and_user(self):
         page = settings_page(False)

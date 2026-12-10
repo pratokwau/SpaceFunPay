@@ -1,4 +1,4 @@
-"""1.9.19: демпинг игнорирует конкурентов ниже пола, цель — первый
+"""1.9.20: демпинг игнорирует конкурентов ниже пола, цель — первый
 выше пола; уведомление коротко блоками."""
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def priced(price):
 
 class TestVersion(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.19")
+        self.assertEqual(__version__, "1.9.20")
 
 
 class TestChooseCompetitor(unittest.TestCase):

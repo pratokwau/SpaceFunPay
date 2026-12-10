@@ -756,6 +756,8 @@ class PanelExtraMixin:
               "Ответ на отзыв", "ord:review_reply")],
             [(f"{on(review.get('enabled'))} Повторные напоминания об отзыве",
               "nat:review")],
+            [(f"{on(native.settings('support_tickets').get('enabled') if native else False)} "
+              "Тикеты в поддержку (24 ч+)", "nat:support")],
             self._back_row(),
         ]
         self._show(
@@ -1299,6 +1301,7 @@ class PanelExtraMixin:
     NATIVE_OWNERS = {
         "confirm": "menu:orders", "review": "menu:orders",
         "refund": "menu:blacklist", "price": "menu:main",
+        "support": "menu:orders",
         "sras": "menu:funpay", "old": "menu:status", "stats": "menu:status",
     }
 
@@ -2300,6 +2303,103 @@ class PanelExtraMixin:
         else:
             self._show_demping(chat_id, message_id)
 
+    def _callback_support(self, action: str, chat_id: int,
+                          message_id: int | None, user_id: int) -> None:
+        """Экран автотикетов в поддержку (1.9.20)."""
+        import datetime as _dt
+        native = self.native
+        cfg = native.settings("support_tickets")
+        on = lambda v: "✅" if v else "⬜"  # noqa: E731
+
+        def fmt(ts: float) -> str:
+            if not ts:
+                return "—"
+            return _dt.datetime.fromtimestamp(ts).strftime("%d.%m %H:%M")
+
+        def show(extra: str = "") -> None:
+            st = native.support_status()
+            preview = ""
+            if st["preview_at"]:
+                preview = (
+                    f"\n\nПредпросмотр от {fmt(st['preview_at'])}:\n"
+                    f"1. Забыли подтвердить ({len(st['list1'])}): "
+                    + (", ".join("#" + o for o in st["list1"]) or "—")
+                    + f"\n2. Неоднозначные ({len(st['list2'])}): "
+                    + (", ".join("#" + o for o in st["list2"]) or "—"))
+            self._show(
+                chat_id,
+                "🎫 <b>Тикеты в поддержку FunPay</b>\n\n"
+                f"Состояние: {'✅ включено' if st['enabled'] else '⬜ выключено'}\n"
+                f"Заказы старше {st['threshold_hours']} ч собираются пачкой "
+                "и отправляются в поддержку не чаще раза в сутки.\n"
+                "Список 1 — чат безусловно показывает, что покупатель "
+                "забыл подтвердить; список 2 — неоднозначные ситуации "
+                "(претензии, вопросы, нет сообщения о выполнении).\n\n"
+                f"Последний тикет: {fmt(st['last_ticket'])}\n"
+                f"Следующая автоотправка: не раньше {fmt(st['next_auto'])}\n"
+                f"Уже отправлено и ждёт закрытия: {st['sent_waiting']}"
+                + (f"\nИтог: {_esc(st['last_result'])}"
+                   if st["last_result"] else "")
+                + preview + extra,
+                [[(f"{on(cfg.get('enabled'))} Автотикеты",
+                   "nat:support_toggle")],
+                 [("👁 Предпросмотр списков", "nat:support_preview")],
+                 [("🎫 Отправить сейчас", "nat:support_send")],
+                 [("⬅️ Назад", "menu:orders")]], message_id)
+
+        if action == "support":
+            show()
+        elif action == "support_toggle":
+            native.toggle("support_tickets")
+            self._callback_support("support", chat_id, message_id, user_id)
+        elif action == "support_preview":
+            self._show(chat_id, "⏳ Собираю заказы и анализирую чаты…",
+                       [[("⬅️ Назад", "nat:support")]], message_id)
+
+            def _preview() -> None:
+                try:
+                    native.collect_support_lists()
+                except Exception as exc:  # noqa: BLE001
+                    show(f"\n\n❌ Не удалось собрать: {_esc(str(exc))}")
+                    return
+                show()
+            threading.Thread(target=_preview, daemon=True).start()
+        elif action == "support_send":
+            self._show(chat_id, "⏳ Собираю заказы и анализирую чаты…",
+                       [[("⬅️ Назад", "nat:support")]], message_id)
+
+            def _confirm() -> None:
+                try:
+                    list1, list2 = native.collect_support_lists()
+                except Exception as exc:  # noqa: BLE001
+                    show(f"\n\n❌ Не удалось собрать: {_esc(str(exc))}")
+                    return
+                if not list1 and not list2:
+                    show("\n\nНеподтверждённых заказов старше порога нет.")
+                    return
+                self._show(
+                    chat_id,
+                    "🎫 <b>Отправить тикет в поддержку?</b>\n\n"
+                    f"1. Забыли подтвердить ({len(list1)}): "
+                    + (", ".join("#" + o for o in list1) or "—")
+                    + f"\n\n2. Неоднозначные ({len(list2)}): "
+                    + (", ".join("#" + o for o in list2) or "—")
+                    + "\n\nСледующий тикет можно будет отправить "
+                      "только через 24 часа.",
+                    [[("✅ Да, отправить", "nat:support_send_yes")],
+                     [("⬅️ Отмена", "nat:support")]], message_id)
+            threading.Thread(target=_confirm, daemon=True).start()
+        elif action == "support_send_yes":
+            self._show(chat_id, "⏳ Отправляю тикет в поддержку…",
+                       [[("⬅️ Назад", "nat:support")]], message_id)
+
+            def _send() -> None:
+                _ok, message = native.send_support_ticket(manual=True)
+                show(f"\n\n{_esc(message)}")
+            threading.Thread(target=_send, daemon=True).start()
+        else:
+            show()
+
     def _callback_native(self, data: str, chat_id: int,
                          message_id: int | None, user_id: int) -> None:
         native = getattr(self, "native", None)
@@ -2323,6 +2423,8 @@ class PanelExtraMixin:
 
         if action == "price" or action.startswith(("price_", "demp")):
             self._callback_demping(action, chat_id, message_id, user_id)
+        elif action == "support" or action.startswith("support_"):
+            self._callback_support(action, chat_id, message_id, user_id)
         elif action == "confirm":
             cfg = native.settings("confirm_reminder")
             screen(

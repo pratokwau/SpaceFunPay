@@ -1,4 +1,4 @@
-"""1.9.19: базовая цена округляется вверх, мин. прибыль не проседает."""
+"""1.9.20: базовая цена округляется вверх, мин. прибыль не проседает."""
 import unittest
 
 from spacefunpay import __version__
@@ -8,7 +8,7 @@ from spacefunpay.native_modules import (
 
 class TestCeilBasePrice(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.19")
+        self.assertEqual(__version__, "1.9.20")
 
     def test_maxim_example_profit_not_below_min(self):
         # Закуп 100, прибыль 0.01, комиссия 3%, ставка 1.1609,

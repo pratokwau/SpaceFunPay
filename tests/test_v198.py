@@ -44,7 +44,7 @@ class TestCashbackGamesList(PanelBase):
         ])
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.19")
+        self.assertEqual(__version__, "1.9.20")
 
     def test_games_only_from_demping(self):
         games = self.panel._cashback_games_list()

@@ -36,7 +36,7 @@ class TestOnlyEnabledLots(DempingBase):
         self.native.engine.cached_lots = lambda: lots
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.22")
+        self.assertEqual(__version__, "1.9.23")
 
     def test_deactivated_skipped_in_both_modes(self):
         self.cache([{"id": 111, "title": "300 gold", "price": 258.44,

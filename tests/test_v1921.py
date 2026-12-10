@@ -1,4 +1,4 @@
-"""1.9.22: ИИ-анализатор чатов автотикетов через g4f (мок, без сети)."""
+"""1.9.23: ИИ-анализатор чатов автотикетов через g4f (мок, без сети)."""
 import unittest
 
 from spacefunpay import __version__
@@ -24,7 +24,7 @@ def fake_ai(answer):
 
 class TestAiClassify(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.22")
+        self.assertEqual(__version__, "1.9.23")
 
     def test_ai_confirms_list1(self):
         create = fake_ai('{"list": 1, "reason": "молчит после выполнения"}')

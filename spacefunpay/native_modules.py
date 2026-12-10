@@ -31,8 +31,7 @@ from typing import Any, Callable
 
 from . import templates
 from .schedules import Scheduler
-from .support_tickets import (build_test_ticket, classify_chat_with_ai,
-                              submit_support_ticket)
+from .support_tickets import build_ticket_texts, classify_chat_with_ai
 
 logger = logging.getLogger("spacefunpay.native")
 
@@ -75,8 +74,9 @@ DEFAULT_NATIVE: dict[str, Any] = {
     },
     "sras": {"notify": False},
     "old_orders": {"threshold_hours": 24},
-    # Автотикеты в поддержку по неподтверждённым заказам старше 24 ч:
-    # раз в сутки пачкой, два списка по анализу чата (1.9.20).
+    # Тексты тикетов в поддержку по неподтверждённым заказам старше
+    # 24 ч: бот выдаёт готовые тексты, Maxim отправляет вручную
+    # (1.9.20, с 1.9.23 без автоотправки — support режет IP сервера).
     "support_tickets": {"enabled": True, "threshold_hours": 24,
                         "ai_enabled": True},  # ИИ-анализ чатов g4f (1.9.21)
     "price_optimizer": {
@@ -491,13 +491,10 @@ class NativeModules:
             "sbp_backoff_step": 0,
             "price_backoff_until": 0,
             "price_backoff_step": 0,
-            "support_sent": {},      # order_id -> ts отправки тикета
-            "support_last_ticket": 0,
-            "support_next_attempt": 0,
+            "support_issued": {},    # order_id -> ts выдачи текста
+            "support_last_issued": 0,
             "support_next_check": 0,
-            "support_first_auto_at": 0,
-            "support_preview": None,  # {at, list1, list2}
-            "support_last_result": "",
+            "support_preview": None,  # {at, list1, list2, reasons}
         }
         self._sleep = time.sleep
         self.load_state()
@@ -578,6 +575,14 @@ class NativeModules:
                     for key in self.state:
                         if key in data:
                             self.state[key] = data[key]
+                    # 1.9.23: отправленные тикеты -> выданные тексты,
+                    # чтобы автоуведомление не повторило те же заказы.
+                    if not self.state.get("support_issued") \
+                            and isinstance(data.get("support_sent"), dict):
+                        self.state["support_issued"] = data["support_sent"]
+                    if not self.state.get("support_last_issued"):
+                        self.state["support_last_issued"] = float(
+                            data.get("support_last_ticket") or 0)
         except Exception:  # noqa: BLE001
             logger.warning("Состояние встроенных модулей не прочиталось",
                            exc_info=True)
@@ -928,7 +933,7 @@ class NativeModules:
         if self.account is not None \
                 and self.scheduler.due_and_mark("sbp_rates", now):
             self.refresh_sbp_rates(now=now)
-        self._due_support_ticket(now)
+        self._due_support_texts(now)
         cfg = self.settings("price_optimizer")
         # Расписание проверки цен задаёт Maxim (интервал в демпинге или
         # «⏰ Время», либо время суток); применяется без рестарта.
@@ -1157,7 +1162,9 @@ class NativeModules:
         self._old_orders_cache = (now, text)
         return text
 
-    # --- автотикеты в поддержку по старым заказам (1.9.20) -------------------
+    # --- тексты тикетов в поддержку по старым заказам (1.9.20/1.9.23) -----
+    # 1.9.23: бот сам в поддержку ничего не отправляет (support режет IP
+    # сервера 429) — выдаёт Maxim готовые тексты для ручной вставки.
     def _support_old_sales(self, now: float) -> list[Any]:
         threshold = max(1, int(self.settings("support_tickets")
                                .get("threshold_hours") or 24)) * 3600
@@ -1170,14 +1177,17 @@ class NativeModules:
         old.sort(key=lambda x: x[0])
         return [sale for _ts, sale in old]
 
-    def collect_support_lists(self, now: float | None = None
+    def collect_support_lists(self, now: float | None = None,
+                              include_issued: bool = False
                               ) -> tuple[list[str], list[str]]:
-        """Заказы старше порога, ещё не отправленные в поддержку, по спискам.
+        """Заказы старше порога по спискам анализа чата.
 
         Список 1 — чат безусловно показывает забытое подтверждение,
         список 2 — всё неоднозначное (см. support_tickets.classify_chat).
-        Отправленные заказы, которых больше нет среди оплаченных
-        (закрыты поддержкой/покупателем), чистятся из состояния.
+        По умолчанию заказы, по которым текст уже выдан, пропускаются
+        (автоуведомление не спамит); include_issued=True — актуальный
+        список целиком для ручной кнопки. Выданные заказы, которых
+        больше нет среди оплаченных (закрыты), чистятся из состояния.
         """
         now = time.time() if now is None else now
         if self.account is None:
@@ -1185,13 +1195,13 @@ class NativeModules:
         sales = self._support_old_sales(now)
         paid_ids = {str(sale.id) for sale in sales}
         with self._lock:
-            sent = dict(self.state.get("support_sent") or {})
-            cleaned = {oid: ts for oid, ts in sent.items()
+            issued = dict(self.state.get("support_issued") or {})
+            cleaned = {oid: ts for oid, ts in issued.items()
                        if oid in paid_ids}
-            if cleaned != sent:
-                self.state["support_sent"] = cleaned
+            if cleaned != issued:
+                self.state["support_issued"] = cleaned
                 self.save_state()
-            sent = cleaned
+            issued = cleaned
         account = self.account
         seller_id = getattr(account, "id", None)
         seller_name = str(getattr(account, "username", "") or "")
@@ -1202,7 +1212,7 @@ class NativeModules:
                           .get("ai_enabled", True))
         for sale in sales:
             order_id = str(sale.id)
-            if order_id in sent:
+            if order_id in issued and not include_issued:
                 continue
             buyer = str(getattr(sale, "buyer_username", "") or "")
             chat_id = getattr(sale, "chat_id", None)
@@ -1241,142 +1251,92 @@ class NativeModules:
     def support_status(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
         cfg = self.settings("support_tickets")
-        last = float(self.state.get("support_last_ticket") or 0)
-        next_at = max(last + 86400 if last else 0,
-                      float(self.state.get("support_next_attempt") or 0),
-                      float(self.state.get("support_first_auto_at") or 0))
         preview = self.state.get("support_preview") or {}
         return {
             "enabled": bool(cfg.get("enabled")),
             "threshold_hours": int(cfg.get("threshold_hours") or 24),
-            "last_ticket": last,
-            "next_auto": next_at if next_at > now else now,
+            "last_issued": float(
+                self.state.get("support_last_issued") or 0),
             "preview_at": float(preview.get("at") or 0),
             "list1": list(preview.get("list1") or []),
             "list2": list(preview.get("list2") or []),
             "reasons": dict(preview.get("reasons") or {}),
             "ai_enabled": bool(cfg.get("ai_enabled", True)),
-            "sent_waiting": len(self.state.get("support_sent") or {}),
-            "last_result": str(self.state.get("support_last_result") or ""),
+            "issued_waiting": len(self.state.get("support_issued") or {}),
         }
 
-    def send_support_ticket(self, manual: bool = False,
-                            now: float | None = None) -> tuple[bool, str]:
-        """Собрать заказы и отправить один тикет в поддержку.
+    def issue_support_texts(self, manual: bool = False,
+                            now: float | None = None
+                            ) -> tuple[bool, str]:
+        """Выдать админу готовые тексты тикета отдельными сообщениями.
 
-        Не чаще раза в 24 часа (лимит поддержки); при ошибке повтор
-        не раньше чем через час, заказы не теряются и не помечаются.
+        Сообщение 1 — номера заказов для поля «Номер заказа»,
+        сообщение 2 — текст заявки с двумя списками. Оба в <code>,
+        удобно копировать. Ручная кнопка показывает актуальный список
+        целиком; автоуведомление — только новые заказы. Выданные
+        заказы помечаются, чтобы автоуведомление не повторялось.
         """
         now = time.time() if now is None else now
-        last = float(self.state.get("support_last_ticket") or 0)
-        if last and now - last < 86400:
-            wait_h = (86400 - (now - last)) / 3600
-            return False, (f"Тикет уже отправлялся за последние 24 часа, "
-                           f"следующий можно через {wait_h:.1f} ч.")
-        if self.account is None or not self.config.golden_key:
+        if self.account is None:
             return False, "FunPay не подключён."
-        list1, list2 = self.collect_support_lists(now)
+        list1, list2 = self.collect_support_lists(
+            now, include_issued=manual)
         if not list1 and not list2:
-            return False, "Неподтверждённых заказов старше порога нет."
-        username = str(getattr(self.account, "username", "") or "")
-        try:
-            result = submit_support_ticket(
-                self.config.golden_key, self.config.user_agent,
-                self.config.proxy, username, list1, list2)
-        except Exception as exc:  # noqa: BLE001
-            with self._lock:
-                self.state["support_next_attempt"] = now + 3600
-                self.state["support_last_result"] = f"Ошибка: {exc}"
-                self.save_state()
-            logger.warning("Тикет в поддержку не отправился: %s", exc)
-            self._notify_admin(
-                "❌ <b>Тикет в поддержку не отправился</b>\n"
-                f"Причина: {html.escape(str(exc))}\n"
-                f"Заказов ждёт: список 1 — {len(list1)}, "
-                f"список 2 — {len(list2)}. Повтор не раньше чем через час, "
-                "заказы не потеряны.", kind="system")
-            return False, f"Не отправился: {exc}"
+            return False, ("Неподтверждённых заказов старше порога нет."
+                           if manual else
+                           "Новых заказов старше порога нет.")
+        numbers, text = build_ticket_texts(list1, list2)
         with self._lock:
-            sent = dict(self.state.get("support_sent") or {})
+            issued = dict(self.state.get("support_issued") or {})
             for order_id in list1 + list2:
-                sent[order_id] = now
-            self.state["support_sent"] = sent
-            self.state["support_last_ticket"] = now
-            self.state["support_next_attempt"] = now + 86400
-            self.state["support_last_result"] = f"Отправлен: {result}"
-            self.state["support_preview"] = {
-                "at": now, "list1": [], "list2": [], "reasons": {}}
+                issued[order_id] = now
+            self.state["support_issued"] = issued
+            self.state["support_last_issued"] = now
             self.save_state()
-        logger.info("Тикет в поддержку отправлен: список1=%s список2=%s",
-                    len(list1), len(list2))
-        self._notify_admin(
-            "🎫 <b>Тикет в поддержку отправлен</b>\n\n"
-            f"1. Забыли подтвердить ({len(list1)}): "
-            + (", ".join(f"#{o}" for o in list1) or "—") + "\n\n"
-            f"2. Неоднозначные ({len(list2)}): "
-            + (", ".join(f"#{o}" for o in list2) or "—")
-            + f"\n\nРезультат: {html.escape(str(result))}",
-            kind="system")
-        return True, (f"Тикет отправлен: список 1 — {len(list1)}, "
-                      f"список 2 — {len(list2)}.")
+        header = (
+            "🎫 <b>Пора отправить тикет в поддержку вручную</b>\n"
+            if not manual else
+            "🎫 <b>Текст для тикета в поддержку</b> "
+            "(отправить вручную)\n")
+        header += (
+            f"Заказов: список 1 (забыли подтвердить) — {len(list1)}, "
+            f"список 2 (неоднозначные) — {len(list2)}.\n"
+            "Следующими двумя сообщениями: номера для поля «Номер "
+            "заказа» и текст заявки. Вставить на "
+            "support.funpay.com/tickets/new: «Проблема с заказом» → "
+            "«Продавец» → «Покупатель забыл подтвердить заказ».")
+        self._notify_admin(header, kind="system")
+        self._notify_admin(f"<code>{html.escape(numbers)}</code>",
+                           kind="system")
+        self._notify_admin(f"<code>{html.escape(text)}</code>",
+                           kind="system")
+        logger.info("Текст тикета выдан: список1=%s список2=%s manual=%s",
+                    len(list1), len(list2), manual)
+        return True, (f"Тексты прислал отдельными сообщениями: список 1 "
+                      f"— {len(list1)}, список 2 — {len(list2)}.")
 
-    def send_test_support_ticket(self) -> tuple[bool, str]:
-        """Тестовый тикет кнопкой из панели (1.9.22).
+    def _due_support_texts(self, now: float) -> None:
+        """Автоуведомление с текстами: проверка раз в сутки.
 
-        Реально уходит в поддержку тем же механизмом, что боевой, но
-        заказы не помечает и таймер боевого тикета не сдвигает.
+        Один раз на набор заказов: выданные помечены в support_issued,
+        повтор — только когда появятся новые заказы старше порога.
         """
-        if self.account is None or not self.config.golden_key:
-            return False, "FunPay не подключён."
-        username = str(getattr(self.account, "username", "") or "")
-        numbers, text = build_test_ticket()
-        try:
-            result = submit_support_ticket(
-                self.config.golden_key, self.config.user_agent,
-                self.config.proxy, username, [], [],
-                numbers=numbers, text=text)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Тестовый тикет не отправился: %s", exc)
-            self._notify_admin(
-                "❌ <b>Тестовый тикет не отправился</b>\n"
-                f"Причина: {html.escape(str(exc))}",
-                kind="system")
-            return False, f"Тестовый тикет не отправился: {exc}"
-        logger.info("Тестовый тикет в поддержку отправлен")
-        self._notify_admin(
-            "🧪 <b>Тестовый тикет в поддержку отправлен</b>\n"
-            f"Результат: {html.escape(str(result))}",
-            kind="system")
-        return True, f"Тестовый тикет отправлен: {result}"
-
-    def _due_support_ticket(self, now: float) -> None:
         cfg = self.settings("support_tickets")
         if not cfg.get("enabled") or self.account is None:
-            return
-        with self._lock:
-            first_auto = float(self.state.get("support_first_auto_at") or 0)
-            if not first_auto:
-                # Первый автоматический тикет — не раньше часа после
-                # включения/деплоя: Maxim успеет увидеть предпросмотр.
-                first_auto = now + 3600
-                self.state["support_first_auto_at"] = first_auto
-                self.state["support_next_check"] = first_auto
-                self.save_state()
-                return
-        if now < first_auto:
-            return
-        if now < float(self.state.get("support_next_attempt") or 0):
-            return
-        last = float(self.state.get("support_last_ticket") or 0)
-        if last and now - last < 86400:
             return
         if now < float(self.state.get("support_next_check") or 0):
             return
         with self._lock:
-            self.state["support_next_check"] = now + 3600
+            self.state["support_next_check"] = now + 86400
             self.save_state()
-        # Сбор внутри send: нет заказов — просто ждём следующей проверки.
-        self.send_support_ticket(manual=False, now=now)
+        try:
+            self.issue_support_texts(manual=False, now=now)
+        except Exception:  # noqa: BLE001
+            logger.warning("Автотекст тикета не собрался", exc_info=True)
+            with self._lock:
+                # Не сутки молчать из-за сбоя сбора: повтор через час.
+                self.state["support_next_check"] = now + 3600
+                self.save_state()
 
     def full_stats_text(self, force: bool = False) -> str:
         now = time.time()

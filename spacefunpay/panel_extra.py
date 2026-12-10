@@ -2305,7 +2305,11 @@ class PanelExtraMixin:
 
     def _callback_support(self, action: str, chat_id: int,
                           message_id: int | None, user_id: int) -> None:
-        """Экран автотикетов в поддержку (1.9.20)."""
+        """Экран текстов тикетов в поддержку (1.9.20/1.9.23).
+
+        Бот сам в поддержку ничего не отправляет: выдаёт готовые
+        тексты отдельными сообщениями, Maxim вставляет вручную.
+        """
         import datetime as _dt
         native = self.native
         cfg = native.settings("support_tickets")
@@ -2338,24 +2342,23 @@ class PanelExtraMixin:
                 chat_id,
                 "🎫 <b>Тикеты в поддержку FunPay</b>\n\n"
                 f"Состояние: {'✅ включено' if st['enabled'] else '⬜ выключено'}\n"
-                f"Заказы старше {st['threshold_hours']} ч собираются пачкой "
-                "и отправляются в поддержку не чаще раза в сутки.\n"
+                f"Заказы старше {st['threshold_hours']} ч собираются пачкой, "
+                "бот выдаёт готовые тексты — тикет отправляешь вручную "
+                "на support.funpay.com/tickets/new.\n"
                 "Список 1 — чат безусловно показывает, что покупатель "
                 "забыл подтвердить; список 2 — неоднозначные ситуации "
-                "(претензии, вопросы, нет сообщения о выполнении).\n\n"
-                f"Последний тикет: {fmt(st['last_ticket'])}\n"
-                f"Следующая автоотправка: не раньше {fmt(st['next_auto'])}\n"
-                f"Уже отправлено и ждёт закрытия: {st['sent_waiting']}"
-                + (f"\nИтог: {_esc(st['last_result'])}"
-                   if st["last_result"] else "")
+                "(претензии, вопросы, нет сообщения о выполнении).\n"
+                "Раз в сутки, если появились новые старые заказы, бот "
+                "сам пришлёт тексты.\n\n"
+                f"Последняя выдача текстов: {fmt(st['last_issued'])}\n"
+                f"Выдано и ждёт закрытия: {st['issued_waiting']}"
                 + preview + extra,
-                [[(f"{on(cfg.get('enabled'))} Автотикеты",
+                [[(f"{on(cfg.get('enabled'))} Автоуведомление с текстами",
                    "nat:support_toggle")],
                  [(f"{on(cfg.get('ai_enabled', True))} ИИ-анализ чатов",
                    "nat:support_ai_toggle")],
                  [("👁 Предпросмотр списков", "nat:support_preview")],
-                 [("🎫 Отправить сейчас", "nat:support_send")],
-                 [("🧪 Тестовый тикет", "nat:support_test")],
+                 [("📋 Текст для тикета", "nat:support_text")],
                  [("⬅️ Назад", "menu:orders")]], message_id)
 
         if action == "support":
@@ -2378,59 +2381,18 @@ class PanelExtraMixin:
                     return
                 show()
             threading.Thread(target=_preview, daemon=True).start()
-        elif action == "support_send":
+        elif action == "support_text":
             self._show(chat_id, "⏳ Собираю заказы и анализирую чаты…",
                        [[("⬅️ Назад", "nat:support")]], message_id)
 
-            def _confirm() -> None:
+            def _text() -> None:
                 try:
-                    list1, list2 = native.collect_support_lists()
+                    _ok, message = native.issue_support_texts(manual=True)
                 except Exception as exc:  # noqa: BLE001
                     show(f"\n\n❌ Не удалось собрать: {_esc(str(exc))}")
                     return
-                if not list1 and not list2:
-                    show("\n\nНеподтверждённых заказов старше порога нет.")
-                    return
-                self._show(
-                    chat_id,
-                    "🎫 <b>Отправить тикет в поддержку?</b>\n\n"
-                    f"1. Забыли подтвердить ({len(list1)}): "
-                    + (", ".join("#" + o for o in list1) or "—")
-                    + f"\n\n2. Неоднозначные ({len(list2)}): "
-                    + (", ".join("#" + o for o in list2) or "—")
-                    + "\n\nСледующий тикет можно будет отправить "
-                      "только через 24 часа.",
-                    [[("✅ Да, отправить", "nat:support_send_yes")],
-                     [("⬅️ Отмена", "nat:support")]], message_id)
-            threading.Thread(target=_confirm, daemon=True).start()
-        elif action == "support_test":
-            self._show(
-                chat_id,
-                "🧪 <b>Отправить тестовый тикет?</b>\n\n"
-                "Тикет реально уйдёт в поддержку FunPay: номер заказа "
-                "«тест», в обоих списках слово «тест».\n\n"
-                "⚠️ Он может занять суточный лимит отправки тикетов "
-                "поддержки — боевой тикет после него может не пройти "
-                "24 часа. Таймер и заказы в боте тестовый тикет "
-                "не трогает.",
-                [[("✅ Да, отправить тест", "nat:support_test_yes")],
-                 [("⬅️ Отмена", "nat:support")]], message_id)
-        elif action == "support_test_yes":
-            self._show(chat_id, "⏳ Отправляю тестовый тикет…",
-                       [[("⬅️ Назад", "nat:support")]], message_id)
-
-            def _send_test() -> None:
-                _ok, message = native.send_test_support_ticket()
                 show(f"\n\n{_esc(message)}")
-            threading.Thread(target=_send_test, daemon=True).start()
-        elif action == "support_send_yes":
-            self._show(chat_id, "⏳ Отправляю тикет в поддержку…",
-                       [[("⬅️ Назад", "nat:support")]], message_id)
-
-            def _send() -> None:
-                _ok, message = native.send_support_ticket(manual=True)
-                show(f"\n\n{_esc(message)}")
-            threading.Thread(target=_send, daemon=True).start()
+            threading.Thread(target=_text, daemon=True).start()
         else:
             show()
 

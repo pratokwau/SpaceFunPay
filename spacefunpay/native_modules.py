@@ -1659,6 +1659,13 @@ class NativeModules:
                     continue
                 last = (self.state.get("price_last") or {}).get(lot_id) or {}
                 already = abs(float(last.get("price") or -1) - target) < 0.005
+                if mine is None and already and not cached.get("base_price"):
+                    # Старый кэш без base_price: price там может быть и
+                    # базовой (писал set_lot_price до 1.9.17), и ценой
+                    # покупателя из профиля — не различить. Цель та же,
+                    # что в прошлый цикл, — не перезаписываем вслепую
+                    # и не шлём фиктивное уведомление.
+                    continue
                 with self._lock:
                     self.state["price_last"][lot_id] = {
                         "price": target, "competitor": best,

@@ -1,4 +1,4 @@
-"""1.9.17: кэш лотов не смешивает базовую цену и цену покупателя.
+"""1.9.18: кэш лотов не смешивает базовую цену и цену покупателя.
 
 price в кэше — цена покупателя по СБП из профиля/скана, base_price —
 базовая из LotFields. Раньше одно поле price писалось и туда, и туда:
@@ -28,7 +28,7 @@ from spacefunpay.lots import LotsCache, lot_to_dict  # noqa: E402
 
 class TestVersion(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.17")
+        self.assertEqual(__version__, "1.9.18")
 
 
 class TestCachePriceSemantics(unittest.TestCase):
@@ -99,6 +99,24 @@ class TestCycleFallbackPrice(DempingBase):
                 seller(2, stars=5, username="MenzuShop"))]
         stats = self.native.price_cycle()
         self.assertEqual(stats["changed"], 0)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.group, [])
+
+    def test_old_cache_base_in_price_no_fictitious_rewrite(self):
+        # До 1.9.17 set_lot_price писал базовую цену в price: в старом
+        # кэше price=103.10 (базовая), base_price нет. Цель та же, что
+        # прошлый цикл (price_last=119.69) — перезаписи быть не должно.
+        cached = {"id": 111, "title": "Другое количество",
+                  "active": True, "price": 103.10,
+                  "subcategory_id": 1425}
+        self.native.engine.cached_lots = lambda: [cached]
+        self.native.state["price_last"] = {"111": {"price": 119.69}}
+        self.native._public_lots = lambda sub: [
+            lot(222, 119.70, "Другое количество",
+                seller(2, stars=5, username="MenzuShop"))]
+        stats = self.native.price_cycle()
+        self.assertEqual(stats["changed"], 0)
+        self.assertEqual(stats["notified"], 0)
         self.assertEqual(self.sent, [])
         self.assertEqual(self.group, [])
 

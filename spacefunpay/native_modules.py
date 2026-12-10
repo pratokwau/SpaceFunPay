@@ -1178,6 +1178,8 @@ class NativeModules:
         (закрыты поддержкой/покупателем), чистятся из состояния.
         """
         now = time.time() if now is None else now
+        if self.account is None:
+            raise RuntimeError("FunPay не подключён")
         sales = self._support_old_sales(now)
         paid_ids = {str(sale.id) for sale in sales}
         with self._lock:

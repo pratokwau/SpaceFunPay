@@ -12,7 +12,7 @@ DONE = ("seller", "✅ Заказ успешно выполнен! Нажмит�
 
 class TestClassifyChat(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.23")
+        self.assertEqual(__version__, "1.9.24")
 
     def test_silence_after_completion_list1(self):
         bucket, _ = classify_chat(

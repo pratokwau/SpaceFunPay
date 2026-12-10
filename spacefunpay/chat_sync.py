@@ -39,6 +39,7 @@ from . import (
     apply_bot_descriptions,
     templates,
 )
+from .ai_chat import parse_ai_toggle
 
 logger = logging.getLogger("spacefunpay.chat_sync")
 
@@ -1299,6 +1300,27 @@ class ChatSyncService:
     def _topic_message(self, message: Any, funpay_chat_id: str) -> None:
         text = str(getattr(message, "text", "") or "")
         stripped = text.strip()
+        # #aioff/#aion в теме: переключаем ИИ-помощника в этом чате,
+        # сама команда покупателю не уходит.
+        ai_enabled = parse_ai_toggle(stripped)
+        if ai_enabled is not None:
+            handler = getattr(self.engine, "handler", None)
+            state = getattr(handler, "state", None)
+            if state is None:
+                self._reply(message, "❌ Движок FunPay не подключён, "
+                                     "ИИ-помощник не переключён.")
+                return
+            state.set_ai_chat_enabled(funpay_chat_id, ai_enabled)
+            logger.info("Синхронизация чатов: ИИ-помощник в чате %s %s "
+                        "из темы", funpay_chat_id,
+                        "включён" if ai_enabled else "выключен")
+            self._reply(
+                message,
+                "🤖 ИИ-помощник в этом чате включён: покупатель может "
+                "писать #ai <вопрос>." if ai_enabled else
+                "🔕 ИИ-помощник в этом чате выключен: на #ai бот "
+                "отвечать не будет. Включить обратно — #aion.")
+            return
         # Команда продавца в теме (/готово и все остальные из «Автоответов»):
         # покупателю уходит заготовка, сама команда в FunPay не пишется.
         if self.config.module_enabled("seller_done_command"):

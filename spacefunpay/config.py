@@ -62,7 +62,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "review_reply": False,   # автоответ на отзыв покупателя
         "blacklist": True,       # чёрный список: не отвечать и не выдавать
         "low_stock": True,       # предупреждение о низком остатке склада
+        "ai_chat_assistant": True,  # ИИ-помощник в чатах: #ai <вопрос> (1.9.24)
     },
+    # ИИ-помощник в чатах FunPay (#ai): кулдаун на чат и лимит вопроса.
+    # В конкретном чате продавец выключает/включает командами #aioff/#aion.
+    "ai_chat": {"cooldown_seconds": 30, "max_question_chars": 500},
     "raise": {
         "check_interval_seconds": 300,
         "min_interval_seconds": 3600,

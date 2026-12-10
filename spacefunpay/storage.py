@@ -351,6 +351,46 @@ class StateStore:
     def mark_paid_message_sent(self, order_id: object) -> None:
         self._mark_seen("paid_message_orders", order_id)
 
+    # --- ИИ-помощник в чатах (#ai): выключенные чаты и кулдаун ----------------------
+    def ai_chat_enabled(self, chat_id: object) -> bool:
+        """ИИ в чате включён, пока продавец не написал #aioff."""
+        with self._lock:
+            return str(chat_id) not in self._data.get(
+                "ai_chat_disabled", [])
+
+    def set_ai_chat_enabled(self, chat_id: object, enabled: bool) -> None:
+        with self._lock:
+            disabled = self._data.setdefault("ai_chat_disabled", [])
+            key = str(chat_id)
+            if enabled and key in disabled:
+                disabled.remove(key)
+                self._save_locked()
+            elif not enabled and key not in disabled:
+                disabled.append(key)
+                del disabled[:-5000]
+                self._save_locked()
+
+    def ai_cooldown_left(self, chat_id: Any, cooldown_seconds: float,
+                         now: float | None = None) -> float:
+        if cooldown_seconds <= 0:
+            return 0.0
+        now = time.time() if now is None else now
+        with self._lock:
+            last = float((self._data.get("ai_cooldowns") or {}).get(
+                str(chat_id)) or 0)
+        return max(0.0, last + cooldown_seconds - now)
+
+    def mark_ai_cooldown(self, chat_id: Any,
+                         now: float | None = None) -> None:
+        with self._lock:
+            cooldowns = self._data.setdefault("ai_cooldowns", {})
+            cooldowns[str(chat_id)] = float(
+                now if now is not None else time.time())
+            if len(cooldowns) > 5000:
+                for key in sorted(cooldowns, key=cooldowns.get)[:-5000]:
+                    del cooldowns[key]
+            self._save_locked()
+
     # --- аптайм --------------------------------------------------------------------------
     def mark_started(self, ts: float | None = None) -> float:
         with self._lock:

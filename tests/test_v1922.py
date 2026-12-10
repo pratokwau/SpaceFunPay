@@ -1,4 +1,4 @@
-"""1.9.23: тексты тикетов для ручной вставки, без автоотправки.
+"""1.9.24: тексты тикетов для ручной вставки, без автоотправки.
 
 Раньше здесь был тестовый тикет (1.9.22); support режет IP сервера
 429, Maxim решил: бот выдаёт готовые тексты, отправляет он сам.
@@ -41,7 +41,7 @@ def _sale(order_id, chat_id, buyer="buyer"):
 
 class TestManualTicketTexts(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.23")
+        self.assertEqual(__version__, "1.9.24")
 
     def test_no_submission_code_left(self):
         self.assertFalse(hasattr(support_tickets, "submit_support_ticket"))

@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, templates
+from .ai_chat import (EMPTY_QUESTION_TEXT, ERROR_TEXT, NO_LOT_TEXT,
+                      ask_ai_about_lot, lot_id_from_link, parse_ai_command,
+                      parse_ai_toggle)
 from .autoresponse import AutoResponseRule, build_reply, find_rule as find_answer_rule
 from .config import Config
 from .delivery import DeliveryRule, DeliveryService, order_title
@@ -166,6 +169,10 @@ class EventHandler:
         self.offers_hidden: bool | None = None
         self.native: Any = None     # встроенные модули (app)
         self.account: Any = None
+        # ИИ-помощник #ai: create подменяется в тестах, запрос к g4f
+        # уходит в отдельный поток, чтобы не тормозить события FunPay.
+        self.ai_create: Any = None
+        self.ai_async = True
 
     def notify(self, text: str, **kwargs: Any) -> Any:
         try:
@@ -569,6 +576,120 @@ class EventHandler:
                 funpay_chat_id=chat_id, kind="command")
         return True
 
+    def _maybe_ai_toggle(self, message: Any) -> bool:
+        """Продавец написал #aioff/#aion в чат FunPay: переключить ИИ.
+
+        Сама команда в чате уже видна покупателю (продавец написал её
+        сам на FunPay), бот только меняет состояние и уведомляет админа.
+        Из темы синк-группы команда покупателю не уходит — там её
+        перехватывает chat_sync.
+        """
+        if getattr(message, "by_bot", False):
+            return False
+        if not self._is_seller_message(message):
+            return False
+        enabled = parse_ai_toggle(getattr(message, "text", ""))
+        if enabled is None:
+            return False
+        chat_id = getattr(message, "chat_id", None)
+        if chat_id is None:
+            return False
+        message_id = getattr(message, "id", None)
+        if message_id is not None and \
+                self.state.is_seller_command_seen(message_id):
+            return True
+        self.state.set_ai_chat_enabled(chat_id, enabled)
+        if message_id is not None:
+            self.state.mark_seller_command_seen(message_id)
+        logger.info("ИИ-помощник в чате %s %s командой продавца",
+                    chat_id, "включён" if enabled else "выключен")
+        self.notify(
+            f"{'🤖' if enabled else '🔕'} ИИ-помощник в чате с "
+            f"{html.escape(str(getattr(message, 'chat_name', '') or 'покупателем'))} "
+            f"{'включён (#aion)' if enabled else 'выключен (#aioff)'}.",
+            funpay_chat_id=chat_id, kind="command")
+        return True
+
+    def _maybe_ai_question(self, message: Any, username: str,
+                           author_id: Any) -> bool:
+        """Покупатель написал «#ai <вопрос>»: ответ ИИ по просматриваемому лоту.
+
+        True — команда обработана (ответ ушёл или сознательно молчим:
+        выключено в чате/глобально, чёрный список, кулдаун).
+        """
+        question = parse_ai_command(getattr(message, "text", ""))
+        if question is None:
+            return False
+        chat_id = getattr(message, "chat_id", None)
+        if chat_id is None or self.account is None:
+            return True
+        if not self.config.module_enabled("ai_chat_assistant"):
+            return True
+        if not self.state.ai_chat_enabled(chat_id):
+            return True  # продавец выключил #aioff — молчим полностью
+        if self.blacklist_blocks(str(username), author_id, "response"):
+            return True
+        ai_cfg = self.config.section("ai_chat")
+        cooldown = float(ai_cfg.get("cooldown_seconds", 30) or 0)
+        if self.state.ai_cooldown_left(chat_id, cooldown) > 0:
+            logger.debug("ИИ-помощник в чате %s пропущен: кулдаун",
+                         chat_id)
+            return True
+        self.state.mark_ai_cooldown(chat_id)
+        max_chars = int(ai_cfg.get("max_question_chars", 500) or 500)
+        question = question[:max_chars]
+        if self.ai_async:
+            threading.Thread(
+                target=self._answer_ai_question,
+                args=(chat_id, question, username),
+                name="spacefunpay-ai-chat", daemon=True).start()
+        else:
+            self._answer_ai_question(chat_id, question, username)
+        return True
+
+    def _answer_ai_question(self, chat_id: Any, question: str,
+                            username: str) -> None:
+        """Ответ на #ai: лот из looking_link чата или просьба открыть лот."""
+        try:
+            if not question:
+                self.send_to_buyer(chat_id, EMPTY_QUESTION_TEXT)
+                return
+            lot_id = None
+            try:
+                chat = self.account.get_chat(chat_id, with_history=False)
+                lot_id = lot_id_from_link(
+                    getattr(chat, "looking_link", ""))
+            except Exception:  # noqa: BLE001 - чат недоступен = лота нет
+                logger.debug("ИИ-помощник: get_chat %s не удался",
+                             chat_id, exc_info=True)
+            if lot_id is None:
+                self.send_to_buyer(chat_id, NO_LOT_TEXT)
+                return
+            fields = self.account.get_lot_fields(lot_id)
+            title = (getattr(fields, "title_ru", "")
+                     or getattr(fields, "title_en", "") or "")
+            description = (getattr(fields, "description_ru", "")
+                           or getattr(fields, "description_en", "") or "")
+            answer = ask_ai_about_lot(
+                str(title), str(description),
+                getattr(fields, "price", None), question,
+                create=self.ai_create)
+            if not answer:
+                logger.warning("ИИ-помощник: g4f не дал ответ в чате %s",
+                               chat_id)
+                self.send_to_buyer(chat_id, ERROR_TEXT)
+                self.notify(
+                    f"🤖 ИИ-помощник не смог ответить покупателю "
+                    f"{html.escape(str(username or '?'))} (g4f недоступен). "
+                    f"Вопрос: {html.escape(question[:300])}",
+                    funpay_chat_id=chat_id, kind="command")
+                return
+            self.send_to_buyer(chat_id, answer)
+            logger.info("ИИ-помощник ответил в чате %s по лоту %s",
+                        chat_id, lot_id)
+        except Exception:
+            logger.exception("ИИ-помощник упал в чате %s", chat_id)
+
     def _maybe_thank_you(self, order: Any) -> None:
         if not self.config.module_enabled("thank_you"):
             return
@@ -885,8 +1006,11 @@ class EventHandler:
         return True
 
     def on_new_message(self, message: Any, sync_ignore: bool = False) -> None:
-        # Команда продавца (/готово) — до пропуска своих сообщений.
-        # Работает и из Telegram-темы синк-плагина (sync_ignore её не глушит).
+        # #aioff/#aion продавца и команда продавца (/готово) — до
+        # пропуска своих сообщений. Работает и из Telegram-темы
+        # синк-плагина (sync_ignore её не глушит).
+        if self._maybe_ai_toggle(message):
+            return
         if self._maybe_seller_done_command(message):
             return
         if sync_ignore:
@@ -934,9 +1058,14 @@ class EventHandler:
 
         block_response = self.blacklist_blocks(str(username), author_id, "response")
         first_message = chat_id is not None and not self.state.is_greeted(chat_id)
-        greeted_now = self._maybe_greeting(message)
+        # #ai <вопрос> — ИИ-помощник по просматриваемому лоту; приветствие
+        # и автоответчик на эту команду не срабатывают, чтобы не было дубля.
+        ai_handled = self._maybe_ai_question(message, str(username),
+                                             author_id)
+        greeted_now = False if ai_handled else self._maybe_greeting(message)
 
-        if (not block_response and self.config.module_enabled("auto_response")
+        if (not ai_handled and not block_response
+                and self.config.module_enabled("auto_response")
                 and not greeted_now):
             rule = find_answer_rule(self.autoresponse_rules(), text)
             if rule is not None:

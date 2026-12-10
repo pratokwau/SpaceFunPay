@@ -89,6 +89,7 @@ MODULE_TITLES = {
     "low_stock": "📉 Предупреждение о низком остатке",
     "order_confirm_reply": "🙏 Спасибо+отзыв после подтверждения",
     "multi_delivery": "📦 Мультивыдача по количеству",
+    "ai_chat_assistant": "🤖 ИИ-помощник в чатах (#ai)",
 }
 
 NOTIFICATION_TITLES = {
@@ -1425,6 +1426,7 @@ class TelegramPanel(PanelExtraMixin):
                 "thank_you": "del:thankyou",
                 "low_stock": "menu:delivery",
                 "auto_response": "ans:rules",
+                "ai_chat_assistant": "menu:answers",
                 "seller_done_command": "ans:commands",
                 "auto_raise": "menu:raise",
                 "always_online": "menu:funpay",
@@ -2206,9 +2208,12 @@ class TelegramPanel(PanelExtraMixin):
         """Автоответы: команды продавца и правила покупателям."""
         commands = self.config.seller_command_items()
         rules = self._answer_rules()
+        ai_enabled = self.config.module_enabled("ai_chat_assistant")
         rows = [
             [(f"⌨️ Команды продавца ({len(commands)})", "ans:commands")],
             [(f"💬 Автоответы покупателям ({len(rules)})", "ans:rules")],
+            [(f"{'✅' if ai_enabled else '⬜'} ИИ-помощник в чатах (#ai)",
+              "mod:ai_chat_assistant")],
             [("⬅️ Назад", "menu:main")],
         ]
         self._show(
@@ -2218,7 +2223,13 @@ class TelegramPanel(PanelExtraMixin):
             "команду в чат FunPay или в тему синк-группы, бот сразу "
             "отправляет покупателю её заготовку (сама команда не уходит).\n"
             "💬 <b>Автоответы покупателям</b> — бот сам отвечает на фразы "
-            "покупателя, включая «продавец вернул деньги».",
+            "покупателя, включая «продавец вернул деньги».\n"
+            "🤖 <b>ИИ-помощник в чатах</b> — покупатель пишет "
+            "<code>#ai вопрос</code>, бот отвечает по названию и описанию "
+            "лота, который покупатель смотрит; если лот не открыт — "
+            "просит открыть лот и задать вопрос ещё раз. В конкретном "
+            "чате выключается командой <code>#aioff</code> и включается "
+            "<code>#aion</code> (в чате FunPay или в теме синк-группы).",
             rows, message_id)
 
     def _show_seller_commands(self, chat_id: int,

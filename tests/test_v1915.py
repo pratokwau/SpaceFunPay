@@ -17,7 +17,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestVersion(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.18")
+        self.assertEqual(__version__, "1.9.19")
 
 
 class TestCashbackLock(DempingBase):

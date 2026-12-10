@@ -40,7 +40,7 @@ class TestPurchaseOnlyInput(PanelBase):
         self.native.set_setting("price_optimizer", "min_profit", 10)
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.18")
+        self.assertEqual(__version__, "1.9.19")
 
     def test_no_sale_price_button_sale_price_is_text(self):
         self.panel.show_main_menu(111, fresh=True)
@@ -58,7 +58,7 @@ class TestPurchaseOnlyInput(PanelBase):
         # Цена продажи и мин по СБП — только текстом в разборе.
         self.assertIn("🛒 Цена закупа без кэшбека: 100.00 ₽", text)
         self.assertIn("🏷 Цена продажи (базовая): 112.37 ₽", text)
-        self.assertIn("🛡 Итоговый мин по СБП: 130.35 ₽", text)
+        self.assertIn("🛡 Итоговый мин по СБП: 130.36 ₽", text)
 
     def test_purchase_input_updates_sale_price_text(self):
         self.panel.show_main_menu(111, fresh=True)
@@ -74,9 +74,9 @@ class TestPurchaseOnlyInput(PanelBase):
         rule = self.native.price_rules()["111"]
         self.assertEqual(rule["purchase_price"], 200.0)
         text = self.last_text()
-        # (200 − 2 + 10) / 0.97 = 214.43; ×1.16 = 248.74.
+        # (200 − 2 + 10) / 0.97 = 214.43; ×1.16 = 248.75.
         self.assertIn("🏷 Цена продажи (базовая): 214.43 ₽", text)
-        self.assertIn("🛡 Итоговый мин по СБП: 248.74 ₽", text)
+        self.assertIn("🛡 Итоговый мин по СБП: 248.75 ₽", text)
 
     def test_no_purchase_hint_and_legacy_floor(self):
         rule = self.native.price_rules()["111"]

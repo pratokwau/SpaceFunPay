@@ -74,7 +74,7 @@ class DempingBase(Base):
 
 class TestDempingLogic(DempingBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.18")
+        self.assertEqual(__version__, "1.9.19")
 
     def test_keys_or_comma_and_number_boundary(self):
         self.assertTrue(trigger_matches("300 gold | 300 золота",
@@ -215,7 +215,7 @@ class TestDempingAutomation(DempingBase):
              "tpl_outbid_offline": True, "tpl_max_price": 500},
             sbp_coef=252.59 / 234)
         self.assertEqual(rule["triggers"], "300 gold | 300 золота")
-        self.assertAlmostEqual(rule["min_price"], 227.33, places=2)
+        self.assertAlmostEqual(rule["min_price"], 227.34, places=2)
         self.assertEqual(rule["price_step"], 0.05)
         self.assertEqual(rule["min_rating"], 4)
         self.assertFalse(rule["skip_no_rating"])
@@ -242,8 +242,8 @@ class TestDempingAutomation(DempingBase):
         self.assertEqual(rules["111"]["min_price"], 257.17)
         self.assertEqual(rules["112"]["triggers"],
                          "60 алмазов | 60 diamonds")
-        # Мин. цена: цена покупателя 116.09 * 0.9 = 104.48.
-        self.assertAlmostEqual(rules["112"]["min_price"], 104.48, places=2)
+        # Мин. цена: цена покупателя 116.09 * 0.9 = 104.49.
+        self.assertAlmostEqual(rules["112"]["min_price"], 104.49, places=2)
         # Шаблон применяется ко всем, ключи/мин не трогаются.
         self.native.set_setting("price_optimizer", "tpl_min_rating", 5)
         self.native.set_setting("price_optimizer", "tpl_price_step", 0.1)

@@ -261,6 +261,7 @@ def auto_triggers(title: str, description: str = "") -> str:
     return " | ".join(variants[:4])
 
 
+
 def build_rule_from_lot(lot: dict[str, Any], template: dict[str, Any],
                         sbp_coef: float | None = None) -> dict[str, Any]:
     """Правило демпинга из лота и общего шаблона, без ручного ввода.
@@ -281,8 +282,8 @@ def build_rule_from_lot(lot: dict[str, Any], template: dict[str, Any],
     min_price = 0.0
     min_base_price = 0.0
     if buyer_price > 0:
-        min_base_price = round(base_price * (1 - percent / 100), 2)
-        min_price = round(buyer_price * (1 - percent / 100), 2)
+        min_base_price = math.ceil(base_price * (1 - percent / 100) * 1000 - 1e-9) / 1000
+        min_price = ceil_money(buyer_price * (1 - percent / 100))
     return normalize_demping_rule({
         "active": True,
         "triggers": auto_triggers(title, str(lot.get("subcategory_name")
@@ -336,7 +337,12 @@ def buyer_to_base_price(buyer_price: float, coefficient: float) -> float:
     Округляем вверх до 0.001, чтобы цена покупателя не ушла ниже цели
     (и ниже мин. цены правила) из-за округления.
     """
-    return math.ceil(buyer_price / coefficient * 1000) / 1000
+    return math.ceil(buyer_price / coefficient * 1000 - 1e-9) / 1000
+
+
+def ceil_money(value: float) -> float:
+    """Вверх до копеек: пол цены покупателя не округляем вниз."""
+    return math.ceil(float(value) * 100 - 1e-9) / 100
 
 
 # Группы игр кэшбека: игра только в одной группе (1.9.7).
@@ -376,9 +382,12 @@ def purchase_floor_breakdown(purchase_price: float,
     cost = purchase - cashback
     profit = float(min_profit or 0)
     fee_rate = min(0.99, max(0.0, float(fee_percent or 0) / 100))
-    base_needed = round((cost + profit) / (1 - fee_rate), 2)
+    # Вверх до тысячных (точность поля «Цена» FunPay): округление
+    # вниз/к ближайшей копейке съедало мин. прибыль (1.9.19).
+    base_needed = math.ceil(
+        (cost + profit) / (1 - fee_rate) * 1000 - 1e-9) / 1000
     fee = round(base_needed * fee_rate, 2)
-    floor = round(base_needed * (coef or 1), 2)
+    floor = ceil_money(base_needed * (coef or 1))
     return {"purchase_price": purchase, "cashback": cashback,
             "cost": round(cost, 2), "fee_percent": float(fee_percent or 0),
             "fee": fee, "min_profit": profit,
@@ -1326,7 +1335,7 @@ class NativeModules:
         собственного пола правила не опускаемся.
         """
         base = float(rule.get("min_base_price") or 0)
-        own = round(base * coef, 2) if base > 0 and coef \
+        own = ceil_money(base * coef) if base > 0 and coef \
             else float(rule.get("min_price") or 0)
         purchase = float(rule.get("purchase_price") or 0)
         if purchase > 0:
@@ -1338,7 +1347,7 @@ class NativeModules:
         if profit > 0:
             price = base or (own / coef if coef else own)
             if price > 0:
-                candidate = round((price + profit) * (coef or 1), 2)
+                candidate = ceil_money((price + profit) * (coef or 1))
                 stored = float(rule.get("min_price") or 0)
                 return max(own, stored, candidate)
         return own
@@ -1359,7 +1368,7 @@ class NativeModules:
         sub_id = rule.get("subcategory_id")
         coef = self.sbp_coefficient(int(sub_id)) if sub_id else None
         if coef:
-            rule["min_price"] = round(rule["min_base_price"] * coef, 2)
+            rule["min_price"] = ceil_money(rule["min_base_price"] * coef)
         elif rule["min_base_price"] > 0 and not rule.get("min_price"):
             # Ставка пока неизвестна: пол временно равен введённой цене,
             # ежечасная проверка пересчитает по настоящей ставке.
@@ -1451,7 +1460,7 @@ class NativeModules:
                     rule = normalize_demping_rule(rules[lot_id])
                     base = float(rule.get("min_base_price") or 0)
                     if base > 0:
-                        new_floor = round(base * new_coef, 2)
+                        new_floor = ceil_money(base * new_coef)
                         if abs(new_floor - float(
                                 rule.get("min_price") or 0)) >= 0.005:
                             rule["min_price"] = new_floor

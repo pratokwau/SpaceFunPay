@@ -1,4 +1,4 @@
-"""1.9.18: кэш лотов не смешивает базовую цену и цену покупателя.
+"""1.9.19: кэш лотов не смешивает базовую цену и цену покупателя.
 
 price в кэше — цена покупателя по СБП из профиля/скана, base_price —
 базовая из LotFields. Раньше одно поле price писалось и туда, и туда:
@@ -28,7 +28,7 @@ from spacefunpay.lots import LotsCache, lot_to_dict  # noqa: E402
 
 class TestVersion(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.18")
+        self.assertEqual(__version__, "1.9.19")
 
 
 class TestCachePriceSemantics(unittest.TestCase):

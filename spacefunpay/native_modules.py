@@ -31,7 +31,7 @@ from typing import Any, Callable
 
 from . import templates
 from .schedules import Scheduler
-from .support_tickets import classify_chat, submit_support_ticket
+from .support_tickets import classify_chat_with_ai, submit_support_ticket
 
 logger = logging.getLogger("spacefunpay.native")
 
@@ -76,7 +76,8 @@ DEFAULT_NATIVE: dict[str, Any] = {
     "old_orders": {"threshold_hours": 24},
     # Автотикеты в поддержку по неподтверждённым заказам старше 24 ч:
     # раз в сутки пачкой, два списка по анализу чата (1.9.20).
-    "support_tickets": {"enabled": True, "threshold_hours": 24},
+    "support_tickets": {"enabled": True, "threshold_hours": 24,
+                        "ai_enabled": True},  # ИИ-анализ чатов g4f (1.9.21)
     "price_optimizer": {
         "enabled": False,
         "mode": "notify",          # notify | auto (auto — менять цены)
@@ -1195,6 +1196,9 @@ class NativeModules:
         seller_name = str(getattr(account, "username", "") or "")
         list1: list[str] = []
         list2: list[str] = []
+        reasons: dict[str, str] = {}
+        ai_enabled = bool(self.settings("support_tickets")
+                          .get("ai_enabled", True))
         for sale in sales:
             order_id = str(sale.id)
             if order_id in sent:
@@ -1219,14 +1223,17 @@ class NativeModules:
                     logger.debug("Тикеты: чат заказа %s недоступен",
                                  order_id, exc_info=True)
                     messages = []
-            bucket, _reason = classify_chat(
+            bucket, reason = classify_chat_with_ai(
                 messages, seller_id=seller_id, seller_name=seller_name,
-                buyer_name=buyer)
+                buyer_name=buyer, ai_enabled=ai_enabled,
+                sleep=self._sleep)
             (list1 if bucket == 1 else list2).append(order_id)
+            reasons[order_id] = reason
             self._sleep(0.5)
         with self._lock:
             self.state["support_preview"] = {
-                "at": now, "list1": list1, "list2": list2}
+                "at": now, "list1": list1, "list2": list2,
+                "reasons": reasons}
             self.save_state()
         return list1, list2
 
@@ -1246,6 +1253,8 @@ class NativeModules:
             "preview_at": float(preview.get("at") or 0),
             "list1": list(preview.get("list1") or []),
             "list2": list(preview.get("list2") or []),
+            "reasons": dict(preview.get("reasons") or {}),
+            "ai_enabled": bool(cfg.get("ai_enabled", True)),
             "sent_waiting": len(self.state.get("support_sent") or {}),
             "last_result": str(self.state.get("support_last_result") or ""),
         }
@@ -1295,7 +1304,7 @@ class NativeModules:
             self.state["support_next_attempt"] = now + 86400
             self.state["support_last_result"] = f"Отправлен: {result}"
             self.state["support_preview"] = {
-                "at": now, "list1": [], "list2": []}
+                "at": now, "list1": [], "list2": [], "reasons": {}}
             self.save_state()
         logger.info("Тикет в поддержку отправлен: список1=%s список2=%s",
                     len(list1), len(list2))

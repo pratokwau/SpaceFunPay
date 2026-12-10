@@ -2320,12 +2320,20 @@ class PanelExtraMixin:
             st = native.support_status()
             preview = ""
             if st["preview_at"]:
+                reasons = st.get("reasons") or {}
+
+                def _lines(ids):
+                    if not ids:
+                        return "—"
+                    return "\n".join(
+                        f"#{o} — {_esc(reasons.get(o, 'причина не записана'))}"
+                        for o in ids)
                 preview = (
                     f"\n\nПредпросмотр от {fmt(st['preview_at'])}:\n"
-                    f"1. Забыли подтвердить ({len(st['list1'])}): "
-                    + (", ".join("#" + o for o in st["list1"]) or "—")
-                    + f"\n2. Неоднозначные ({len(st['list2'])}): "
-                    + (", ".join("#" + o for o in st["list2"]) or "—"))
+                    f"1. Забыли подтвердить ({len(st['list1'])}):\n"
+                    + _lines(st["list1"])
+                    + f"\n2. Неоднозначные ({len(st['list2'])}):\n"
+                    + _lines(st["list2"]))
             self._show(
                 chat_id,
                 "🎫 <b>Тикеты в поддержку FunPay</b>\n\n"
@@ -2343,6 +2351,8 @@ class PanelExtraMixin:
                 + preview + extra,
                 [[(f"{on(cfg.get('enabled'))} Автотикеты",
                    "nat:support_toggle")],
+                 [(f"{on(cfg.get('ai_enabled', True))} ИИ-анализ чатов",
+                   "nat:support_ai_toggle")],
                  [("👁 Предпросмотр списков", "nat:support_preview")],
                  [("🎫 Отправить сейчас", "nat:support_send")],
                  [("⬅️ Назад", "menu:orders")]], message_id)
@@ -2351,6 +2361,9 @@ class PanelExtraMixin:
             show()
         elif action == "support_toggle":
             native.toggle("support_tickets")
+            self._callback_support("support", chat_id, message_id, user_id)
+        elif action == "support_ai_toggle":
+            native.toggle("support_tickets", "ai_enabled")
             self._callback_support("support", chat_id, message_id, user_id)
         elif action == "support_preview":
             self._show(chat_id, "⏳ Собираю заказы и анализирую чаты…",

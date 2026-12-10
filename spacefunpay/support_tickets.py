@@ -438,3 +438,152 @@ def submit_support_ticket(golden_key: str, user_agent: str,
     detail = "; ".join(clean[:3]) or \
         f"ответ {result.status_code}, страница {final_url}"
     raise RuntimeError(f"поддержка не приняла заявку: {detail}")
+
+
+# --- ИИ-анализатор чата через g4f (1.9.21) -----------------------------------
+# Идея плагина-консультанта Maxim (g4f + gpt-4o), реализовано нативно.
+# ИИ только подтверждает список 1 или понижает в список 2: явная проблема
+# по эвристике в список 1 не переводится никогда, при недоступности g4f
+# работает чистая эвристика.
+
+AI_MODEL = "gpt-4o"
+AI_TIMEOUT_SECONDS = 30
+AI_ATTEMPTS = 2
+
+
+def has_explicit_problem(messages: Any, seller_id: Any = None,
+                         seller_name: str = "", buyer_name: str = "") -> bool:
+    """Явные признаки проблемы/спора в чате → сразу список 2, без ИИ."""
+    if not messages:
+        return False
+    for message in messages:
+        role, text = _msg_role_text(message, seller_id, seller_name,
+                                    buyer_name)
+        low = text.casefold()
+        if role == "buyer" and any(m in low for m in PROBLEM_MARKERS):
+            return True
+        if role == "system" and any(m in low for m in
+                                    ("спор", "жалоб", "арбитраж")):
+            return True
+    return False
+
+
+def chat_transcript(messages: Any, seller_id: Any = None,
+                    seller_name: str = "", buyer_name: str = "",
+                    limit: int = 40, max_chars: int = 6000) -> str:
+    """История чата текстом для промпта: Продавец/Покупатель/Система."""
+    labels = {"seller": "Продавец", "buyer": "Покупатель",
+              "system": "Система"}
+    lines = []
+    for message in list(messages or [])[-limit:]:
+        role, text = _msg_role_text(message, seller_id, seller_name,
+                                    buyer_name)
+        text = " ".join(str(text).split())
+        if text:
+            lines.append(f"{labels.get(role, role)}: {text}")
+    return "\n".join(lines)[-max_chars:]
+
+
+def _ai_prompt(transcript: str) -> str:
+    return (
+        "Ты анализируешь чат заказа на FunPay. Продавец оказал услугу, "
+        "покупатель не подтвердил заказ больше 24 часов. Определи:\n"
+        "list1 — покупатель безусловно забыл подтвердить заказ: услуга "
+        "оказана, претензий нет, покупатель молчит или поблагодарил;\n"
+        "list2 — ситуация неоднозначная: есть претензии, товар не пришёл, "
+        "покупатель задаёт вопросы, или из чата непонятно, оказана ли "
+        "услуга. Любое сомнение — list2.\n\n"
+        f"Чат:\n{transcript}\n\n"
+        'Ответь строго JSON без пояснений вне его: '
+        '{"list": 1, "reason": "краткая причина"} или '
+        '{"list": 2, "reason": "краткая причина"}'
+    )
+
+
+def _parse_ai_answer(answer: Any) -> tuple[int, str] | None:
+    text = str(answer or "").strip()
+    if not text:
+        return None
+    import json as _json
+    match = re.search(r"\{.*\}", text, re.S)
+    if match:
+        try:
+            data = _json.loads(match.group(0))
+            bucket = int(data.get("list"))
+            if bucket in (1, 2):
+                return bucket, str(data.get("reason") or "").strip()[:200]
+        except (ValueError, TypeError):
+            pass
+    low = text.casefold()
+    if "list1" in low or "list 1" in low or low.startswith("1"):
+        return 1, ""
+    if "list2" in low or "list 2" in low or low.startswith("2"):
+        return 2, ""
+    return None
+
+
+def _g4f_create(prompt: str) -> Any:
+    """Один запрос к g4f (ленивый импорт: без g4f бот не падает)."""
+    import g4f  # noqa: PLC0415
+    return g4f.ChatCompletion.create(
+        model=AI_MODEL,
+        messages=[{"role": "user", "content": prompt}])
+
+
+def ai_classify_chat(messages: Any, seller_id: Any = None,
+                     seller_name: str = "", buyer_name: str = "",
+                     create: Any = None,
+                     timeout: float = AI_TIMEOUT_SECONDS,
+                     attempts: int = AI_ATTEMPTS,
+                     sleep: Any = None) -> tuple[int, str] | None:
+    """ИИ-классификация через g4f. None — ИИ недоступен/ответ непонятен."""
+    transcript = chat_transcript(messages, seller_id, seller_name,
+                                 buyer_name)
+    if not transcript:
+        return None
+    prompt = _ai_prompt(transcript)
+    create = create or _g4f_create
+    for attempt in range(max(1, attempts)):
+        try:
+            if timeout:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    answer = pool.submit(create, prompt).result(
+                        timeout=timeout)
+            else:
+                answer = create(prompt)
+        except Exception:  # noqa: BLE001 - g4f костыль, падаем в эвристику
+            answer = None
+        parsed = _parse_ai_answer(answer)
+        if parsed is not None:
+            return parsed
+        if sleep is not None and attempt + 1 < attempts:
+            sleep(2)
+    return None
+
+
+def classify_chat_with_ai(messages: Any, seller_id: Any = None,
+                          seller_name: str = "", buyer_name: str = "",
+                          ai_enabled: bool = True, ai_create: Any = None,
+                          sleep: Any = None) -> tuple[int, str]:
+    """Эвристика + ИИ. Причина с источником: «эвристика: …»/«ИИ: …».
+
+    Явная проблема → список 2 без ИИ. ИИ вызывается только когда
+    эвристика дала список 1: подтверждает его или понижает в список 2.
+    ИИ недоступен → результат эвристики.
+    """
+    if has_explicit_problem(messages, seller_id, seller_name, buyer_name):
+        return 2, "эвристика: в чате есть признаки проблемы у покупателя"
+    bucket, reason = classify_chat(messages, seller_id, seller_name,
+                                   buyer_name)
+    if bucket != 1 or not ai_enabled:
+        return bucket, f"эвристика: {reason}"
+    ai = ai_classify_chat(messages, seller_id, seller_name, buyer_name,
+                          create=ai_create, sleep=sleep)
+    if ai is None:
+        return 1, f"эвристика: {reason} (ИИ недоступен)"
+    ai_bucket, ai_reason = ai
+    suffix = f" — {ai_reason}" if ai_reason else ""
+    if ai_bucket == 1:
+        return 1, f"ИИ подтвердил список 1{suffix}"
+    return 2, f"ИИ понизил в список 2{suffix}"

@@ -31,7 +31,7 @@ def calc_with(coefs):
 
 class TestSbpRates(DempingBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.12")
+        self.assertEqual(__version__, "1.9.13")
 
     def test_rate_differs_by_category_and_plain_price_input(self):
         # Maxim указывает просто цену, пол по СБП ставит бот по ставке

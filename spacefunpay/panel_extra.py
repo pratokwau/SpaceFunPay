@@ -1511,21 +1511,28 @@ class PanelExtraMixin:
             sub_key = str(sub_id) if sub_id else "none"
             game = games.setdefault(cat_key, {
                 "name": cached.get("category_name") or "Без игры",
-                "sections": {}, "active": 0, "total": 0})
+                "sections": {}, "active": 0, "total": 0,
+                "lot_on": 0, "lot_off": 0, "lot_unknown": 0})
             if cached.get("category_name"):
                 game["name"] = cached["category_name"]
             section = game["sections"].setdefault(sub_key, {
                 "name": cached.get("subcategory_name")
                         or (f"Раздел {sub_id}" if sub_id else "Без раздела"),
-                "items": [], "active": 0, "total": 0})
+                "items": [], "active": 0, "total": 0,
+                "lot_on": 0, "lot_off": 0, "lot_unknown": 0})
             if cached.get("subcategory_name"):
                 section["name"] = cached["subcategory_name"]
-            section["items"].append((str(lot_id), rule))
+            activity = self.native.lot_activity(cached)
+            section["items"].append((str(lot_id), rule, activity))
             game["total"] += 1
             section["total"] += 1
             if rule.get("active", True):
                 game["active"] += 1
                 section["active"] += 1
+            key = ("lot_on" if activity is True else
+                   "lot_off" if activity is False else "lot_unknown")
+            game[key] += 1
+            section[key] += 1
         return games
 
     def _show_demp_game(self, chat_id: int, cat_key: str,
@@ -1559,10 +1566,14 @@ class PanelExtraMixin:
         self._show(
             chat_id,
             f"🎮 <b>{_esc(game['name'])}</b>\n\n"
-            f"📦 Правил: {game['total']}\n"
-            f"🟢 Активных: {game['active']}\n"
-            f"🔴 Выключенных: {game['total'] - game['active']}\n"
+            f"📦 Правил: {game['total']} · включено: {game['active']}\n"
+            f"🏷 Лотов включено: 🟢{game['lot_on']} · "
+            f"деактивировано: 🔴{game['lot_off']}"
+            + (f" · активность неизвестна: ❔{game['lot_unknown']}"
+               if game["lot_unknown"] else "") + "\n"
             f"📂 Разделов: {len(game['sections'])}\n\n"
+            "Демпятся только включённые лоты, деактивированные "
+            "демпинг пропускает.\n\n"
             "Выбери раздел.",
             rows, message_id)
 
@@ -1578,14 +1589,21 @@ class PanelExtraMixin:
             return
         items = sorted(
             section["items"],
-            key=lambda kv: (not kv[1].get("active", True),
+            key=lambda kv: (kv[2] is not True,
+                            not kv[1].get("active", True),
                             self._demp_lot_title(kv[0], kv[1]).casefold()))
         page_items, page, total = paginate(items, page, per_page=10)
         rows = []
-        for lot_id, rule in page_items:
-            mark = "🟢" if rule.get("active", True) else "🔴"
+        for lot_id, rule, activity in page_items:
+            # 🟢/🔴 — включён ли сам лот на FunPay; деактивированные
+            # и с неизвестной активностью демпинг пропускает.
+            mark = ("🟢" if activity is True else
+                    "🔴" if activity is False else "❔")
             title = self._demp_lot_title(lot_id, rule)
-            rows.append([(f"{mark} #{lot_id} · {clip_label(title, 44)}",
+            suffix = ("" if activity is True else
+                      " · демпинг пропускает")
+            rows.append([(f"{mark} #{lot_id} · "
+                          f"{clip_label(title, 36)}{suffix}",
                           f"nat:demp_rule:{lot_id}")])
         nav = page_nav_row(
             f"nat:demp_section:{cat_key}:{sub_key}", page, total)
@@ -1605,10 +1623,15 @@ class PanelExtraMixin:
             chat_id,
             f"🎮 <b>{_esc(game.get('name') or '')}</b>\n"
             f"📂 <b>{_esc(section['name'])}</b>\n\n"
-            f"📦 Правил: {section['total']}\n"
-            f"🟢 Активных: {section['active']}\n"
-            f"🔴 Выключенных: {section['total'] - section['active']}"
-            f"{coef_line}"
+            f"📦 Правил: {section['total']} · включено: "
+            f"{section['active']}\n"
+            f"🏷 Лотов включено: 🟢{section['lot_on']} · "
+            f"деактивировано: 🔴{section['lot_off']}"
+            + (f" · активность неизвестна: ❔{section['lot_unknown']}"
+               if section["lot_unknown"] else "")
+            + f"{coef_line}"
+            "\n\n🟢 лот включён — демпится · 🔴 деактивирован / "
+            "❔ активность неизвестна — демпинг пропускает."
             "\n\nВыбери лот для настройки.",
             rows, message_id)
 
@@ -1644,7 +1667,15 @@ class PanelExtraMixin:
         breakdown = native.floor_breakdown(rule, coef, game_key)
         # Аккуратными блоками: лот, место, деньги, подсказка. Каждая
         # величина своей подписанной строкой, между блоками пустая.
-        info_lines = [f"🏷 {_esc(title)}"]
+        activity = native.lot_activity(cached)
+        activity_line = (
+            "🟢 Лот включён на FunPay — демпинг работает по нему."
+            if activity is True else
+            "🔴 Лот деактивирован на FunPay — демпинг его пропускает."
+            if activity is False else
+            "❔ Активность лота неизвестна (нет в кэше лотов) — "
+            "демпинг его не трогает, нужна сверка лотов.")
+        info_lines = [f"🏷 {_esc(title)}", activity_line]
         if cached.get("category_name"):
             info_lines.append(
                 f"🎮 Игра: {_esc(cached['category_name'])}")

@@ -1460,8 +1460,26 @@ class NativeModules:
             logger.info("Демпинг: ставки СБП проверены %s", stats)
         return stats
 
+    @staticmethod
+    def lot_activity(cached: dict[str, Any] | None) -> bool | None:
+        """Активность лота на FunPay по кэшу своих лотов.
+
+        True — лот включён, False — деактивирован, None — лота нет
+        в кэше или активность неизвестна (нужна сверка лотов).
+        """
+        if not cached or "active" not in cached:
+            return None
+        return bool(cached.get("active"))
+
     def price_cycle(self) -> dict[str, int]:
         """Один цикл демпинга по логике Maxim.
+
+        Демпятся только включённые лоты (1.9.13): правило, чей лот
+        деактивирован на FunPay по кэшу своих лотов, пропускается
+        полностью — ни автоцен, ни уведомлений «изменил бы», и раздел
+        ради него не запрашивается. Лота нет в кэше и его нет в
+        публичном списке раздела — активность неизвестна, вслепую
+        не демпим; лот виден в публичном списке — он включён.
 
         Цены конкурентов из списка раздела — цены покупателя; макс/шаг
         правила в цене покупателя по СБП, мин. цена выводится из просто
@@ -1496,6 +1514,11 @@ class NativeModules:
         for lot_id, rule in rules.items():
             if not isinstance(rule, dict) or not rule.get("active", True):
                 continue
+            if self.lot_activity(cache.get(str(lot_id))) is False:
+                # Лот деактивирован на FunPay — демпинг его пропускает
+                # в обоих режимах, раздел ради него не дёргаем.
+                stats["skipped"] += 1
+                continue
             sub_id = rule.get("subcategory_id") or \
                 (cache.get(str(lot_id)) or {}).get("subcategory_id")
             if not sub_id:
@@ -1525,10 +1548,15 @@ class NativeModules:
                 continue
             coef = self.sbp_coefficient(sub_id)
             for lot_id, rule in lots:
-                stats["checked"] += 1
                 mine = next((lot for lot in public
                              if str(getattr(lot, "id", "")) == lot_id), None)
                 cached = cache.get(lot_id) or {}
+                if mine is None and self.lot_activity(cached) is not True:
+                    # Нет в кэше (или активность неизвестна) и нет в
+                    # публичном списке раздела — не демпим вслепую.
+                    stats["skipped"] += 1
+                    continue
+                stats["checked"] += 1
                 if mine is not None:
                     current = float(getattr(mine, "price", 0) or 0) or None
                 elif coef and cached.get("price"):
@@ -1586,10 +1614,6 @@ class NativeModules:
                     self.save_state()
                 changed = False
                 if auto:
-                    if cached and not cached.get("active", True) \
-                            and mine is None:
-                        stats["skipped"] += 1
-                        continue  # деактивированный лот цену не меняет
                     if not coef:
                         stats["errors"] += 1
                         logger.warning(

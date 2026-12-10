@@ -26,7 +26,7 @@ def priced(price):
 
 class TestVersion(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.24")
+        self.assertEqual(__version__, "1.9.25")
 
 
 class TestChooseCompetitor(unittest.TestCase):

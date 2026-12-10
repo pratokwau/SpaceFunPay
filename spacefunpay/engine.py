@@ -630,12 +630,6 @@ class EventHandler:
         if self.blacklist_blocks(str(username), author_id, "response"):
             return True
         ai_cfg = self.config.section("ai_chat")
-        cooldown = float(ai_cfg.get("cooldown_seconds", 30) or 0)
-        if self.state.ai_cooldown_left(chat_id, cooldown) > 0:
-            logger.debug("ИИ-помощник в чате %s пропущен: кулдаун",
-                         chat_id)
-            return True
-        self.state.mark_ai_cooldown(chat_id)
         max_chars = int(ai_cfg.get("max_question_chars", 500) or 500)
         question = question[:max_chars]
         if self.ai_async:
@@ -663,8 +657,17 @@ class EventHandler:
                 logger.debug("ИИ-помощник: get_chat %s не удался",
                              chat_id, exc_info=True)
             if lot_id is None:
+                # «Откройте лот» кулдаун не съедает: открыв лот,
+                # покупатель может сразу задать вопрос ещё раз.
                 self.send_to_buyer(chat_id, NO_LOT_TEXT)
                 return
+            ai_cfg = self.config.section("ai_chat")
+            cooldown = float(ai_cfg.get("cooldown_seconds", 30) or 0)
+            if self.state.ai_cooldown_left(chat_id, cooldown) > 0:
+                logger.debug("ИИ-помощник в чате %s пропущен: кулдаун",
+                             chat_id)
+                return
+            self.state.mark_ai_cooldown(chat_id)
             fields = self.account.get_lot_fields(lot_id)
             title = (getattr(fields, "title_ru", "")
                      or getattr(fields, "title_en", "") or "")

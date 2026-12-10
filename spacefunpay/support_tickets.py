@@ -13,8 +13,11 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
+
+logger = logging.getLogger("spacefunpay.support")
 
 # Признаки проблемы в сообщениях покупателя → список 2.
 PROBLEM_MARKERS = (
@@ -150,7 +153,12 @@ def build_ticket_texts(list1: list[str], list2: list[str]) -> tuple[str, str]:
 # по эвристике в список 1 не переводится никогда, при недоступности g4f
 # работает чистая эвристика.
 
-AI_MODEL = "gpt-4o"
+# 1.9.25: gpt-4o через g4f на сервере требует Chrome/Chromium, которого
+# нет (RuntimeError при живом тесте #ai) — цепочка моделей, проверенных
+# с body-brown: gpt-4 и gemini-2.0-flash отвечают, gpt-4o последним на
+# случай, если Chrome когда-нибудь появится.
+AI_MODELS = ("gpt-4", "gemini-2.0-flash", "gpt-4o")
+AI_MODEL = AI_MODELS[0]
 AI_TIMEOUT_SECONDS = 30
 AI_ATTEMPTS = 2
 
@@ -227,11 +235,29 @@ def _parse_ai_answer(answer: Any) -> tuple[int, str] | None:
 
 
 def _g4f_create(prompt: str) -> Any:
-    """Один запрос к g4f (ленивый импорт: без g4f бот не падает)."""
+    """Запрос к g4f по цепочке моделей (ленивый импорт).
+
+    Модель упала/дала пустой ответ — пробуем следующую; все упали —
+    бросаем последнюю ошибку, вызывающий честно уходит в фолбэк.
+    """
     import g4f  # noqa: PLC0415
-    return g4f.ChatCompletion.create(
-        model=AI_MODEL,
-        messages=[{"role": "user", "content": prompt}])
+    last_error: Exception | None = None
+    for model in AI_MODELS:
+        try:
+            answer = g4f.ChatCompletion.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}])
+        except Exception as exc:  # noqa: BLE001 - провайдеры g4f падают
+            last_error = exc
+            logger.warning("g4f модель %s не ответила: %s: %s", model,
+                           type(exc).__name__, str(exc)[:200])
+            continue
+        if str(answer or "").strip():
+            return answer
+        logger.warning("g4f модель %s дала пустой ответ", model)
+    if last_error is not None:
+        raise last_error
+    return None
 
 
 def ai_classify_chat(messages: Any, seller_id: Any = None,

@@ -24,7 +24,7 @@ from spacefunpay.native_modules import (  # noqa: E402
 
 class TestCashbackMath(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.14")
+        self.assertEqual(__version__, "1.9.15")
 
     def test_cashback_whole_hundreds(self):
         self.assertEqual(cashback_amount(100), 1)
@@ -80,17 +80,22 @@ class TestCashbackGroups(DempingBase):
         self.assertFalse(self.native.cashback_applies(129))
         self.native.set_setting("price_optimizer", "cashback_mode", "with")
         self.assertTrue(self.native.cashback_applies(129))
-        # Выбор в другой группе снимает из первой.
-        self.native.toggle_cashback_game("cashback_no_games", 129)
-        self.assertEqual(self.native.cashback_group_of(129),
-                         "cashback_no_games")
-        self.assertFalse(self.native.cashback_applies(129))
-        cfg = self.native.settings("price_optimizer")
-        self.assertNotIn("129", cfg["cashback_games"])
-        # Повторный тап убирает из группы.
+        # 1.9.15: игра из одной группы в другой не выбирается.
         self.assertFalse(
             self.native.toggle_cashback_game("cashback_no_games", 129))
+        self.assertEqual(self.native.cashback_group_of(129),
+                         "cashback_games")
+        cfg = self.native.settings("price_optimizer")
+        self.assertNotIn("129", cfg["cashback_no_games"])
+        # Повторный тап убирает из группы.
+        self.assertFalse(
+            self.native.toggle_cashback_game("cashback_games", 129))
         self.assertIsNone(self.native.cashback_group_of(129))
+        # После снятия можно выбрать в другую группу.
+        self.assertTrue(
+            self.native.toggle_cashback_game("cashback_no_games", 129))
+        self.assertEqual(self.native.cashback_group_of(129),
+                         "cashback_no_games")
 
     def test_legacy_frozen_group_ignored(self):
         # 1.9.9: третьей группы нет; старый ключ в конфиге не

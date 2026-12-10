@@ -1233,19 +1233,24 @@ class NativeModules:
     def toggle_cashback_game(self, group: str, game_key: Any) -> bool:
         """Вкл/выкл игру в группе; группы взаимоисключающие.
 
-        Выбор в одной группе снимает игру из остальных. Возвращает
+        Игра, выбранная в одной группе, в другой не выбирается
+        (требование Maxim, 1.9.15): тап в другой группе ничего не
+        меняет, сначала игру надо убрать из первой. Возвращает
         True, если игра теперь в этой группе.
         """
         if group not in CASHBACK_GROUPS:
             return False
         cfg = self.settings("price_optimizer")
         key = str(game_key)
-        was = key in {str(x) for x in (cfg.get(group) or [])}
-        for name in CASHBACK_GROUPS:
-            games = [str(x) for x in (cfg.get(name) or []) if str(x) != key]
-            if name == group and not was:
-                games.append(key)
-            self.set_setting("price_optimizer", name, games)
+        current = self.cashback_group_of(key)
+        if current and current != group:
+            return False
+        was = current == group
+        games = [str(x) for x in (cfg.get(group) or [])
+                 if str(x) != key]
+        if not was:
+            games.append(key)
+        self.set_setting("price_optimizer", group, games)
         return not was
 
     def cashback_applies(self, game_key: Any) -> bool:

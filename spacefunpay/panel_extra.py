@@ -1428,10 +1428,15 @@ class PanelExtraMixin:
         native = self.native
         cfg = native.settings("price_optimizer")
         mode = native.cashback_mode()
-        available = len(self._cashback_games_list())
+        games = self._cashback_games_list()
+        available = len(games)
         rows = []
         for group, title in self.CASHBACK_GROUP_TITLES.items():
-            count = len(cfg.get(group) or [])
+            # Считаем только игры из текущего списка демпинга:
+            # устаревшие ключи (например «none» после удаления
+            # правил «Без игры») счётчик не раздувают (1.9.15).
+            count = len({str(x) for x in (cfg.get(group) or [])}
+                        & set(games))
             rows.append([(f"{title}: выбрано {count} из {available}",
                           f"nat:demp_cb_games:{group}:0")])
         rows.append([
@@ -1468,7 +1473,10 @@ class PanelExtraMixin:
         rows = []
         for cat_key, game in page_items:
             current = self.native.cashback_group_of(cat_key)
-            mark = "✅" if current == group else "⬜"
+            # Игра из другой группы заблокирована: выбрать её здесь
+            # нельзя, сначала убрать из той группы (1.9.15).
+            mark = ("✅" if current == group
+                    else "🔒" if current else "⬜")
             other = ""
             if current and current != group:
                 other = " · сейчас: " + self.CASHBACK_GROUP_TITLES[
@@ -1484,12 +1492,14 @@ class PanelExtraMixin:
             rows.append(nav)
         rows.append([("⬅️ Назад", "nat:demp_cashback")])
         cfg = self.native.settings("price_optimizer")
-        selected = len(cfg.get(group) or [])
+        selected = len({str(x) for x in (cfg.get(group) or [])}
+                       & set(games))
         self._show(
             chat_id,
             f"{self.CASHBACK_GROUP_TITLES[group]}\n\n"
             f"Выбрано {selected} из {len(items)} игр. "
-            "Тапай игру, чтобы добавить или убрать.",
+            "Тапай игру, чтобы добавить или убрать. "
+            "🔒 — игра уже в другой группе, здесь её выбрать нельзя.",
             rows, message_id)
 
     def _demp_hierarchy(self, rules: dict) -> dict:
@@ -2041,7 +2051,16 @@ class PanelExtraMixin:
                                            int(page or 0))
         elif action.startswith("demp_cb_toggle:"):
             _, group, cat_key, page = action.split(":", 3)
-            native.toggle_cashback_game(group, cat_key)
+            current = native.cashback_group_of(cat_key)
+            if current and current != group:
+                self._note(
+                    chat_id,
+                    "🔒 Игра уже выбрана в группе «"
+                    + self.CASHBACK_GROUP_TITLES[current].split(
+                        " ", 1)[1]
+                    + "». Сначала убери её там, потом выбирай здесь.")
+            else:
+                native.toggle_cashback_game(group, cat_key)
             self._show_demp_cashback_games(chat_id, group, message_id,
                                            int(page or 0))
         elif action.startswith("demp_cb_mode:"):

@@ -100,7 +100,13 @@ def _num(value: Any) -> Any:
 def lot_to_dict(lot: Any, category_id: Any = None, category_name: str = "",
                 subcategory_id: Any = None, subcategory_name: str = "",
                 source: str = "scan", now: float | None = None) -> dict[str, Any]:
-    """MyLotShortcut / лот профиля -> плоский dict для кэша."""
+    """MyLotShortcut / лот профиля -> плоский dict для кэша.
+
+    price здесь — цена покупателя (по СБП) из профиля/скана, НЕ базовая
+    цена поля «Цена». Базовая хранится отдельно в base_price и пишется
+    только из LotFields (engine.set_lot_price и т.п.); lot_to_dict её
+    не трогает, поэтому upsert из профиля её не перезаписывает (1.9.17).
+    """
     subcategory = getattr(lot, "subcategory", None)
     category = getattr(subcategory, "category", None) if subcategory else None
     if subcategory_id is None and subcategory is not None:
@@ -146,6 +152,7 @@ def lot_namespace(entry: dict[str, Any]) -> SimpleNamespace:
         title=entry.get("title") or "",
         active=bool(entry.get("active")),
         price=entry.get("price"),
+        base_price=entry.get("base_price"),
         currency=entry.get("currency") or "",
         amount=entry.get("amount"),
         subcategory=SimpleNamespace(

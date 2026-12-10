@@ -265,7 +265,7 @@ class TestLotDetailAndEdits(LotsBase):
         self.assertTrue(self.wait_for(
             lambda: "129.5" in self.text() and "Сообщение" in self.text()))
         self.assertEqual(
-            panel.engine.lots_cache.get_lot(101)["price"], 129.5)
+            panel.engine.lots_cache.get_lot(101)["base_price"], 129.5)
 
     def test_edit_text_fields_en_untouched(self):
         panel = self.panel
@@ -383,7 +383,7 @@ class TestBulk(LotsBase):
             lambda: self.account.fields[101].price == 108.9))
         self.assertTrue(self.wait_for(
             lambda: "Успешно 3" in self.text()), self.text())
-        self.assertEqual(panel.engine.lots_cache.get_lot(103)["price"],
+        self.assertEqual(panel.engine.lots_cache.get_lot(103)["base_price"],
                          493.9)
 
     def test_engine_bulk_rate_limit_retry(self):

@@ -1785,7 +1785,9 @@ class FunPayEngine:
             raise RuntimeError("FunPayAPI не отдаёт цену лота для редактирования.")
         fields.price = float(price)
         self._save_lot_fields(fields)
-        self.lots_cache.update_lot(lot_id, price=float(price))
+        # Базовая цена — отдельным полем: price в кэше это цена
+        # покупателя из профиля/скана, смешивать нельзя (1.9.17).
+        self.lots_cache.update_lot(lot_id, base_price=float(price))
 
     def set_lot_amount(self, lot_id: int, amount: int) -> None:
         fields = self.lot_fields(lot_id)
@@ -1831,7 +1833,7 @@ class FunPayEngine:
         if detail["title_ru"]:
             cache_fields["title"] = detail["title_ru"]
         if detail["price"] is not None:
-            cache_fields["price"] = detail["price"]
+            cache_fields["base_price"] = detail["price"]
         if detail["amount"] is not None:
             cache_fields["amount"] = detail["amount"]
         self.lots_cache.update_lot(lot_id, **cache_fields)
@@ -1851,7 +1853,7 @@ class FunPayEngine:
         old = getattr(fields, field)
         setattr(fields, field, value)
         self._save_lot_fields(fields)
-        cache_map = {"title_ru": "title"}
+        cache_map = {"title_ru": "title", "price": "base_price"}
         if field in ("title_ru", "price", "amount", "active"):
             self.lots_cache.update_lot(
                 lot_id, **{cache_map.get(field, field): value})
@@ -1992,7 +1994,7 @@ class FunPayEngine:
             except Exception:
                 fields.price = price  # повтор при 429 не должен удвоить %
                 raise
-            self.lots_cache.update_lot(lot_id, price=new_price)
+            self.lots_cache.update_lot(lot_id, base_price=new_price)
             return "ok"
 
         return self._bulk_lots(lot_ids, apply_one, progress,

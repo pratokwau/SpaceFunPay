@@ -74,7 +74,7 @@ class DempingBase(Base):
 
 class TestDempingLogic(DempingBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.16")
+        self.assertEqual(__version__, "1.9.17")
 
     def test_keys_or_comma_and_number_boundary(self):
         self.assertTrue(trigger_matches("300 gold | 300 золота",
@@ -207,7 +207,8 @@ class TestDempingAutomation(DempingBase):
 
     def test_build_rule_from_lot_template(self):
         rule = build_rule_from_lot(
-            {"id": 1, "title": "300 gold", "price": 234.0,
+            {"id": 1, "title": "300 gold", "price": 252.59,
+             "base_price": 234.0,
              "subcategory_id": 5},
             {"tpl_min_percent": 10, "tpl_price_step": 0.05,
              "tpl_min_rating": 4, "tpl_skip_no_rating": False,
@@ -226,7 +227,8 @@ class TestDempingAutomation(DempingBase):
         lots = [
             {"id": 111, "title": "300 gold", "price": 234.0,
              "subcategory_id": 1425},
-            {"id": 112, "title": "60 алмазов", "price": 100.0,
+            {"id": 112, "title": "60 алмазов", "price": 116.09,
+             "base_price": 100.0,
              "subcategory_id": 1425},
             {"id": 113, "title": "100 BC", "price": 50.0,
              "subcategory_id": 1425},
@@ -240,7 +242,7 @@ class TestDempingAutomation(DempingBase):
         self.assertEqual(rules["111"]["min_price"], 257.17)
         self.assertEqual(rules["112"]["triggers"],
                          "60 алмазов | 60 diamonds")
-        # Мин. цена: 100 * 1.1609 * 0.9 = 104.48.
+        # Мин. цена: цена покупателя 116.09 * 0.9 = 104.48.
         self.assertAlmostEqual(rules["112"]["min_price"], 104.48, places=2)
         # Шаблон применяется ко всем, ключи/мин не трогаются.
         self.native.set_setting("price_optimizer", "tpl_min_rating", 5)

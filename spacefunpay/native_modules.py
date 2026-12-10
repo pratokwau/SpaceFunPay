@@ -269,13 +269,19 @@ def build_rule_from_lot(lot: dict[str, Any], template: dict[str, Any],
     минус заданный в шаблоне процент, остальное — из шаблона.
     """
     title = str(lot.get("title") or "")
-    price = float(lot.get("price") or 0)
+    # price в кэше — цена покупателя; базовая отдельно в base_price,
+    # без неё выводится обратным делением на ставку (1.9.17).
+    buyer_price = float(lot.get("price") or 0)
+    base_price = float(lot.get("base_price") or 0)
+    if not base_price and buyer_price > 0 and sbp_coef:
+        base_price = buyer_price / sbp_coef
+    if not buyer_price and base_price > 0 and sbp_coef:
+        buyer_price = base_price * sbp_coef
     percent = float(template.get("tpl_min_percent") or 0)
     min_price = 0.0
     min_base_price = 0.0
-    if price > 0:
-        min_base_price = round(price * (1 - percent / 100), 2)
-        buyer_price = price * sbp_coef if sbp_coef else price
+    if buyer_price > 0:
+        min_base_price = round(base_price * (1 - percent / 100), 2)
         min_price = round(buyer_price * (1 - percent / 100), 2)
     return normalize_demping_rule({
         "active": True,
@@ -1588,8 +1594,18 @@ class NativeModules:
                 stats["checked"] += 1
                 if mine is not None:
                     current = float(getattr(mine, "price", 0) or 0) or None
-                elif coef and cached.get("price"):
-                    current = float(cached["price"]) * coef
+                elif coef and cached.get("base_price"):
+                    # Фолбэк (лот не виден в публичном списке, напр.
+                    # торговля скрыта): текущая цена покупателя =
+                    # базовая из LotFields × ставка. cached["price"]
+                    # сюда подставлять нельзя — это уже цена покупателя
+                    # из профиля, умножение давало цель×ставку и
+                    # фиктивную перезапись с ложным «Было» (1.9.17).
+                    current = float(cached["base_price"]) * coef
+                elif cached.get("price"):
+                    # Старый кэш без base_price: price из профиля/скана —
+                    # цена покупателя как есть, без умножения на ставку.
+                    current = float(cached["price"])
                 else:
                     current = None
                 competitors = []

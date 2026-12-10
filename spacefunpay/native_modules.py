@@ -31,7 +31,8 @@ from typing import Any, Callable
 
 from . import templates
 from .schedules import Scheduler
-from .support_tickets import classify_chat_with_ai, submit_support_ticket
+from .support_tickets import (build_test_ticket, classify_chat_with_ai,
+                              submit_support_ticket)
 
 logger = logging.getLogger("spacefunpay.native")
 
@@ -1318,6 +1319,35 @@ class NativeModules:
             kind="system")
         return True, (f"Тикет отправлен: список 1 — {len(list1)}, "
                       f"список 2 — {len(list2)}.")
+
+    def send_test_support_ticket(self) -> tuple[bool, str]:
+        """Тестовый тикет кнопкой из панели (1.9.22).
+
+        Реально уходит в поддержку тем же механизмом, что боевой, но
+        заказы не помечает и таймер боевого тикета не сдвигает.
+        """
+        if self.account is None or not self.config.golden_key:
+            return False, "FunPay не подключён."
+        username = str(getattr(self.account, "username", "") or "")
+        numbers, text = build_test_ticket()
+        try:
+            result = submit_support_ticket(
+                self.config.golden_key, self.config.user_agent,
+                self.config.proxy, username, [], [],
+                numbers=numbers, text=text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Тестовый тикет не отправился: %s", exc)
+            self._notify_admin(
+                "❌ <b>Тестовый тикет не отправился</b>\n"
+                f"Причина: {html.escape(str(exc))}",
+                kind="system")
+            return False, f"Тестовый тикет не отправился: {exc}"
+        logger.info("Тестовый тикет в поддержку отправлен")
+        self._notify_admin(
+            "🧪 <b>Тестовый тикет в поддержку отправлен</b>\n"
+            f"Результат: {html.escape(str(result))}",
+            kind="system")
+        return True, f"Тестовый тикет отправлен: {result}"
 
     def _due_support_ticket(self, now: float) -> None:
         cfg = self.settings("support_tickets")

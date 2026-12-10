@@ -2355,6 +2355,7 @@ class PanelExtraMixin:
                    "nat:support_ai_toggle")],
                  [("👁 Предпросмотр списков", "nat:support_preview")],
                  [("🎫 Отправить сейчас", "nat:support_send")],
+                 [("🧪 Тестовый тикет", "nat:support_test")],
                  [("⬅️ Назад", "menu:orders")]], message_id)
 
         if action == "support":
@@ -2402,6 +2403,26 @@ class PanelExtraMixin:
                     [[("✅ Да, отправить", "nat:support_send_yes")],
                      [("⬅️ Отмена", "nat:support")]], message_id)
             threading.Thread(target=_confirm, daemon=True).start()
+        elif action == "support_test":
+            self._show(
+                chat_id,
+                "🧪 <b>Отправить тестовый тикет?</b>\n\n"
+                "Тикет реально уйдёт в поддержку FunPay: номер заказа "
+                "«тест», в обоих списках слово «тест».\n\n"
+                "⚠️ Он может занять суточный лимит отправки тикетов "
+                "поддержки — боевой тикет после него может не пройти "
+                "24 часа. Таймер и заказы в боте тестовый тикет "
+                "не трогает.",
+                [[("✅ Да, отправить тест", "nat:support_test_yes")],
+                 [("⬅️ Отмена", "nat:support")]], message_id)
+        elif action == "support_test_yes":
+            self._show(chat_id, "⏳ Отправляю тестовый тикет…",
+                       [[("⬅️ Назад", "nat:support")]], message_id)
+
+            def _send_test() -> None:
+                _ok, message = native.send_test_support_ticket()
+                show(f"\n\n{_esc(message)}")
+            threading.Thread(target=_send_test, daemon=True).start()
         elif action == "support_send_yes":
             self._show(chat_id, "⏳ Отправляю тикет в поддержку…",
                        [[("⬅️ Назад", "nat:support")]], message_id)

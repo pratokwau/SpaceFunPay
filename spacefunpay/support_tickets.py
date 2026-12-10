@@ -125,6 +125,16 @@ def order_numbers_field(order_ids: list[str]) -> str:
     return ", ".join(f"#{oid}" for oid in order_ids)
 
 
+def build_test_ticket() -> tuple[str, str]:
+    """Тестовый тикет Maxim: (поле номера заказа, текст заявки)."""
+    text = (
+        "Здравствуйте.\n\n"
+        "1. Список, где покупатели забыли подтвердить заказы: тест\n\n"
+        "2. Список, где ситуации неоднозначные: тест"
+    )
+    return "тест", text
+
+
 def build_ticket_text(list1: list[str], list2: list[str]) -> str:
     """Текст заявки с двумя списками, как требует поддержка (≤10000)."""
     text = (
@@ -382,7 +392,9 @@ def pick_ticket_form(forms: list[dict[str, Any]]) -> dict[str, Any] | None:
 def submit_support_ticket(golden_key: str, user_agent: str,
                           proxy: dict[str, str] | None, username: str,
                           list1: list[str], list2: list[str],
-                          session: Any = None) -> str:
+                          session: Any = None,
+                          numbers: str | None = None,
+                          text: str | None = None) -> str:
     """Отправить тикет. Возвращает URL/описание результата.
 
     RuntimeError с причиной при любой неудаче (429, форма не та,
@@ -406,8 +418,10 @@ def submit_support_ticket(golden_key: str, user_agent: str,
     if form is None:
         raise RuntimeError("форма новой заявки на странице не найдена "
                            "(возможно, нужна повторная авторизация)")
-    numbers = order_numbers_field(list1 + list2)
-    text = build_ticket_text(list1, list2)
+    if numbers is None:
+        numbers = order_numbers_field(list1 + list2)
+    if text is None:
+        text = build_ticket_text(list1, list2)
     try:
         data = fill_support_form(form, username, numbers, text)
     except ValueError as exc:

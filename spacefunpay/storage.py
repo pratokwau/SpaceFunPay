@@ -129,6 +129,7 @@ class StateStore:
             "cooldowns": {},        # чат -> время последнего автоответа
             "low_stock_warned": {}, # правило -> остаток, о котором уже предупреждали
             "seen_reviews": [],     # ID отзывов, о которых уже уведомляли
+            "reviewed_orders": [],  # заказы, по которым отзыв уже оставлен
             "started_at": None,     # первый запуск (для аптайма/статистики)
         }
         if self.path.exists():
@@ -371,6 +372,23 @@ class StateStore:
             if str(review_id) not in seen:
                 seen.append(str(review_id))
                 del seen[:-5000]
+                self._save_locked()
+
+    def has_order_review(self, order_id: object) -> bool:
+        """Отзыв по заказу уже был (NEW_FEEDBACK/FEEDBACK_CHANGED)."""
+        if order_id in (None, ""):
+            return False
+        with self._lock:
+            return str(order_id) in self._data.get("reviewed_orders", [])
+
+    def mark_order_reviewed(self, order_id: object) -> None:
+        if order_id in (None, ""):
+            return
+        with self._lock:
+            orders = self._data.setdefault("reviewed_orders", [])
+            if str(order_id) not in orders:
+                orders.append(str(order_id))
+                del orders[:-5000]
                 self._save_locked()
 
     # --- команды продавца / сообщение после оплаты (один раз) -----------------------

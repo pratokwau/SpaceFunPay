@@ -24,7 +24,7 @@ from spacefunpay.native_modules import (  # noqa: E402
 
 class TestCashbackMath(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.37")
+        self.assertEqual(__version__, "1.9.38")
 
     def test_cashback_whole_hundreds(self):
         self.assertEqual(cashback_amount(100), 1)

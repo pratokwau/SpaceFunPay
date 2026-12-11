@@ -563,10 +563,16 @@ class EventHandler:
 
     def _send_order_message(self, chat_id: Any, text: str,
                             delay_seconds: float, what: str,
-                            order_id: Any) -> None:
+                            order_id: Any, text_factory=None) -> None:
         def send() -> None:
             try:
-                self.send_to_buyer(chat_id, text)
+                # text_factory собирает текст в момент отправки: за время
+                # задержки обстоятельства могли измениться (например,
+                # покупатель успел оставить отзыв). Пустой результат —
+                # осознанная тишина, ничего не отправляем.
+                final = text_factory() if text_factory is not None else text
+                if final:
+                    self.send_to_buyer(chat_id, final)
             except Exception:
                 logger.exception("%s по заказу %s не ушло", what, order_id)
 
@@ -887,6 +893,11 @@ class EventHandler:
         text = getattr(message, "text", "") or ""
         match = re.search(r"#([A-Za-z0-9]+)", text)
         order_id = match.group(1) if match else ""
+        if order_id:
+            # Системное сообщение само по себе значит: отзыв по заказу
+            # оставлен (или изменён). Запоминаем до get_order, чтобы при
+            # подтверждении заказа не просить отзыв второй раз.
+            self.state.mark_order_reviewed(order_id)
         review = None
         if order_id and self.account is not None:
             try:
@@ -912,6 +923,11 @@ class EventHandler:
 
     def on_review(self, review: Any) -> None:
         """Новый отзыв: уведомление, плагины, автоответ (если API позволяет)."""
+        reviewed_order_id = getattr(review, "order_id", None)
+        if reviewed_order_id:
+            # До дедупа ниже: изменённый отзыв (FEEDBACK_CHANGED) не должен
+            # слать второе уведомление, но факт отзыва по заказу важен.
+            self.state.mark_order_reviewed(reviewed_order_id)
         review_id = getattr(review, "id", None) or getattr(review, "order_id", None)
         if review_id is not None and self.state.is_review_seen(review_id):
             return
@@ -1020,8 +1036,42 @@ class EventHandler:
         except Exception:
             logger.exception("Не удалось изменить активность лота %s", rule.lot_id)
 
+    def _order_has_review(self, order: Any) -> bool:
+        """Есть ли уже отзыв по заказу.
+
+        Источники по порядку: сам объект заказа, запомненные события
+        NEW_FEEDBACK/FEEDBACK_CHANGED в state (переживают рестарт) и
+        живой get_order().review — на случай, если отзыв оставили,
+        пока бот был выключен.
+        """
+        order_id = getattr(order, "id", None)
+        if getattr(order, "review", None) is not None:
+            if order_id is not None:
+                self.state.mark_order_reviewed(order_id)
+            return True
+        if order_id is not None and self.state.has_order_review(order_id):
+            return True
+        if order_id is not None and self.account is not None:
+            get_order = getattr(self.account, "get_order", None)
+            if callable(get_order):
+                try:
+                    full = get_order(str(order_id))
+                except Exception:
+                    logger.debug("get_order для проверки отзыва %s не удался",
+                                 order_id, exc_info=True)
+                    return False
+                if full is not None and getattr(full, "review", None) is not None:
+                    self.state.mark_order_reviewed(order_id)
+                    return True
+        return False
+
     def _maybe_order_confirm_reply(self, order: Any) -> None:
-        """Ответ покупателю при подтверждении заказа (статус CLOSED), один раз."""
+        """Ответ покупателю при подтверждении заказа (статус CLOSED), один раз.
+
+        Если отзыв по заказу уже оставлен до подтверждения, просьбу об
+        отзыве не повторяем: уходит отдельный шаблон благодарности
+        order_confirm_reviewed (пустой шаблон — тишина).
+        """
         if not self.config.module_enabled("order_confirm_reply"):
             return
         order_id = getattr(order, "id", None)
@@ -1030,30 +1080,42 @@ class EventHandler:
             return
         if order_id is not None and self.state.is_order_confirmed(order_id):
             return
-        # Отдельный шаблон «спасибо + отзыв»; thank_you — только фолбэк,
-        # если order_confirm стёрли, чтобы не было дубля с автовыдачей.
-        text_template = (self.config.template("order_confirm")
-                         or self.config.template("thank_you"))
-        if not text_template:
-            return
         if self.blacklist_blocks(
                 str(getattr(order, "buyer_username", "") or ""),
                 getattr(order, "buyer_id", None), "response"):
             return
+        # Отдельный шаблон «спасибо + отзыв»; thank_you — только фолбэк,
+        # если order_confirm стёрли, чтобы не было дубля с автовыдачей.
+        # Для уже оставленного отзыва фолбэка нет: thank_you тоже просит
+        # отзыв, а пустой order_confirm_reviewed — осознанная тишина.
+        ask_template = (self.config.template("order_confirm")
+                        or self.config.template("thank_you"))
+        reviewed_template = self.config.template("order_confirm_reviewed")
+        if not ask_template and not reviewed_template:
+            return
         if order_id is not None:
             self.state.mark_order_confirmed(order_id)
+        values = {
+            "username": getattr(order, "buyer_username", "") or "",
+            "buyer_id": getattr(order, "buyer_id", "") or "",
+            "order_id": order_id or "",
+            "lot_name": order_title(order),
+            "price": getattr(order, "price", getattr(order, "sum", "")),
+            "currency": getattr(order, "currency", "") or "",
+            "seller": str(getattr(self.account, "username", "") or ""),
+        }
+
+        def build_text() -> str:
+            # Выбор шаблона — в момент отправки: за время задержки
+            # покупатель мог успеть оставить отзыв.
+            template = (reviewed_template if self._order_has_review(order)
+                        else ask_template)
+            return templates.render(template, values) if template else ""
+
         self._send_order_message(
-            chat_id, templates.render(text_template, {
-                "username": getattr(order, "buyer_username", "") or "",
-                "buyer_id": getattr(order, "buyer_id", "") or "",
-                "order_id": order_id or "",
-                "lot_name": order_title(order),
-                "price": getattr(order, "price", getattr(order, "sum", "")),
-                "currency": getattr(order, "currency", "") or "",
-                "seller": str(getattr(self.account, "username", "") or ""),
-            }),
-            self._order_message_delay("confirm_delay_minutes"),
-            "Ответ на подтверждение заказа", order_id)
+            chat_id, "", self._order_message_delay("confirm_delay_minutes"),
+            "Ответ на подтверждение заказа", order_id,
+            text_factory=build_text)
 
     def on_order_status(self, order: Any) -> None:
         self.state.record_sale(

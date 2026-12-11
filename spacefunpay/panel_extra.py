@@ -30,6 +30,7 @@ TEMPLATE_TITLES = {
     "greeting": "👋 Приветствие покупателя",
     "order_done": "✅ Заказ выполнен (команда /готово)",
     "order_confirm": "🙏 Спасибо + отзыв после подтверждения",
+    "order_confirm_reviewed": "🙏 Спасибо, если отзыв уже оставлен",
     "delivery": "🚀 Выдача товара (шаблон по умолчанию)",
     "out_of_stock": "📭 Товар закончился",
     "thank_you": "🙏 Благодарность после автовыдачи",
@@ -125,6 +126,7 @@ class PanelExtraMixin:
         "greeting": "menu:greeting",
         "order_done": "ans:commands",
         "order_confirm": "ord:confirm_reply",
+        "order_confirm_reviewed": "ord:confirm_reply",
         "delivery": "menu:delivery",
         "out_of_stock": "menu:delivery",
         "thank_you": "del:thankyou",
@@ -863,12 +865,19 @@ class PanelExtraMixin:
                 "🙏 <b>После подтверждения заказа</b>\n\n"
                 f"Состояние: {'✅ включено' if enabled else '⬜ выключено'}\n"
                 "Покупатель подтвердил заказ (или поддержка подтвердила "
-                "за него) — бот один раз пишет это сообщение.\n\n"
-                f"<b>Текст:</b>\n<code>{_esc(self.config.template('order_confirm'))}</code>",
+                "за него) — бот один раз пишет сообщение. Если отзыв по "
+                "заказу уже оставлен до подтверждения, просьба об отзыве "
+                "не повторяется: уходит второй текст (пустой — тишина).\n\n"
+                f"<b>Текст, если отзыва ещё нет:</b>\n"
+                f"<code>{_esc(self.config.template('order_confirm'))}</code>\n\n"
+                f"<b>Текст, если отзыв уже есть:</b>\n"
+                f"<code>{_esc(self.config.template('order_confirm_reviewed'))}</code>",
                 [[(f"{'✅' if enabled else '⬜'} После подтверждения",
                    "mod:order_confirm_reply")],
-                 [("✏️ Текст", "tpl:edit:order_confirm"),
-                  (f"⏰ Задержка: {self._order_delay_label('confirm_delay_minutes')}",
+                 [("✏️ Текст (отзыва нет)", "tpl:edit:order_confirm")],
+                 [("✏️ Текст (отзыв уже есть)",
+                   "tpl:edit:order_confirm_reviewed")],
+                 [(f"⏰ Задержка: {self._order_delay_label('confirm_delay_minutes')}",
                    "ord:delay:confirm_delay_minutes")],
                  [("⬅️ Назад", "menu:orders")]], message_id)
         elif action == "review_reply":

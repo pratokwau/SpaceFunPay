@@ -153,7 +153,7 @@ class Base(unittest.TestCase):
 
 class TestProcess(Base):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.43")
+        self.assertEqual(__version__, "1.9.44")
 
     def test_greeting_any_chat_cooldown_one_day_system_ignored(self):
         # Системное сообщение приветствие не триггерит.
@@ -230,6 +230,8 @@ class TestProcess(Base):
             id="UHC6YQFQ", status="PAID", chat_id=999,
             buyer_username="buyer", buyer_id=7, price=500.0,
             title="Донат", order_secrets=None)
+        # ИИ-проверка чата (1.9.44) — сценарии в test_v1944.
+        native.set_setting("confirm_reminder", "ai_check", False)
         before = time.time()
         native.on_new_order(order)
         entry = native.state["confirm_queue"]["UHC6YQFQ"]

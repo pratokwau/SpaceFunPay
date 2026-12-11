@@ -48,6 +48,8 @@ class NativeModulesTest(unittest.TestCase):
 
     def test_confirm_reminder_queue_and_send(self):
         self.native.set_setting("confirm_reminder", "enabled", True)
+        # ИИ-проверка чата (1.9.44) — сценарии в test_v1944.
+        self.native.set_setting("confirm_reminder", "ai_check", False)
         self.native.on_new_order(order())
         self.assertIn("ORD1", self.native.state["confirm_queue"])
         # Срок наступил, заказ всё ещё PAID.

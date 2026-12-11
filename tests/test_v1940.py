@@ -1,4 +1,4 @@
-"""1.9.43: кнопка «Назад» — явный стек кадров со снапшотами.
+"""1.9.40: кнопка «Назад» — явный стек кадров со снапшотами.
 
 Maxim: «пофикси кнопку назад она дико тупит и работает неправильно и
 перекидывает не в те разделы… вот прям везде ее открывай и чини».
@@ -65,7 +65,7 @@ class NavBase(PaginationBackBase):
 
 class TestExplicitStack(NavBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.43")
+        self.assertEqual(__version__, "1.9.44")
 
     def test_selection_back_does_not_loop(self):
         self.panel.show_main_menu(111, fresh=True)

@@ -96,7 +96,7 @@ class DonatovCartBase(unittest.TestCase):
 
 class TestParse(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.43")
+        self.assertEqual(__version__, "1.9.44")
 
     def test_parse_good(self):
         self.assertEqual(parse_good(PAGE),

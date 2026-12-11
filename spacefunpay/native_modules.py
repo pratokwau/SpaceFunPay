@@ -49,6 +49,9 @@ DEFAULT_NATIVE: dict[str, Any] = {
             "заказа», это займёт пару секунд 🙌🏻"
         ),
         "notify_admin": True,
+        # 1.9.44: перед напоминанием эвристика+ИИ проверяют чат —
+        # напоминаем только если чётко видно, что заказ выполнен.
+        "ai_check": True,
     },
     "review_reminder": {
         "enabled": False,          # повторы; первая просьба — order_confirm_reply
@@ -1163,6 +1166,42 @@ class NativeModules:
                          exc_info=True)
             return None
 
+    def _confirm_chat_verdict(self, order_id: str,
+                              item: dict) -> tuple[int, str, Any]:
+        """(1|2, причина, chat_id): чётко ли по чату выполнен заказ.
+
+        Тот же анализатор, что у тикетов: эвристика + ИИ g4f, ИИ
+        только подтверждает список 1 или понижает в список 2, при
+        недоступности g4f — чистая эвристика. Сомнение — список 2.
+        """
+        account = self.account
+        chat_id = item.get("chat_id")
+        buyer = str(item.get("buyer") or "")
+        if chat_id is None and account is not None:
+            try:
+                order = account.get_order(order_id)
+                chat_id = getattr(order, "chat_id", None)
+                buyer = buyer or str(
+                    getattr(order, "buyer_username", "") or "")
+            except Exception:  # noqa: BLE001
+                logger.debug("Напоминание: заказ %s не прочитался",
+                             order_id, exc_info=True)
+        messages = []
+        if chat_id is not None and account is not None:
+            try:
+                messages = list(account.get_chat_history(
+                    int(chat_id), interlocutor_username=buyer) or [])
+            except Exception:  # noqa: BLE001
+                logger.debug("Напоминание: чат заказа %s недоступен",
+                             order_id, exc_info=True)
+                messages = []
+        bucket, reason = classify_chat_with_ai(
+            messages,
+            seller_id=getattr(account, "id", None),
+            seller_name=str(getattr(account, "username", "") or ""),
+            buyer_name=buyer, ai_enabled=True, sleep=self._sleep)
+        return bucket, reason, chat_id
+
     def _due_confirm_reminders(self, now: float) -> None:
         cfg = self.settings("confirm_reminder")
         if not cfg.get("enabled"):
@@ -1182,11 +1221,46 @@ class NativeModules:
                         entry["due"] = now + 900
                         self.save_state()
                 continue
+            if status != "PAID":
+                with self._lock:
+                    self.state["confirm_queue"].pop(order_id, None)
+                    self.save_state()
+                continue  # уже подтверждён (в т.ч. поддержкой)/возвращён
+            if cfg.get("ai_check", True):
+                bucket, reason, chat_id = self._confirm_chat_verdict(
+                    order_id, item)
+                if chat_id is not None:
+                    item["chat_id"] = chat_id
+                if bucket != 1:
+                    # По чату не видно чёткого выполнения (открытая
+                    # проблема, продавец ждёт данные, ИИ не уверен):
+                    # напоминание не шлём, админу — один раз, повторная
+                    # проверка через 6 часов.
+                    notify = not item.get("ai_notified")
+                    with self._lock:
+                        entry = self.state["confirm_queue"].get(order_id)
+                        if entry is not None:
+                            entry["due"] = now + 6 * 3600
+                            entry["ai_notified"] = True
+                            if chat_id is not None:
+                                entry["chat_id"] = chat_id
+                            self.save_state()
+                    logger.info(
+                        "Напоминание по заказу %s отложено: %s",
+                        order_id, reason)
+                    if notify:
+                        self._notify_admin(
+                            f"⏸ Напоминание по заказу "
+                            f"#{html.escape(order_id)} не отправил: "
+                            f"по чату не видно, что выполнен "
+                            f"({html.escape(reason)}). Проверю ещё раз "
+                            f"через 6 часов.",
+                            funpay_chat_id=item.get("chat_id"),
+                            kind="order_status", order_id=order_id)
+                    continue
             with self._lock:
                 self.state["confirm_queue"].pop(order_id, None)
                 self.save_state()
-            if status != "PAID":
-                continue  # уже подтверждён (в т.ч. поддержкой)/возвращён
             text = templates.render(str(cfg.get("template") or ""), {
                 "username": item.get("buyer", ""),
                 "order_id": order_id,

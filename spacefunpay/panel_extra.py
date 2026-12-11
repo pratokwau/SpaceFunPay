@@ -2668,7 +2668,16 @@ class PanelExtraMixin:
                 "Если заказ к сроку не подтверждён, покупателю уйдёт "
                 "напоминание со ссылкой на заказ (один раз). После "
                 "подтверждения покупателем или поддержкой напоминание "
-                "не отправляется.\n\n"
+                "не отправляется.\n"
+                + ("Перед отправкой ИИ проверяет чат: напоминание "
+                   "уходит, только если чётко видно, что заказ "
+                   "выполнен. Если открыта проблема или ты ждёшь "
+                   "данные покупателя — не отправляет, пишет тебе и "
+                   "проверяет ещё раз через 6 часов.\n"
+                   if cfg.get("ai_check", True) else
+                   "ИИ-проверка чата выключена: напоминание уходит "
+                   "по сроку без чтения чата.\n")
+                + "\n"
                 f"<b>Текст:</b>\n<code>{_esc(cfg.get('template') or '')}</code>",
                 [[(f"{'✅' if cfg.get('enabled') else '⬜'} Напоминание",
                    "nat:confirm_toggle"),
@@ -2677,6 +2686,9 @@ class PanelExtraMixin:
                   ("24 ч", "nat:confirm_delay:24"),
                   ("48 ч", "nat:confirm_delay:48"),
                   ("⏰ Своё время", "nat:confirm_delay_custom")],
+                 [(f"{'✅' if cfg.get('ai_check', True) else '⬜'} "
+                   "🤖 ИИ-проверка перед напоминанием",
+                   "nat:confirm_ai_toggle")],
                  [(f"{'✅' if cfg.get('notify_admin') else '⬜'} "
                    "Уведомлять меня", "nat:confirm_notify")]])
         elif action == "confirm_toggle":
@@ -2684,6 +2696,9 @@ class PanelExtraMixin:
             self._callback_native("nat:confirm", chat_id, message_id, user_id)
         elif action == "confirm_notify":
             native.toggle("confirm_reminder", "notify_admin")
+            self._callback_native("nat:confirm", chat_id, message_id, user_id)
+        elif action == "confirm_ai_toggle":
+            native.toggle("confirm_reminder", "ai_check")
             self._callback_native("nat:confirm", chat_id, message_id, user_id)
         elif action == "confirm_text":
             self._pending[user_id] = {

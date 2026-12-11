@@ -28,7 +28,7 @@ from spacefunpay.lots import LotsCache, lot_to_dict  # noqa: E402
 
 class TestVersion(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
 
 class TestCachePriceSemantics(unittest.TestCase):

@@ -388,6 +388,23 @@ class EventHandler:
             logger.exception("Ошибка обработки события %s", kind)
 
     # --- заказы ----------------------------------------------------------------
+    def _note_order_chat_state(self, order: Any, status: str = "") -> None:
+        """Оплаченный заказ в чате: приветствие там больше не уместно.
+
+        Покупатель уже оплатил и прислал данные — «продавец скоро
+        подключится» выглядит глупо (жалоба Maxim 11.12). Закрытие или
+        возврат снимают отметку, приветствие снова разрешено.
+        """
+        chat_id = getattr(order, "chat_id", None)
+        if chat_id is None:
+            return
+        status = status or _enum_name(getattr(order, "status", None))
+        if status == "PAID":
+            self.state.mark_chat_paid_order(
+                chat_id, getattr(order, "id", ""))
+        elif status in ("CLOSED", "REFUNDED", "PARTIALLY_REFUNDED"):
+            self.state.clear_chat_paid_order(chat_id)
+
     def on_new_order(self, order_shortcut: Any) -> None:
         self.state.bump("orders")
         order = self._full_order(order_shortcut)
@@ -406,6 +423,7 @@ class EventHandler:
                 logger.exception("Встроенные модули упали на новом заказе")
 
         status = _enum_name(getattr(order, "status", None))
+        self._note_order_chat_state(order, status)
         title = order_title(order)
         buyer = getattr(order, "buyer_username", "") or "?"
         self.state.record_sale(
@@ -1052,6 +1070,7 @@ class EventHandler:
             except Exception:  # noqa: BLE001
                 logger.exception("Встроенные модули упали на статусе заказа")
         status = _enum_name(getattr(order, "status", None))
+        self._note_order_chat_state(order, status)
         if status == "CLOSED":
             self._maybe_order_confirm_reply(order)
         if not self.config.notification_enabled("order_status"):
@@ -1114,6 +1133,11 @@ class EventHandler:
             getattr(message, "chat_name", "") or ""
         if self.blacklist_blocks(str(username), author_id, "response"):
             return False
+        if self.state.chat_has_paid_order(chat_id):
+            # В чате уже оплаченный заказ: покупатель прислал данные
+            # для выполнения, приветствие «продавец скоро подключится»
+            # тут не к месту.
+            return False
         greeting_cfg = self.config.section("greeting")
         if not self.state.greeting_due(
                 chat_id,
@@ -1167,6 +1191,17 @@ class EventHandler:
             self._on_feedback_message(message)
             return
         if author_id == 0 or (msg_type and msg_type != "NON_SYSTEM"):
+            # Системное сообщение об оплате/закрытии заказа: даже если
+            # событие заказа потерялось, по нему видно контекст чата.
+            sys_chat = getattr(message, "chat_id", None)
+            sys_text = (getattr(message, "text", None) or "").casefold()
+            if msg_type in ("ORDER_PURCHASED", "ORDER_REOPENED") or (
+                    "оплатил" in sys_text and "заказ" in sys_text):
+                self.state.mark_chat_paid_order(sys_chat)
+            elif msg_type in ("ORDER_CONFIRMED", "ORDER_CONFIRMED_BY_ADMIN",
+                              "REFUND", "REFUND_BY_ADMIN",
+                              "PARTIAL_REFUND"):
+                self.state.clear_chat_paid_order(sys_chat)
             # Системные сообщения FunPay: обычные автоответы не срабатывают,
             # но правила с allow_system — да (например, сообщение о возврате).
             # Приветствие на системные — только если Maxim включил тумблер

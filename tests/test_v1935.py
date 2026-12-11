@@ -47,7 +47,7 @@ def stars_order(**over):
 
 class TestExtract(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def test_player_for_telegram_lot(self):
         self.assertEqual(order_tg_username(stars_order()), "some_user")

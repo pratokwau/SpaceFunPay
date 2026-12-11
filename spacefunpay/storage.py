@@ -207,6 +207,53 @@ class StateStore:
             return True
         return now - last >= cooldown_days * 86400
 
+    # --- оплаченные заказы по чатам (приветствие после оплаты не шлём) -------
+    def mark_chat_paid_order(self, chat_id: object,
+                             order_id: object = "",
+                             ts: float | None = None) -> None:
+        """В чате есть оплаченный, ещё не закрытый заказ покупателя."""
+        if chat_id is None:
+            return
+        with self._lock:
+            chats = self._data.setdefault("paid_order_chats", {})
+            chats[str(chat_id)] = {
+                "order_id": str(order_id or ""),
+                "ts": float(ts if ts is not None else time.time()),
+            }
+            if len(chats) > 5000:
+                for key in sorted(chats, key=lambda k: chats[k].get("ts", 0))[:-5000]:
+                    del chats[key]
+            self._save_locked()
+
+    def clear_chat_paid_order(self, chat_id: object) -> None:
+        """Заказ в чате закрыт/возвращён — приветствие снова можно."""
+        if chat_id is None:
+            return
+        with self._lock:
+            chats = self._data.setdefault("paid_order_chats", {})
+            if str(chat_id) in chats:
+                del chats[str(chat_id)]
+                self._save_locked()
+
+    def chat_has_paid_order(self, chat_id: object,
+                            now: float | None = None,
+                            max_age_days: float = 3) -> bool:
+        """Есть ли в чате свежий оплаченный заказ.
+
+        Страховка от зависшей записи (событие закрытия потерялось):
+        старше max_age_days запись не считается активной.
+        """
+        if chat_id is None:
+            return False
+        now = time.time() if now is None else now
+        with self._lock:
+            record = (self._data.get("paid_order_chats") or {}).get(
+                str(chat_id))
+        if not isinstance(record, dict):
+            return False
+        ts = float(record.get("ts") or 0)
+        return bool(ts) and now - ts <= max_age_days * 86400
+
     # --- счётчики --------------------------------------------------------------
     def bump(self, name: str, amount: int = 1) -> int:
         with self._lock:

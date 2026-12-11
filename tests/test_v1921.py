@@ -24,7 +24,7 @@ def fake_ai(answer):
 
 class TestAiClassify(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def test_ai_confirms_list1(self):
         create = fake_ai('{"list": 1, "reason": "молчит после выполнения"}')

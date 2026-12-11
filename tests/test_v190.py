@@ -74,7 +74,7 @@ class DempingBase(Base):
 
 class TestDempingLogic(DempingBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def test_keys_or_comma_and_number_boundary(self):
         self.assertTrue(trigger_matches("300 gold | 300 золота",
@@ -430,9 +430,10 @@ class TestHiddenOffers(Base):
             title="Донат", order_secrets=None, subcategory=None)
         self.handler.on_new_order(order)
         self.assertEqual(delivered, [])
-        # Показываются — приветствие снова работает.
+        # Показываются — приветствие снова работает (в чате без
+        # оплаченного заказа; в chat1 заказ оплачен — там тишина).
         self.handler.offers_hidden = False
-        self.handler.on_new_message(self.buyer_msg(msg_id=3))
+        self.handler.on_new_message(self.buyer_msg(msg_id=3, chat_id="chat2"))
         self.assertTrue(any("Чем могу помочь" in t
                             for _c, t in self.account.sent))
 

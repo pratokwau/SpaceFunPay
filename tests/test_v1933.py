@@ -26,7 +26,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestLotZakupNoRule(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def message(self, text):
         return SimpleNamespace(
@@ -71,13 +71,13 @@ class TestLotZakupNoRule(PaginationBackBase):
         self.assertIn("Цена закупа без кэшбека", self.last_text())
         self.panel._handle_pending(self.message("764.75"),
                                    self.panel._pending[111])
-        self.wait_text("🛒 Цена закупа: 764.75 ₽")
+        self.wait_text("🛒 Цена закупа без кэшбека: 764.75 ₽")
         rule = self.native.price_rules()["1000"]
         self.assertEqual(rule["purchase_price"], 764.75)
         self.assertEqual(rule["subcategory_id"], 1425)
         self.assertTrue(rule["triggers"])
-        self.assertIn("🏷 Цена продажи (расчёт):", self.last_text())
-        self.assertIn("🛡 Мин. цена по СБП:", self.last_text())
+        self.assertIn("🏷 Цена продажи (базовая):", self.last_text())
+        self.assertIn("🛡 Итоговый мин по СБП:", self.last_text())
 
     def test_zero_without_rule_creates_nothing(self):
         self.open_lot_without_rule()

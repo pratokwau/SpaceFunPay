@@ -161,6 +161,8 @@ class TelegramPanel(PanelExtraMixin):
         self._game_sections_page: dict[tuple[int, str], int] = {}
         self._section_lots_page: dict[tuple[int, str], int] = {}
         self._lots_sort: dict[int, str] = {}
+        self._lots_filter: dict[int, str] = {}
+        self._demp_from_lot: dict[int, str] = {}
         self._lot_return: dict[int, str] = {}
         self._lot_search: dict[int, dict[str, Any]] = {}
         self._lot_pct: dict[int, float] = {}
@@ -788,12 +790,12 @@ class TelegramPanel(PanelExtraMixin):
             [(tr(lang, "orders"), "menu:orders"),
              (tr(lang, "chatsync"), "menu:chatsync")],
             [(tr(lang, "blacklist"), "menu:blacklist"),
-             (tr(lang, "demping"), "menu:demping")],
-            [(tr(lang, "notify"), "menu:notify"), (tr(lang, "funpay"), "menu:funpay")],
-            [(tr(lang, "users"), "menu:users"),
-             (tr(lang, "update"), "menu:update")],
-            [(tr(lang, "settings"), "menu:settings"),
-             ("🏪 Donatov", "menu:donatov")],
+             (tr(lang, "notify"), "menu:notify")],
+            [(tr(lang, "funpay"), "menu:funpay"),
+             (tr(lang, "users"), "menu:users")],
+            [(tr(lang, "update"), "menu:update"),
+             (tr(lang, "settings"), "menu:settings")],
+            [("🏪 Donatov", "menu:donatov")],
         ]
 
     def show_status(self, chat_id: int,
@@ -1436,7 +1438,10 @@ class TelegramPanel(PanelExtraMixin):
         elif data == "menu:orders":
             self._show_orders(chat_id, message_id)
         elif data == "menu:demping":
-            self._callback_native("nat:price", chat_id, message_id, user_id)
+            # Отдельного раздела демпинга больше нет (1.9.36): старая
+            # кнопка из сообщения прошлой версии ведёт в объединённый
+            # раздел «Мои лоты и демпинг».
+            self._show_lots(chat_id, message_id)
         elif data == "menu:donatov":
             self._show_donatov(chat_id, message_id)
         elif data.startswith("don:"):
@@ -1952,7 +1957,7 @@ class TelegramPanel(PanelExtraMixin):
                 if not lots:
                     self._screen(
                         chat_id,
-                        "Лотов пока не нашлось. Откройте /menu → 🏷 Мои лоты — "
+                        "Лотов пока не нашлось. Откройте /menu → 🏷 Мои лоты и демпинг — "
                         "бот просканирует все игры (деактивированные лоты в "
                         "профиле FunPay не видны), затем вернитесь сюда.")
                     return
@@ -2633,7 +2638,7 @@ class TelegramPanel(PanelExtraMixin):
             self.engine.refresh_lots_cache(force=True)
             games = self.engine.cached_games()
             self._note(chat_id, f"🔄 Категорий с лотами в кэше: {len(games)}. "
-                                "Обновить список — 🏷 Мои лоты → сканировать.")
+                                "Обновить список — 🏷 Мои лоты и демпинг → сканировать.")
             self._show_raise(chat_id, message_id)
         elif action in ("check", "min"):
             self._pending[user_id] = {"action": f"raise_{action}", "data": {}}

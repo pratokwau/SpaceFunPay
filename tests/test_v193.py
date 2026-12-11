@@ -21,7 +21,7 @@ LONG_TITLE = ("🧈 200 золота [⚡️ Пополнение по назв�
 
 class TestGreetingPanel(PanelBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def test_text_button_opens_input_in_one_press(self):
         self.panel.show_main_menu(111, fresh=True)
@@ -65,8 +65,8 @@ class TestGreetingSystemMessages(PanelBase):
     def system_message(self):
         return SimpleNamespace(
             id=1, chat_id=555, chat_name="buyer1", author="FunPay",
-            author_id=0, text="Покупатель оплатил заказ",
-            type=SimpleNamespace(name="ORDER_PAID"), by_bot=False)
+            author_id=0, text="Системное сообщение FunPay",
+            type=SimpleNamespace(name="SYSTEM"), by_bot=False)
 
     def test_system_ignored_by_default(self):
         self.handler.account = self.account
@@ -111,7 +111,7 @@ if __name__ == "__main__":
 class TestBotDescriptions(unittest.TestCase):
     def test_description_spacefunpay_no_foreign_ads(self):
         from spacefunpay import MAIN_BOT_DESCRIPTION
-        self.assertIn("SpaceFunPay 1.9.35", MAIN_BOT_DESCRIPTION)
+        self.assertIn("SpaceFunPay 1.9.36", MAIN_BOT_DESCRIPTION)
         self.assertIn("github.com/pratokwau/SpaceFunPay",
                       MAIN_BOT_DESCRIPTION)
         for foreign in ("Cardinal", "sidor", "fpc_", "funpay_cardinal"):

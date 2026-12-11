@@ -25,7 +25,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestBackAfterEdit(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def message(self, text):
         return SimpleNamespace(

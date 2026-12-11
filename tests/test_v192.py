@@ -44,7 +44,7 @@ class TestDempingGeneral(DempingBase):
         ]
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def test_auto_change_reports_to_general_with_reason(self):
         self.native.save_price_rules({"111": self.rule(min_price=216.0)})
@@ -194,11 +194,12 @@ class TestDempingScreensFormatting(PanelBase):
         self.panel.show_main_menu(111, fresh=True)
         self.panel._handle_callback(self.call("menu:demping"))
         main = self.last_text()
-        self.assertIn("📉 <b>Демпинг цен</b>\n\n", main)
+        self.assertIn("🏷 <b>Мои лоты и демпинг</b>", main)
+        self.assertIn("📉 <b>Демпинг цен</b>", main)
         self.assertIn("⏱ Проверка цен: каждые 1 минуту", main)
         self.assertIn("📊 Проверка ставок СБП: каждые 1 час", main)
         self.assertIn("🔔 Уведомления:", main)
-        self.assertIn("📦 Правил: 1 · активных: 1", main)
+        self.assertIn("📦 Правил демпинга: 1 · активных: 1", main)
         # Один раздел у игры — экран выбора раздела пропущен, сразу лоты.
         self.panel._handle_callback(self.call("nat:demp_game:129:0"))
         section = self.last_text()
@@ -238,7 +239,7 @@ class TestDempingScreensFormatting(PanelBase):
         self.assertIn("📉 <b>Демпинг цен</b>", self.last_text())
         # «Мои лоты» единообразно: игра с одним разделом — сразу лоты.
         self.panel._handle_callback(self.call("menu:lots"))
-        self.assertIn("🏷 <b>Мои лоты</b>", self.last_text())
+        self.assertIn("🏷 <b>Мои лоты и демпинг</b>", self.last_text())
         self.panel._handle_callback(self.call("lot:game:129:0"))
         text = self.last_text()
         self.assertIn("Алмазы", text)
@@ -247,7 +248,7 @@ class TestDempingScreensFormatting(PanelBase):
         self.assertTrue(any("Пересканировать игру" in t for t in buttons))
         self.assertTrue(any("К играм" in t for t in buttons))
         self.panel._handle_callback(self.call("panel:back"))
-        self.assertIn("🏷 <b>Мои лоты</b>", self.last_text())
+        self.assertIn("🏷 <b>Мои лоты и демпинг</b>", self.last_text())
 
     def test_no_plugins_button_chatsync_is_built_in(self):
         self.panel.show_main_menu(111, fresh=True)

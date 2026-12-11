@@ -153,7 +153,7 @@ class Base(unittest.TestCase):
 
 class TestProcess(Base):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def test_greeting_any_chat_cooldown_one_day_system_ignored(self):
         # Системное сообщение приветствие не триггерит.
@@ -161,9 +161,16 @@ class TestProcess(Base):
             "Покупатель оплатил заказ", type_name="ORDER_PURCHASED",
             author_id=0))
         self.assertEqual(self.account.sent, [])
-        # Обычное сообщение в уже известном чате — приветствие.
+        # После оплаты заказа приветствие не шлём (1.9.36): покупатель
+        # уже прислал данные, «продавец скоро подключится» не к месту.
         self.state.mark_greeted("chat1")
         self.handler.on_new_message(self.buyer_msg(msg_id=2))
+        self.assertEqual(len(self.account.sent), 0)
+        # Заказ подтверждён — приветствие снова разрешено.
+        self.handler.on_new_message(self.buyer_msg(
+            "Покупатель подтвердил выполнение заказа",
+            type_name="ORDER_CONFIRMED", author_id=0, msg_id=20))
+        self.handler.on_new_message(self.buyer_msg(msg_id=21))
         self.assertEqual(len(self.account.sent), 1)
         self.assertIn("Чем могу помочь", self.account.sent[0][1])
         # В тот же день повторно — нет.

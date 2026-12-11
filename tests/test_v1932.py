@@ -26,7 +26,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestLotZakup(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.35")
+        self.assertEqual(__version__, "1.9.36")
 
     def message(self, text):
         return SimpleNamespace(
@@ -56,20 +56,20 @@ class TestLotZakup(PaginationBackBase):
     def test_zakup_shown_with_button(self):
         self.open_lot()
         text = self.last_text()
-        self.assertIn("🛒 Цена закупа: 100.00 ₽", text)
-        self.assertIn("🏷 Цена продажи (расчёт):", text)
-        self.assertIn("🛡 Мин. цена по СБП:", text)
+        self.assertIn("🛒 Цена закупа без кэшбека: 100.00 ₽", text)
+        self.assertIn("🏷 Цена продажи (базовая):", text)
+        self.assertIn("🛡 Итоговый мин по СБП:", text)
         screen = (self.bot.edited or self.bot.sent)[-1]
         callbacks = [data for _t, data in buttons_of(screen.markup)]
-        self.assertIn("lot:zakup:1000", callbacks)
+        self.assertIn("nat:demp_r_edit:1000:purchase_price", callbacks)
 
     def test_zakup_edit_returns_to_lot(self):
         self.open_lot()
-        self.press("lot:zakup:1000")
+        self.press("nat:demp_r_edit:1000:purchase_price")
         self.assertIn("Цена закупа без кэшбека", self.last_text())
         self.panel._handle_pending(self.message("90"),
                                    self.panel._pending[111])
-        self.wait_text("🛒 Цена закупа: 90.00 ₽")
+        self.wait_text("🛒 Цена закупа без кэшбека: 90.00 ₽")
         self.assertEqual(
             self.native.price_rules()["1000"]["purchase_price"], 90.0)
 

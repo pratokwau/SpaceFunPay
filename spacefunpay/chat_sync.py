@@ -178,6 +178,7 @@ class ChatSyncService:
         self.settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.threads: dict[str, int] = {}        # funpay chat_id -> thread_id
         self._chat_names: dict[str, str] = {}
+        self._chat_aliases: dict[str, str] = {}  # users-A-B -> числовой id чата
         self.bots: list[SyncBot] = []
         self.migrated = False
         self._lock = threading.RLock()
@@ -266,6 +267,11 @@ class ChatSyncService:
         names = self._read_json(self.data_dir / "chat_names.json", {})
         if isinstance(names, dict):
             self._chat_names = {str(k): str(v) for k, v in names.items()}
+        aliases = self._read_json(self.data_dir / "chat_aliases.json", {})
+        if isinstance(aliases, dict):
+            self._chat_aliases = {str(k): str(v) for k, v in aliases.items()
+                                  if str(v).isdigit()}
+        self._collapse_duplicate_threads()
         tokens = self._read_json(self.data_dir / "bots.json", [])
         if isinstance(tokens, list):
             self.bots = [SyncBot(token=str(t)) for t in tokens
@@ -332,6 +338,7 @@ class ChatSyncService:
         with self._lock:
             self._write_json("threads.json", self.threads)
             self._write_json("chat_names.json", self._chat_names)
+            self._write_json("chat_aliases.json", self._chat_aliases)
 
     def save_bots(self) -> None:
         with self._lock:
@@ -517,13 +524,97 @@ class ChatSyncService:
             return False
 
     # --- темы -------------------------------------------------------------------
+
+    _NODE_NAME_RE = re.compile(r"^users-\d+-\d+$")
+
+    def _canonical_chat_key(self, chat_id: Any, chat_name: str = "") -> str:
+        """Один чат — один ключ темы: числовой ID узла.
+
+        Сообщения FunPay несут числовой chat_id, а заказы — буквенный
+        node_name вида users-<продавец>-<покупатель>. Без нормализации
+        событие заказа создавало вторую тему того же покупателя.
+        """
+        key = str(chat_id)
+        if key.isdigit() or not self._NODE_NAME_RE.match(key):
+            return key
+        alias = self._chat_aliases.get(key)
+        if alias:
+            return alias
+        account = getattr(self.engine, "account", None)
+        resolved = None
+        if account is not None:
+            try:
+                chat = account.get_chat_by_node_name(key)
+                resolved = getattr(chat, "id", None)
+            except Exception:  # noqa: BLE001
+                resolved = None
+            if resolved is None and chat_name:
+                try:
+                    chat = account.get_chat_by_name(chat_name)
+                    if chat is not None and getattr(chat, "node_name", None) in (None, key):
+                        resolved = getattr(chat, "id", None)
+                except Exception:  # noqa: BLE001
+                    resolved = None
+        if resolved is None:
+            # Офлайн-резолв по известному нику: числовая тема того же
+            # покупателя уже есть — буквенный ключ ведёт в неё.
+            name = chat_name or self._chat_names.get(key, "")
+            if name:
+                for other, other_name in self._chat_names.items():
+                    if other.isdigit() and other_name == name:
+                        resolved = other
+                        break
+        if resolved is None:
+            return key
+        resolved = str(resolved)
+        self._learn_alias(key, resolved, chat_name)
+        return resolved
+
+    def _learn_alias(self, node_name: str, numeric_key: str,
+                     chat_name: str = "") -> None:
+        """Запомнить users-A-B -> числовой id и схлопнуть дубль темы."""
+        with self._lock:
+            changed = self._chat_aliases.get(node_name) != numeric_key
+            self._chat_aliases[node_name] = numeric_key
+            dup_thread = self.threads.pop(node_name, None)
+            if dup_thread is not None:
+                changed = True
+                if numeric_key not in self.threads:
+                    # Числовой темы ещё нет — буквенная становится основной.
+                    self.threads[numeric_key] = dup_thread
+                else:
+                    logger.info(
+                        "Синхронизация чатов: дубль темы чата %s (%s) "
+                        "схлопнут в тему %s", numeric_key, node_name,
+                        self.threads[numeric_key])
+            name = chat_name or self._chat_names.pop(node_name, "")
+            if name and self._chat_names.get(numeric_key) != name:
+                self._chat_names[numeric_key] = name
+                changed = True
+            if changed:
+                self.save_threads()
+
+    def _collapse_duplicate_threads(self) -> None:
+        """При загрузке: users-ключи с числовым двойником того же ника
+        убираются, остаётся тема с историей сообщений (числовая)."""
+        collapsed = 0
+        for key in list(self.threads):
+            if not self._NODE_NAME_RE.match(key):
+                continue
+            canonical = self._canonical_chat_key(key)
+            if canonical != key:
+                collapsed += 1
+        if collapsed:
+            logger.info("Синхронизация чатов: схлопнуто дублей тем: %s",
+                        collapsed)
+
     def _chat_lock(self, chat_id: Any) -> threading.RLock:
         key = str(chat_id)
         with self._lock:
             return self._chat_locks.setdefault(key, threading.RLock())
 
     def thread_for(self, funpay_chat_id: Any) -> int | None:
-        return self.threads.get(str(funpay_chat_id))
+        return self.threads.get(self._canonical_chat_key(funpay_chat_id))
 
     def funpay_chat_for_thread(self, thread_id: Any) -> str | None:
         for chat_id, tid in self.threads.items():
@@ -535,7 +626,7 @@ class ChatSyncService:
         """Тема чата: существующая или новая. None — не получилось."""
         if self.group_id is None:
             return None
-        key = str(funpay_chat_id)
+        key = self._canonical_chat_key(funpay_chat_id, chat_name)
         with self._chat_lock(key):
             existing = self.threads.get(key)
             if existing:
@@ -579,12 +670,12 @@ class ChatSyncService:
 
     def _drop_thread(self, funpay_chat_id: Any) -> None:
         with self._lock:
-            self.threads.pop(str(funpay_chat_id), None)
+            self.threads.pop(self._canonical_chat_key(funpay_chat_id), None)
             self.save_threads()
 
     def _submit(self, funpay_chat_id: Any, fn: Callable[[], None]) -> None:
         """Фоновая работа с очередью на чат: порядок внутри чата сохранён."""
-        lock = self._chat_lock(funpay_chat_id)
+        lock = self._chat_lock(self._canonical_chat_key(funpay_chat_id))
 
         def work() -> None:
             with lock:
@@ -642,6 +733,9 @@ class ChatSyncService:
                     for old in list(self._seen_messages)[:1000]:
                         self._seen_messages.pop(old, None)
         chat_name = str(getattr(message, "chat_name", "") or "")
+        node_name = str(getattr(message, "node_name", "") or "")
+        if str(chat_id).isdigit() and self._NODE_NAME_RE.match(node_name):
+            self._learn_alias(node_name, str(chat_id), chat_name)
         self._submit(chat_id, lambda: self._deliver_message(message))
         return False
 
@@ -825,7 +919,7 @@ class ChatSyncService:
         антиспамом 15 секунд: подтверждение и отзыв приходят парой,
         второй вызов статистику уже не меняет.
         """
-        key = str(chat_id)
+        key = self._canonical_chat_key(chat_id, chat_name)
         now = time.time()
         name = chat_name or self._chat_names.get(key, "")
         if not name:
@@ -965,6 +1059,7 @@ class ChatSyncService:
                     chat_id = None
         if chat_id is None:
             return
+        chat_id = self._canonical_chat_key(chat_id, buyer)
 
         def work() -> None:
             thread_id = self.ensure_thread(chat_id, buyer)
@@ -979,6 +1074,7 @@ class ChatSyncService:
         """Уведомление в тему вместо лички. True — дубль в личке не нужен."""
         if not self.ready or funpay_chat_id is None:
             return False
+        funpay_chat_id = self._canonical_chat_key(funpay_chat_id)
 
         def work() -> None:
             thread_id = self.ensure_thread(

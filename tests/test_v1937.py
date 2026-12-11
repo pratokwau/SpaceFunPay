@@ -50,7 +50,7 @@ class TestSelection(MergedBase):
         self.fail(f"нет {fragment!r}")
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.40")
+        self.assertEqual(__version__, "1.9.41")
 
     def test_select_game_then_uncheck_lot_honest_counts(self):
         self.panel.show_main_menu(111, fresh=True)

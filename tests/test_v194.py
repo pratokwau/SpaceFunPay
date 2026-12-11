@@ -31,7 +31,7 @@ class TestEmptyTemplate(PanelBase):
         self.panel._handle_pending(message, self.panel._pending[111])
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.40")
+        self.assertEqual(__version__, "1.9.41")
 
     def test_dash_clears_template_and_binds_photo_from_old(self):
         self.config.section("delivery")["rules"] = [{

@@ -714,8 +714,19 @@ class ChatSyncService:
                            "%s не отправлено, бот останавливается", key)
 
     # --- входящие из FunPay -------------------------------------------------------
-    def handle_funpay_message(self, message: Any) -> bool:
-        """Новое сообщение FunPay → в тему. True — эхо, движку пропустить."""
+    def is_echo(self, message: Any) -> bool:
+        """Своё сообщение из темы/бота: движку пропустить без эха."""
+        return bool(self.ready and self._is_echo(message))
+
+    def handle_funpay_message(self, message: Any,
+                              greeting_text: str | None = None) -> bool:
+        """Новое сообщение FunPay → в тему. True — эхо, движку пропустить.
+
+        greeting_text — приветствие, которое движок уже отправил
+        покупателю по этому сообщению: в тему уходит одно объединённое
+        сообщение «смотрит + сообщение + приветствие» с разделителями,
+        а эхо самого приветствия потом подавляется.
+        """
         if not self.ready:
             return False
         chat_id = getattr(message, "chat_id", None)
@@ -736,7 +747,10 @@ class ChatSyncService:
         node_name = str(getattr(message, "node_name", "") or "")
         if str(chat_id).isdigit() and self._NODE_NAME_RE.match(node_name):
             self._learn_alias(node_name, str(chat_id), chat_name)
-        self._submit(chat_id, lambda: self._deliver_message(message))
+        if greeting_text:
+            self._remember_sent(chat_id, greeting_text)
+        self._submit(chat_id,
+                     lambda: self._deliver_message(message, greeting_text))
         return False
 
     def _is_echo(self, message: Any) -> bool:
@@ -779,7 +793,8 @@ class ChatSyncService:
                 (time.time(), str(text or "")))
             self._recent_sent[key] = self._recent_sent[key][-20:]
 
-    def _deliver_message(self, message: Any) -> None:
+    def _deliver_message(self, message: Any,
+                         greeting_text: str | None = None) -> None:
         chat_id = getattr(message, "chat_id", None)
         chat_name = str(getattr(message, "chat_name", "") or "")
         thread_id = self.ensure_thread(chat_id, chat_name)
@@ -789,7 +804,16 @@ class ChatSyncService:
         if text is None:
             return
         viewing = self._buyer_viewing_line(message)
-        if viewing:
+        if greeting_text:
+            # Одно сообщение темы: смотрит / сообщение покупателя /
+            # приветствие, блоки разделены линией в стиле Maxim.
+            separator = "\n————————————\n"
+            greeting_block = ("🤖 <i><b>SpaceFunPay:</b></i> "
+                              + _esc(greeting_text))
+            parts = [part for part in (viewing, text, greeting_block)
+                     if part]
+            text = separator.join(parts)
+        elif viewing:
             text = viewing + "\n\n" + text
         tag = ""
         if self.settings.get("tag_admins_on_reply") and not only_self:

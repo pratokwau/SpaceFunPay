@@ -345,13 +345,6 @@ class EventHandler:
         try:
             # Нативная синхронизация чатов: сообщение в тему форума,
             # эхо своих сообщений из Telegram помечается sync_ignore.
-            native_ignore = False
-            if self.chat_sync is not None and kind == "NewMessageEvent":
-                try:
-                    native_ignore = bool(
-                        self.chat_sync.handle_funpay_message(event.message))
-                except Exception:  # noqa: BLE001 - синк не роняет движок
-                    logger.exception("Синхронизация чатов упала на сообщении")
             if self.chat_sync is not None and kind == "NewOrderEvent":
                 try:
                     self.chat_sync.handle_order(event.order)
@@ -375,9 +368,36 @@ class EventHandler:
             elif kind == "OrderStatusChangedEvent":
                 self.on_order_status(event.order)
             elif kind == "NewMessageEvent":
-                self.on_new_message(event.message,
-                                    sync_ignore=native_ignore or bool(
-                                        getattr(event, "sync_ignore", False)))
+                # Сначала обработка (приветствие уходит покупателю),
+                # потом сообщение в тему синка: если приветствие было,
+                # синк объединит «смотрит + сообщение + приветствие»
+                # в одно сообщение темы с разделителями, а эхо самого
+                # приветствия подавит.
+                native_ignore = False
+                if self.chat_sync is not None:
+                    try:
+                        native_ignore = bool(
+                            self.chat_sync.is_echo(event.message))
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "Синхронизация чатов упала на проверке эха")
+                greeting_sink: list[str] = []
+                try:
+                    self.on_new_message(
+                        event.message,
+                        sync_ignore=native_ignore or bool(
+                            getattr(event, "sync_ignore", False)),
+                        greeting_sink=greeting_sink)
+                finally:
+                    if self.chat_sync is not None:
+                        try:
+                            self.chat_sync.handle_funpay_message(
+                                event.message,
+                                greeting_text=(greeting_sink[0]
+                                               if greeting_sink else None))
+                        except Exception:  # noqa: BLE001
+                            logger.exception(
+                                "Синхронизация чатов упала на сообщении")
             elif "Review" in kind:
                 review = (getattr(event, "review", None)
                           or getattr(event, "order", None) or event)
@@ -1180,7 +1200,8 @@ class EventHandler:
         except Exception:
             logger.exception("Автоответ на системное сообщение не ушёл")
 
-    def _maybe_greeting(self, message: Any) -> bool:
+    def _maybe_greeting(self, message: Any,
+                        greeting_sink: list | None = None) -> bool:
         """Приветствие покупателю с кулдауном; True — отправлено."""
         chat_id = getattr(message, "chat_id", None)
         if chat_id is None or self.offers_hidden:
@@ -1219,16 +1240,20 @@ class EventHandler:
             "order_id": "",
             "message_text": getattr(message, "text", None) or "",
         }
+        rendered = templates.render(greeting, values)
         try:
-            self.send_to_buyer(chat_id, templates.render(greeting, values))
+            self.send_to_buyer(chat_id, rendered)
         except Exception:
             logger.exception(
                 "Не удалось отправить приветствие в чат %s", chat_id)
             return False
         self.state.mark_greeting_sent(chat_id)
+        if greeting_sink is not None:
+            greeting_sink.append(rendered)
         return True
 
-    def on_new_message(self, message: Any, sync_ignore: bool = False) -> None:
+    def on_new_message(self, message: Any, sync_ignore: bool = False,
+                       greeting_sink: list | None = None) -> None:
         # #aioff/#aion продавца и команда продавца (/готово) — до
         # пропуска своих сообщений. Работает и из Telegram-темы
         # синк-плагина (sync_ignore её не глушит).
@@ -1270,7 +1295,7 @@ class EventHandler:
             # «Отвечать на системные сообщения» (по умолчанию выкл).
             if not bool(self.config.section("greeting")
                         .get("ignore_system", True)):
-                self._maybe_greeting(message)
+                self._maybe_greeting(message, greeting_sink)
             self._maybe_system_autoresponse(message)
             return
 
@@ -1296,7 +1321,8 @@ class EventHandler:
         # и автоответчик на эту команду не срабатывают, чтобы не было дубля.
         ai_handled = self._maybe_ai_question(message, str(username),
                                              author_id)
-        greeted_now = False if ai_handled else self._maybe_greeting(message)
+        greeted_now = False if ai_handled else self._maybe_greeting(
+            message, greeting_sink)
 
         if (not ai_handled and not block_response
                 and self.config.module_enabled("auto_response")

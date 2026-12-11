@@ -19,7 +19,7 @@ from spacefunpay.config import Config  # noqa: E402
 
 class TestCashbackTwoGroups(PanelBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.27")
+        self.assertEqual(__version__, "1.9.28")
 
     def test_old_config_with_frozen_group_loads(self):
         with tempfile.TemporaryDirectory() as tmp:

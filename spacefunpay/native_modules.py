@@ -723,6 +723,10 @@ class NativeModules:
         """
         if not events:
             return
+        # Тумблер «🔔 Уведомления демпинга» (1.9.28): выключено —
+        # ни в General, ни в личку; сам демпинг цен не останавливается.
+        if not self.settings("price_optimizer").get("notify_admin", True):
+            return
         if len(events) <= 5:
             messages = [full for full, _short in events]
         else:

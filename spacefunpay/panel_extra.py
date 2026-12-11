@@ -1339,8 +1339,10 @@ class PanelExtraMixin:
             [(f"{'✅' if cfg.get('enabled') else '⬜'} Демпинг",
               "nat:price_toggle"),
              ("💱 ₽", "nat:demp_currency")],
-            [(f"⏱ Интервал: {interval_label}", "nat:demp_interval"),
-             (f"🔔 Уведомл.: {'вкл' if cfg.get('notify_admin') else 'выкл'}",
+            [(f"⏱ Интервал: {interval_label}", "nat:demp_interval")],
+            [(f"{'✅' if cfg.get('notify_admin', True) else '⬜'} "
+              f"🔔 Уведомления демпинга: "
+              f"{'вкл' if cfg.get('notify_admin', True) else 'выкл'}",
               "nat:price_notify")],
             [(f"📊 Ставки СБП: {format_spec(self._scheduler().get_spec('sbp_rates'))}",
               "nat:demp_sbp_interval"),

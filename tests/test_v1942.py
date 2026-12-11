@@ -1,4 +1,4 @@
-"""1.9.42: предварительный заказ donatov — корзина по заказу FunPay.
+"""1.9.42-1.9.43: предварительный заказ donatov — корзина по заказу FunPay.
 
 Проверено живьём в аккаунте Maxim: «Купить» на странице Stars кладёт
 товар в корзину, checkout переживает перезагрузку, заказа до оплаты
@@ -50,6 +50,16 @@ class Resp:
         self.headers = {}
         self.url = url
 
+    def json(self):
+        return {"data": [
+            {"id": 9, "name": "СБП", "fee": "0.50",
+             "meta": {"amount_min": "10", "amount_max": "100000"}},
+            {"id": 32, "name": "Картой", "fee": "1.00",
+             "meta": {"amount_min": "10", "amount_max": "100000"}},
+            {"id": 45, "name": "Крипто", "fee": "0.00", "meta": {}},
+            {"id": 0, "name": "DCoin", "fee": "0.00", "meta": {}},
+        ]}
+
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(self.status_code)
@@ -62,8 +72,11 @@ class FakeHttp:
         self.post_status = post_status
         self.profile_status = profile_status
 
-    def get(self, url, headers=None, timeout=None, allow_redirects=True):
+    def get(self, url, headers=None, timeout=None, allow_redirects=True,
+            params=None):
         self.gets.append((url, headers or {}))
+        if url.endswith("/paymethods/json"):
+            return Resp(200, "{}")
         if url.endswith("/profile/orders"):
             return Resp(self.profile_status, url=url)
         return Resp(200, PAGE, cookies={"XSRF-TOKEN": "xsrf%3Dvalue"})
@@ -83,7 +96,7 @@ class DonatovCartBase(unittest.TestCase):
 
 class TestParse(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.42")
+        self.assertEqual(__version__, "1.9.43")
 
     def test_parse_good(self):
         self.assertEqual(parse_good(PAGE),
@@ -129,6 +142,10 @@ class TestAddToCart(DonatovCartBase):
         self.assertEqual(result["price"], 79.0)
         self.assertEqual(result["checkout_url"],
                          "https://donatov.net/order/checkout")
+        # Самый дешёвый среди СБП/картой; крипто и DCoin 0% не берём.
+        self.assertEqual(result["paymethod"]["name"], "СБП")
+        self.assertEqual(result["paymethod"]["fee"], 0.5)
+        self.assertEqual(result["paymethod"]["total"], 79.4)
         self.assertEqual(len(http.posts), 1)
         url, body, headers = http.posts[0]
         self.assertEqual(url, "https://donatov.net/order/create-cart")
@@ -162,6 +179,23 @@ class TestAddToCart(DonatovCartBase):
         self.assertEqual(http.posts, [])
 
 
+class TestChoosePaymethod(DonatovCartBase):
+    def test_sbp_zero_wins_and_limits(self):
+        http = FakeHttp()
+        pay = self.donatov.choose_paymethod(333, 79.0, COOKIE, http)
+        self.assertEqual(pay["name"], "СБП")
+        # Сумма ниже amount_min всех СБП/карты — честно None.
+        self.assertIsNone(
+            self.donatov.choose_paymethod(333, 5.0, COOKIE, http))
+
+    def test_unreadable_methods_none(self):
+        class Boom:
+            def get(self, *a, **kw):
+                raise RuntimeError("net")
+        self.assertIsNone(
+            self.donatov.choose_paymethod(333, 79.0, COOKIE, Boom()))
+
+
 class TestOrderFlow(PanelBase):
     def setUp(self):
         super().setUp()
@@ -181,7 +215,9 @@ class TestOrderFlow(PanelBase):
             lambda binding, username, amount=1: calls.append(
                 (username, amount)) or {
                     "pack_name": "50 Звезд ⭐", "price": 79.0,
-                    "checkout_url": "https://donatov.net/order/checkout"})
+                    "checkout_url": "https://donatov.net/order/checkout",
+                    "paymethod": {"name": "СБП", "fee": 0.5,
+                                  "total": 79.4}})
         # Синхронно вместо потока — детерминированный тест.
         self.native._donatov_cart_work(
             "STARS9", self.native._donatov_binding_for_order(self.order),
@@ -191,6 +227,7 @@ class TestOrderFlow(PanelBase):
         self.assertIn("корзина готова", text)
         self.assertIn("@some_user", text)
         self.assertIn("79 ₽", text)
+        self.assertIn("СБП (0.5% комиссия), итого 79.4 ₽", text)
         self.assertEqual(kw.get("kind"), "donatov_cart")
         self.assertEqual(kw.get("funpay_chat_id"), 555)
         # Повторное событие того же заказа — без второй корзины.

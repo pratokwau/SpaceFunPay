@@ -34,7 +34,7 @@ class TestConfirmAfterReview(Base):
         self.config.section("modules")["order_confirm_reply"] = True
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.42")
+        self.assertEqual(__version__, "1.9.43")
 
     def test_review_before_confirm_thanks_without_asking(self):
         # Сценарий со скриншота: отзыв 22:34, подтверждение 22:41.

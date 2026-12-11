@@ -27,6 +27,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import unquote
 from typing import Any, Callable
 
@@ -378,7 +379,7 @@ class Donatov:
                 self.save(bindings)
         return stats
 
-    # --- аккаунт и предварительный заказ (корзина, 1.9.42) -----------------
+    # --- аккаунт и предварительный заказ (корзина, 1.9.43) -----------------
     # Maxim входит в donatov без пароля (magic-link/Google/TG/VK), поэтому
     # бот работает под его живой сессией: кука donat хранится отдельно
     # (storage/donatov_session.json, права 600), в логи/панель не попадает.
@@ -451,6 +452,63 @@ class Donatov:
             return False
         return "/login" not in str(getattr(response, "url", "") or "")
 
+    def choose_paymethod(self, good_id: Any, amount_rub: float,
+                         cookie: str, http: Any) -> dict[str, Any] | None:
+        """Самый дешёвый способ оплаты среди СБП и картой.
+
+        Способы и комиссии отдаёт GET /paymethods/json?good_id=...
+        (id, name, fee %, meta.amount_min/max). Крипто/CryptoBot/
+        DCoin/SberPay/ЕРИП не выбираем — только СБП и «Картой», как
+        просил Maxim. Выбор на сайте клиентский (localStorage его
+        браузера), серверно отметить плитку нельзя — бот называет
+        способ в уведомлении, Maxim жмёт его сам. None — прочитать
+        способы не удалось.
+        """
+        try:
+            response = http.get(
+                f"{BASE_URL}/paymethods/json",
+                params={"good_id": good_id},
+                headers=self._headers(cookie, {
+                    "X-Requested-With": "XMLHttpRequest"}),
+                timeout=20)
+            methods = response.json().get("data") or []
+        except Exception:  # noqa: BLE001
+            logger.warning("Donatov: способы оплаты не прочитались")
+            return None
+        best = None
+        for method in methods:
+            if not isinstance(method, dict):
+                continue
+            name = str(method.get("name") or "")
+            lowered = name.casefold()
+            is_sbp = "сбп" in lowered
+            if not is_sbp and "карт" not in lowered:
+                continue
+            try:
+                fee = float(method.get("fee"))
+            except (TypeError, ValueError):
+                continue
+            meta = method.get("meta") or {}
+            try:
+                if meta.get("amount_min") is not None and \
+                        amount_rub < float(meta["amount_min"]):
+                    continue
+                if meta.get("amount_max") is not None and \
+                        amount_rub > float(meta["amount_max"]):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            key = (fee, 0 if is_sbp else 1)
+            if best is None or key < best[0]:
+                best = (key, {"id": method.get("id"), "name": name,
+                              "fee": fee,
+                              "total": float(
+                                  (Decimal(str(amount_rub))
+                                   * (1 + Decimal(str(fee)) / 100))
+                                  .quantize(Decimal("0.01"),
+                                            rounding=ROUND_HALF_UP))})
+        return best[1] if best else None
+
     def add_to_cart(self, binding: dict[str, Any], username: str,
                     amount: int = 1, http: Any = None) -> dict[str, Any]:
         """Положить пакет привязанного лота в корзину аккаунта Maxim.
@@ -516,6 +574,8 @@ class Donatov:
         if response.status_code >= 400:
             raise DonatovCartError(
                 f"donatov ответил {response.status_code} на корзину")
-        return {"pack_name": pack["name"],
-                "price": round(float(pack["price"]) * count, 2),
-                "checkout_url": CHECKOUT_URL}
+        price = round(float(pack["price"]) * count, 2)
+        return {"pack_name": pack["name"], "price": price,
+                "checkout_url": CHECKOUT_URL,
+                "paymethod": self.choose_paymethod(
+                    good["id"], price, cookie, session)}

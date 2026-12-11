@@ -83,7 +83,7 @@ DEFAULT_NATIVE: dict[str, Any] = {
     # Donatov (1.9.35): поставщик части товаров (Telegram Stars и т.п.),
     # цены сверяются по расписанию, закуп правила обновляется сам.
     "donatov": {"interval_minutes": 60, "threshold": 1,
-                        "cart_enabled": True},  # корзина по заказу (1.9.42)
+                        "cart_enabled": True},  # корзина по заказу (1.9.43)
     "price_optimizer": {
         "enabled": False,
         "mode": "notify",          # notify | auto (auto — менять цены)
@@ -922,10 +922,20 @@ class NativeModules:
                 f"{html.escape(label)} на @{html.escape(username)} — "
                 f"{CHECKOUT_URL}")
         else:
+            pay = result.get("paymethod")
+            if pay:
+                pay_line = (
+                    f"💳 Самый дешёвый способ: {html.escape(pay['name'])} "
+                    f"({pay['fee']:g}% комиссия), итого "
+                    f"{pay['total']:g} ₽ — выбери эту плитку на checkout.\n")
+            else:
+                pay_line = ("💳 Способы оплаты прочитать не удалось — "
+                            "выбери самый дешёвый СБП/картой сам.\n")
             status, text = "done", (
                 f"🛒 <b>Donatov</b>: корзина готова — "
                 f"{html.escape(result['pack_name'])} на "
                 f"@{html.escape(username)}, {result['price']:g} ₽.\n"
+                f"{pay_line}"
                 f"Оплати сам: {result['checkout_url']}")
         with self._lock:
             self.state.setdefault("donatov_cart_orders", {})[order_id] = {

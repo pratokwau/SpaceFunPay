@@ -1,4 +1,4 @@
-"""1.9.42: создание правила с экрана лота — с подтверждением ключей.
+"""1.9.43: создание правила с экрана лота — с подтверждением ключей.
 
 Maxim: лот «Любой донат с магазина - цена за 1 руб» — бот писал
 «задай закуп, правило создастся само», но правилу нужны ключевые
@@ -28,7 +28,7 @@ from spacefunpay.native_modules import suggest_triggers  # noqa: E402
 
 class TestSuggestTriggers(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.42")
+        self.assertEqual(__version__, "1.9.43")
 
     def test_generic_title_unreliable(self):
         triggers, reliable = suggest_triggers(

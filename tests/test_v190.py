@@ -74,7 +74,7 @@ class DempingBase(Base):
 
 class TestDempingLogic(DempingBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.38")
+        self.assertEqual(__version__, "1.9.39")
 
     def test_keys_or_comma_and_number_boundary(self):
         self.assertTrue(trigger_matches("300 gold | 300 золота",

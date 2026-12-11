@@ -27,7 +27,7 @@ NODE = "users-777-999"
 
 class DuplicateTopicTest(ChatSyncBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.38")
+        self.assertEqual(__version__, "1.9.39")
 
     def test_order_event_reuses_numeric_topic(self):
         thread = self.sync.ensure_thread(42, "Buyer")

@@ -26,7 +26,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestLotZakupNoRule(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.38")
+        self.assertEqual(__version__, "1.9.39")
 
     def message(self, text):
         return SimpleNamespace(
@@ -71,6 +71,13 @@ class TestLotZakupNoRule(PaginationBackBase):
         self.assertIn("Цена закупа без кэшбека", self.last_text())
         self.panel._handle_pending(self.message("764.75"),
                                    self.panel._pending[111])
+        # 1.9.39: сначала подтверждение ключевых слов, не создание.
+        self.assertIn("Создать правило демпинга?", self.last_text())
+        self.assertNotIn("1000", self.native.price_rules())
+        self.press("lot:rulekeys:1000")
+        self.panel._handle_pending(self.message("565 алмазов"),
+                                   self.panel._pending[111])
+        self.press("lot:rulecreate:1000")
         self.wait_text("🛒 Цена закупа без кэшбека: 764.75 ₽")
         rule = self.native.price_rules()["1000"]
         self.assertEqual(rule["purchase_price"], 764.75)

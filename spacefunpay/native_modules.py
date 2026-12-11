@@ -272,6 +272,58 @@ def auto_triggers(title: str, description: str = "") -> str:
 
 
 
+# Слова, которые не называют товар: автоподсказка из них цепляется
+# за чужие лоты («любой донат, цена за 1 руб» -> «1 руб»).
+_GENERIC_TRIGGER_WORDS = {
+    "руб", "рублей", "рубля", "р", "донат", "доната", "любой",
+    "любая", "цена", "цены", "шт", "штук", "магазин", "магазина",
+    "товар", "товара", "услуга", "услуги", "прочее", "другое",
+    "дней", "дня", "день", "уровней", "уровня", "уровень",
+}
+_KNOWN_PRODUCT_WORDS = {
+    "pass", "premium", "премиум", "пропуск", "подписка", "скин",
+    "аккаунт", "ключ", "код", "сертификат", "звёзд", "звезд",
+    "stars", "nitro", "boost", "буст",
+}
+
+
+def suggest_triggers(title: str,
+                     subcategory: str = "") -> tuple[str, bool]:
+    """Предложение ключевых слов и можно ли ему доверять.
+
+    Надёжно: номинал с известной валютой («300 gold»), номинал с
+    конкретным товаром («86 примогемов») или известное название
+    товара без номинала («Сумеречный пропуск», «Gold Pass»).
+    Название без номинала и товара («Любой донат с магазина — цена
+    за 1 руб») даёт пустую подсказку и False: ключи задаёт человек,
+    иначе демпинг будет цепляться за чужие лоты.
+    """
+    # Только название: раздел нельзя склеивать с числом из названия
+    # («Лот 00» + раздел «Алмазы» — не «00 алмазов»).
+    text = str(title or "").strip()
+    low = text.casefold()
+    for amount, word in re.findall(
+            r"(\d[\d\s]{0,9}?)\s*([A-Za-zА-Яа-яЁё][\w\-]*)", text):
+        if word.casefold() in _CURRENCY_SYNONYMS:
+            return auto_triggers(title), True
+    words = {w.casefold() for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9\-]+", low)}
+    if words & _KNOWN_PRODUCT_WORDS:
+        core = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9\-]+", title or "")
+                if w.casefold() not in _STOPWORDS
+                and w.casefold() not in _GENERIC_TRIGGER_WORDS]
+        if core:
+            return " ".join(core[:4]), True
+    match = re.search(r"(\d[\d\s]{0,9}?)\s*([A-Za-zА-Яа-яЁё][\w\-]*)",
+                      text)
+    if match:
+        word = match.group(2).casefold()
+        if word not in _GENERIC_TRIGGER_WORDS and word not in _STOPWORDS:
+            return auto_triggers(title), True
+        # Номинал есть, но товар не назван («1 руб»): дальше по
+        # названию товара тоже нет, если нет известного слова ниже.
+    return "", False
+
+
 def build_rule_from_lot(lot: dict[str, Any], template: dict[str, Any],
                         sbp_coef: float | None = None) -> dict[str, Any]:
     """Правило демпинга из лота и общего шаблона, без ручного ввода.

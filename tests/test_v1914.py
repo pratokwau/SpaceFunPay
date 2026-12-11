@@ -123,7 +123,7 @@ class PaginationBackBase(PanelBase):
 
 class TestPaginationBack(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.38")
+        self.assertEqual(__version__, "1.9.39")
 
     def test_my_lots_section_pages(self):
         self.scenario(

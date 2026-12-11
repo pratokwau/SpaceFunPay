@@ -39,7 +39,7 @@ def page_with_price(price: str) -> str:
 
 class TestParse(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.38")
+        self.assertEqual(__version__, "1.9.39")
 
     def test_parse_packs_from_embedded_json(self):
         packs = parse_packs(PAGE)

@@ -1894,11 +1894,14 @@ class PanelExtraMixin:
                 money_lines.append(
                     f"👀 Конкурент был: {float(last['competitor']):.2f} ₽")
         lines = (["", f"📉 <b>Демпинг лота #{_esc(lot_id)}</b>"]
-                 + info_lines[1:] + money_lines
+                 + info_lines[1:]
+                 + [f"🔑 Ключевые слова: "
+                    f"{_esc(str(rule.get('triggers') or '— не заданы'))}"]
+                 + money_lines
                  + ["", "Вводи только цену закупа — цену продажи и пол "
                     "по СБП бот посчитает сам."])
         rows = [
-            [(f"🔍 Ключи: {clip_label(str(rule.get('triggers') or '—'), 34)}",
+            [(f"🔑 Ключевые слова: {clip_label(str(rule.get('triggers') or '—'), 34)}",
               f"nat:demp_r_edit:{lot_id}:triggers")],
             [(f"🆔 ID: {lot_id}", f"nat:demp_r_edit:{lot_id}:offer_id"),
              (f"{'🟢 Активно' if rule.get('active', True) else '🔴 Выключено'}",
@@ -3246,17 +3249,29 @@ class PanelExtraMixin:
                 else:
                     if field == "purchase_price" and value > 0 \
                             and lot_id not in native.price_rules():
-                        # Закуп с экрана лота без правила: правило
-                        # создаётся как при массовом добавлении —
-                        # ключи из названия, остальное из шаблона.
+                        # Закуп с экрана лота без правила (1.9.39):
+                        # правило не создаём молча — сначала экран
+                        # подтверждения с ключевыми словами, иначе
+                        # автоподсказка из названия вроде «любой
+                        # донат за 1 руб» зацепит чужие лоты.
+                        from .native_modules import suggest_triggers
                         cached = {}
                         try:
                             cached = self.engine.lots_cache.get_lot(
                                 lot_id) or {}
                         except Exception:  # noqa: BLE001
                             cached = {}
-                        native.mass_add_rules(
-                            [dict(cached, id=lot_id)])
+                        triggers, _reliable = suggest_triggers(
+                            str(cached.get("title") or ""),
+                            str(cached.get("subcategory_name") or ""))
+                        self._pending[user_id] = {
+                            "action": "demp_create_confirm",
+                            "data": {"lot_id": lot_id,
+                                     "purchase_price": value,
+                                     "triggers": triggers,
+                                     "manual": False}}
+                        self._show_demp_create_confirm(chat_id, user_id)
+                        return True
                     if not (field == "purchase_price" and not value
                             and lot_id not in native.price_rules()):
                         native.update_price_rule(lot_id, **{field: value})
@@ -3266,6 +3281,20 @@ class PanelExtraMixin:
                 self._show_lot(chat_id, lot_id)
             else:
                 self._show_demp_rule(chat_id, lot_id)
+            return True
+        if action == "demp_create_keys":
+            alternatives = [a.strip() for a in text.split("|")
+                            if a.strip()]
+            if not alternatives:
+                self._screen(chat_id, "Пустые ключевые слова. Пришли "
+                                      "слова через «|», например "
+                                      "<code>300 gold | 300 золота"
+                                      "</code>. Ещё раз или /cancel.")
+                return True
+            self._pending[user_id] = {
+                "action": "demp_create_confirm",
+                "data": dict(data, triggers=text, manual=True)}
+            self._show_demp_create_confirm(chat_id, user_id)
             return True
         if action == "del_photo_number":
             match = re.fullmatch(r"(?:\$?photo=?)?(\d+)",
@@ -4194,7 +4223,8 @@ class PanelExtraMixin:
         return (["", "📉 <b>Демпинг:</b>",
                  "🛒 Цена закупа: не задана",
                  "Правила демпинга пока нет — задай закуп "
-                 "кнопкой ниже, правило создастся само."],
+                 "кнопкой ниже, затем подтверди ключевые слова "
+                 "правила."],
                 [[("🛒 Цена закупа: не задана", f"lot:zakup:{lot_id}")]])
 
     # Совместимость со старым именем/тестами.
@@ -4202,6 +4232,93 @@ class PanelExtraMixin:
         lines, rows = self._lot_demping_block(lot_id, cached)
         button = rows[0][0] if rows and rows[0] else None
         return lines, button
+
+    def _show_demp_create_confirm(self, chat_id: int, user_id: int,
+                                  message_id: int | None = None) -> None:
+        """Подтверждение создания правила с экрана лота (1.9.39).
+
+        Закуп уже введён, правило ещё не создано: показываем закуп и
+        предложенные ключевые слова. Пустые/ненадёжные ключи создать
+        правило не дают — сначала ручной ввод.
+        """
+        pending = self._pending.get(user_id) or {}
+        data = pending.get("data") or {}
+        lot_id = str(data.get("lot_id") or "")
+        purchase = float(data.get("purchase_price") or 0)
+        triggers = str(data.get("triggers") or "").strip()
+        cached = self._find_lot(chat_id, lot_id) or {}
+        title = str(cached.get("title") or f"Лот {lot_id}")
+        lines = [
+            "📉 <b>Создать правило демпинга?</b>",
+            "",
+            f"🏷 {_esc(title)}",
+            f"🛒 Цена закупа: {purchase:.2f} ₽",
+        ]
+        rows = []
+        if triggers:
+            source = ("заданы вручную" if data.get("manual")
+                      else "предложены из названия лота")
+            lines += [
+                f"🔑 Ключевые слова ({source}):",
+                f"<code>{_esc(triggers)}</code>",
+                "",
+                "По этим словам бот ищет конкурентов в разделе: "
+                "«|» — альтернативы, запятая — обязательные части. "
+                "Проверь, что слова цепляют именно этот товар, а не "
+                "чужие лоты.",
+            ]
+            rows.append([("✅ Создать правило",
+                          f"lot:rulecreate:{lot_id}")])
+            rows.append([("🔑 Изменить ключевые слова",
+                          f"lot:rulekeys:{lot_id}")])
+        else:
+            lines += [
+                "⚠️ В названии лота нет номинала или товара, из "
+                "которых можно собрать ключевые слова, — автоподсказка "
+                "получилась бы мусором и демпинг цеплялся бы за чужие "
+                "лоты.",
+                "",
+                "🔑 Задай ключевые слова вручную кнопкой ниже: по ним "
+                "бот ищет конкурентов в разделе. «|» — альтернативы, "
+                "запятая — обязательные части, например "
+                "<code>300 gold | 300 золота</code>.",
+            ]
+            rows.append([("🔑 Задать ключевые слова",
+                          f"lot:rulekeys:{lot_id}")])
+        rows.append([("⬅️ Отмена", f"lot:info:{lot_id}")])
+        self._panel_screen[chat_id] = f"lot:ruleconfirm:{lot_id}"
+        self._show(chat_id, "\n".join(lines), rows, message_id,
+                   screen_id=f"lot:ruleconfirm:{lot_id}")
+
+    def _create_demp_rule_from_lot(self, chat_id: int, user_id: int,
+                                   lot_id: str,
+                                   message_id: int | None = None) -> None:
+        pending = self._pending.get(user_id) or {}
+        data = pending.get("data") or {}
+        triggers = str(data.get("triggers") or "").strip()
+        purchase = float(data.get("purchase_price") or 0)
+        if pending.get("action") != "demp_create_confirm" \
+                or str(data.get("lot_id")) != str(lot_id) \
+                or not triggers or purchase <= 0:
+            self._note(chat_id, "ℹ️ Подтверждение устарело или "
+                                "ключевые слова пусты — начни с ввода "
+                                "закупа заново.")
+            self._pending.pop(user_id, None)
+            self._show_lot(chat_id, lot_id, message_id)
+            return
+        self._pending.pop(user_id, None)
+        native = self.native
+        if str(lot_id) not in native.price_rules():
+            cached = {}
+            try:
+                cached = self.engine.lots_cache.get_lot(lot_id) or {}
+            except Exception:  # noqa: BLE001
+                cached = {}
+            native.mass_add_rules([dict(cached, id=lot_id)])
+        native.update_price_rule(lot_id, triggers=triggers,
+                                 purchase_price=purchase)
+        self._note(chat_id, "✅ Правило демпинга создано.")
+        self._show_lot(chat_id, lot_id, message_id)
 
     def _show_lot(self, chat_id: int, lot_id: str,
                   message_id: int | None = None,
@@ -4996,7 +5113,39 @@ class PanelExtraMixin:
                 "и игра позволяют), добавит комиссию на вывод, мин. "
                 "прибыль и ставку СБП — и поставит пол цены. "
                 "0 — убрать. /cancel — отмена.")
+        elif action == "rulecreate":
+            self._create_demp_rule_from_lot(chat_id, user_id, arg,
+                                            message_id)
+        elif action == "rulekeys":
+            pending = self._pending.get(user_id) or {}
+            data = pending.get("data") or {}
+            if pending.get("action") != "demp_create_confirm" \
+                    or str(data.get("lot_id")) != arg:
+                self._note(chat_id, "ℹ️ Подтверждение устарело, "
+                                    "начни с ввода закупа заново.")
+                self._show_lot(chat_id, arg, message_id)
+                return
+            self._pending[user_id] = {
+                "action": "demp_create_keys", "data": data}
+            current = str(data.get("triggers") or "")
+            self._panel_screen[chat_id] = f"lot:rulekeys:{arg}"
+            self._screen(
+                chat_id,
+                "🔑 <b>Ключевые слова правила</b>\n"
+                + (f"Сейчас: <code>{_esc(current)}</code>\n\n"
+                   if current else "\n")
+                + "Пришли слова, по которым бот ищет конкурентов в "
+                "разделе: «|» — альтернативы, запятая внутри — "
+                "обязательные части. Например "
+                "<code>300 gold | 300 золота</code> или "
+                "<code>100 золота, пополнение по id</code>. "
+                "/cancel — отмена.")
         elif action == "info":
+            # Отмена создания правила с экрана подтверждения.
+            pending = self._pending.get(user_id) or {}
+            if pending.get("action") in ("demp_create_confirm",
+                                         "demp_create_keys"):
+                self._pending.pop(user_id, None)
             self._show_lot(chat_id, arg, message_id)
         elif action == "desc":
             self._show_lot(chat_id, arg, message_id,

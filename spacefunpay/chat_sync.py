@@ -77,6 +77,16 @@ SETTING_TITLES = {
 }
 
 TOPIC_COMMANDS = ("watch", "history", "full_history", "link")
+
+# Системные сообщения FunPay о заказе/отзыве: после них счётчики
+# «оплачено|закрыто|возвраты» и иконка темы обновляются сразу, без
+# обычного 6-часового троттлинга (иначе тема часами висит «1|0|0»
+# после подтверждения заказа покупателем).
+ORDER_SYSTEM_TYPES = frozenset({
+    "ORDER_PURCHASED", "ORDER_CONFIRMED", "ORDER_REOPENED",
+    "ORDER_CONFIRMED_BY_ADMIN", "REFUND", "REFUND_BY_ADMIN",
+    "PARTIAL_REFUND", "NEW_FEEDBACK", "FEEDBACK_CHANGED",
+})
 GROUP_COMMANDS = ("setup_sync_chat", "delete_sync_chat", "sync_chats")
 
 _TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
@@ -185,6 +195,10 @@ class ChatSyncService:
         self._recent_sent: dict[str, list[tuple[float, str]]] = {}
         self._viewing_at: dict[str, float] = {}
         self._topic_stats_at: dict[str, float] = {}
+        self._topic_force_at: dict[str, float] = {}
+        self._topic_retry_pending: set[str] = set()
+        self._topic_force_retry_delay = 20
+        self._topic_stats_retry_delay = 90
         self._topic_titles: dict[str, str] = {}
         self._sync_running = False
         self._sync_stop = threading.Event()
@@ -705,7 +719,10 @@ class ChatSyncService:
                            "в тему (%s)", chat_id, type(exc).__name__)
             return
         if self.settings.get("edit_topic"):
-            self._maybe_update_topic(chat_id, chat_name, thread_id)
+            force = (_enum_name(getattr(message, "type", None))
+                     in ORDER_SYSTEM_TYPES)
+            self._maybe_update_topic(chat_id, chat_name, thread_id,
+                                     force=force)
 
     def _format_message(self, message: Any) -> tuple[str | None, bool]:
         """Текст сообщения для темы и флаг «только свои». None — пропустить."""
@@ -800,20 +817,69 @@ class ChatSyncService:
         return ""
 
     def _maybe_update_topic(self, chat_id: Any, chat_name: str,
-                            thread_id: int) -> None:
-        """Название/иконка темы по статистике покупателя, с троттлингом."""
+                            thread_id: int, force: bool = False) -> None:
+        """Название/иконка темы по статистике покупателя, с троттлингом.
+
+        Обычные сообщения — не чаще раза в 6 часов на чат (get_sales
+        дорогой и ловит 429). События заказа (force) — сразу, с
+        антиспамом 15 секунд: подтверждение и отзыв приходят парой,
+        второй вызов статистику уже не меняет.
+        """
         key = str(chat_id)
         now = time.time()
-        if now - self._topic_stats_at.get(key, 0) < 6 * 3600:
-            return
-        self._topic_stats_at[key] = now
         name = chat_name or self._chat_names.get(key, "")
         if not name:
             return
-        self._pool.submit(self._update_topic_stats, key, name, thread_id)
+        if force:
+            # Отдельный антиспам: подтверждение сразу после покупки
+            # не должно резаться недавним обычным обновлением. Если
+            # антиспам всё же сработал — обновление не теряется, а
+            # повторяется через _topic_force_retry_delay секунд.
+            if now - self._topic_force_at.get(key, 0) < 15:
+                self._schedule_topic_retry(
+                    key, name, thread_id,
+                    delay=self._topic_force_retry_delay)
+                return
+        elif now - self._topic_stats_at.get(key, 0) < 6 * 3600:
+            return
+        self._topic_stats_at[key] = now
+        if force:
+            self._topic_force_at[key] = now
+        self._pool.submit(self._update_topic_stats, key, name, thread_id,
+                          force)
+
+    def _schedule_topic_retry(self, chat_id: str, chat_name: str,
+                              thread_id: int,
+                              delay: float | None = None) -> None:
+        """Повторная проверка темы через delay секунд (один раз).
+
+        Нужна, если get_sales в момент подтверждения ещё отдаёт
+        старый статус, словил 429 или сработал антиспам force:
+        без повтора тема осталась бы со старыми счётчиками до
+        следующего 6-часового окна.
+        """
+        if chat_id in self._topic_retry_pending:
+            return
+        self._topic_retry_pending.add(chat_id)
+        if delay is None:
+            delay = self._topic_stats_retry_delay
+
+        def retry() -> None:
+            self._topic_retry_pending.discard(chat_id)
+            self._topic_stats_at[chat_id] = time.time()
+            self._topic_force_at[chat_id] = time.time()
+            try:
+                self._pool.submit(self._update_topic_stats, chat_id,
+                                  chat_name, thread_id, True, True)
+            except RuntimeError:  # пул закрыт при остановке
+                pass
+        timer = threading.Timer(delay, retry)
+        timer.daemon = True
+        timer.start()
 
     def _update_topic_stats(self, chat_id: str, chat_name: str,
-                            thread_id: int) -> None:
+                            thread_id: int, force: bool = False,
+                            retried: bool = False) -> None:
         account = getattr(self.engine, "account", None)
         if account is None:
             return
@@ -842,6 +908,8 @@ class ChatSyncService:
         except Exception:  # noqa: BLE001 - при 429 просто пропуск
             logger.debug("Статистика покупателя %s не получена", chat_name,
                          exc_info=True)
+            if force and not retried:
+                self._schedule_topic_retry(chat_id, chat_name, thread_id)
             return
         if paid or closed or refunded:
             title = f"{paid}|{closed}|{refunded}👤{chat_name} ({chat_id})"
@@ -849,6 +917,9 @@ class ChatSyncService:
             title = f"{chat_name} ({chat_id})"
         title = title[:128]
         if self._topic_titles.get(chat_id) == title:
+            if force and not retried:
+                # Статус заказа мог ещё не долететь до get_sales.
+                self._schedule_topic_retry(chat_id, chat_name, thread_id)
             return
         if paid:
             icon = "5431492767249342908"
@@ -872,6 +943,14 @@ class ChatSyncService:
 
     # --- заказы и уведомления -----------------------------------------------------
     def handle_order(self, order: Any) -> None:
+        """Новый заказ: тема чата + сразу счётчики/иконка по заказу."""
+        self._handle_order_event(order)
+
+    def handle_order_status(self, order: Any) -> None:
+        """Смена статуса заказа (подтверждение, возврат): тема сразу."""
+        self._handle_order_event(order)
+
+    def _handle_order_event(self, order: Any) -> None:
         if not self.ready:
             return
         buyer = str(getattr(order, "buyer_username", "") or "")
@@ -884,9 +963,16 @@ class ChatSyncService:
                     chat_id = getattr(chat, "id", None)
                 except Exception:  # noqa: BLE001
                     chat_id = None
-        if chat_id is not None:
-            self._submit(chat_id,
-                         lambda: self.ensure_thread(chat_id, buyer))
+        if chat_id is None:
+            return
+
+        def work() -> None:
+            thread_id = self.ensure_thread(chat_id, buyer)
+            if thread_id is not None and self.settings.get("edit_topic"):
+                self._maybe_update_topic(chat_id, buyer, thread_id,
+                                         force=True)
+
+        self._submit(chat_id, work)
 
     def notify_to_topic(self, text: str, funpay_chat_id: Any,
                         order_id: Any = None) -> bool:

@@ -88,7 +88,7 @@ class Base(unittest.TestCase):
 
 class TestParse(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.28")
+        self.assertEqual(__version__, "1.9.29")
 
     def test_parse_ai_command(self):
         self.assertEqual(parse_ai_command("#ai как выдача?"),

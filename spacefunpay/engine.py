@@ -274,6 +274,13 @@ class EventHandler:
                     self.chat_sync.handle_order(event.order)
                 except Exception:  # noqa: BLE001
                     logger.exception("Синхронизация чатов упала на заказе")
+            if self.chat_sync is not None \
+                    and kind == "OrderStatusChangedEvent":
+                try:
+                    self.chat_sync.handle_order_status(event.order)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "Синхронизация чатов упала на статусе заказа")
             # Плагины Cardinal первыми: они могут пометить событие
             # sync_ignore (своё сообщение из Telegram-темы) и создать
             # тему чата до наших уведомлений.

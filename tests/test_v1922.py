@@ -41,7 +41,7 @@ def _sale(order_id, chat_id, buyer="buyer"):
 
 class TestManualTicketTexts(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.36")
+        self.assertEqual(__version__, "1.9.37")
 
     def test_no_submission_code_left(self):
         self.assertFalse(hasattr(support_tickets, "submit_support_ticket"))

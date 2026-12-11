@@ -38,7 +38,7 @@ AD_SHORT = ("🛠️ github.com/sidor0912/FunPayCardinal 💰 @sidor_donate "
 
 class TestSyncBotDescriptions(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.36")
+        self.assertEqual(__version__, "1.9.37")
 
     def test_short_has_project_and_github_within_limit(self):
         result = sanitize_bot_short_description(AD_SHORT)

@@ -3636,10 +3636,67 @@ class PanelExtraMixin:
                 return True
             done()
             self._lot_pct[chat_id] = percent
-            self._show_pct_confirm(chat_id, str(data.get("scope") or ""),
-                                   str(data.get("id") or ""), percent)
+            if data.get("scope") == "sel":
+                self._show_selection_confirm(chat_id, "pct", percent)
+            else:
+                self._show_pct_confirm(chat_id, str(data.get("scope") or ""),
+                                       str(data.get("id") or ""), percent)
             return True
         return False
+
+    # --- мультивыбор игр и лотов (1.9.37) ---------------------------------------
+    def _selection(self, chat_id: int) -> dict | None:
+        state = getattr(self, "_lot_selection", {}).get(chat_id)
+        return state if isinstance(state, dict) else None
+
+    def _selection_counts(self, chat_id: int) -> tuple[int, int]:
+        """(игр выбрано целиком, лотов выбрано) — честно по лотам."""
+        state = self._selection(chat_id)
+        if not state:
+            return 0, 0
+        chosen = state["lots"]
+        by_game: dict[str, list[str]] = {}
+        for lot in self.engine.cached_lots():
+            by_game.setdefault(str(lot.get("category_id")), []).append(
+                str(lot.get("id")))
+        games = sum(1 for ids in by_game.values()
+                    if ids and all(i in chosen for i in ids))
+        return games, len(chosen)
+
+    def _selection_rows(self, chat_id: int) -> list:
+        games, lots = self._selection_counts(chat_id)
+        return [
+            [(f"☑️ Выбрано: игр {games}, лотов {lots}", "lot:noop")],
+            [("✅ Готово — действия", "lot:sel:done"),
+             ("🧹 Сбросить", "lot:sel:clear")],
+            [("✖️ Отмена выбора", "lot:sel:cancel")],
+        ]
+
+    def _selection_lots(self, chat_id: int) -> list[dict]:
+        state = self._selection(chat_id)
+        if not state:
+            return []
+        chosen = state["lots"]
+        return [lot for lot in self.engine.cached_lots()
+                if str(lot.get("id")) in chosen]
+
+    def _game_fully_selected(self, chat_id: int, category_id: object) -> bool:
+        state = self._selection(chat_id)
+        if not state:
+            return False
+        ids = [str(lot.get("id")) for lot in
+               self.engine.lots_cache.lots_of_game(str(category_id))]
+        return bool(ids) and all(i in state["lots"] for i in ids)
+
+    def _toggle_selection_lots(self, chat_id: int, lot_ids) -> None:
+        state = self._selection(chat_id)
+        if not state:
+            return
+        ids = {str(i) for i in lot_ids}
+        if ids and ids <= state["lots"]:
+            state["lots"] -= ids
+        else:
+            state["lots"] |= ids
 
     # --- мои лоты: игры -> лоты (🟢 активен / 🔴 деактивирован) -------------------
     def _lots_speed_label(self) -> str:
@@ -3694,9 +3751,10 @@ class PanelExtraMixin:
         Отдельного раздела «📉 Демпинг цен» больше нет.
         """
         self._panel_screen[chat_id] = "menu:lots"
+        selecting = self._selection(chat_id) is not None
         demp_text, demp_rows = ("", [])
         native = getattr(self, "native", None)
-        if native is not None:
+        if native is not None and not selecting:
             try:
                 demp_text, demp_rows = self._demping_home_block()
             except Exception:  # noqa: BLE001
@@ -3738,16 +3796,27 @@ class PanelExtraMixin:
             except Exception:  # noqa: BLE001
                 rules_by_game, orphan_rules = {}, 0
         rows = list(demp_rows)
+        if selecting:
+            rows += self._selection_rows(chat_id)
+            rows.append([("☑️ Выбрать все игры на странице",
+                          f"lot:sel:allgames:{page}")])
         for game in page_items:
             cat = game["category_id"]
             demp_count = rules_by_game.get(str(cat), 0)
+            mark = ""
+            callback = f"lot:game:{cat if cat is not None else 'none'}:0"
+            if selecting:
+                mark = ("✅ " if self._game_fully_selected(chat_id, cat)
+                        else "⬜ ")
+                callback = (f"lot:sel:game:"
+                            f"{cat if cat is not None else 'none'}:{page}")
             rows.append([(
-                f"🎮 {clip_label(game['name'], 30)} ({game['total']}) "
+                f"{mark}🎮 {clip_label(game['name'], 30)} ({game['total']}) "
                 f"🟢{game['active']} 🔴{game['inactive']} · "
                 f"разделов {game.get('sections', 1)}"
                 + (f" · 📉{demp_count}" if demp_count else ""),
-                f"lot:game:{cat if cat is not None else 'none'}:0")])
-        if orphan_rules:
+                callback)])
+        if orphan_rules and not selecting:
             # Правила, чей лот не в кэше скана: не теряем их из виду.
             rows.append([(
                 f"🎮 Без игры · правил демпинга: {orphan_rules}",
@@ -3755,8 +3824,22 @@ class PanelExtraMixin:
         nav = page_nav_row("lot:games", page, total)
         if nav:
             rows.append(nav)
+        if selecting:
+            rows.append(self._back_row())
+            games_n, lots_n = self._selection_counts(chat_id)
+            self._show(
+                chat_id,
+                "☑️ <b>Выбор игр и лотов</b>\n\n"
+                f"Выбрано: игр {games_n}, лотов {lots_n}.\n"
+                "Тап по игре выбирает все её лоты, повторный тап "
+                "снимает. Отдельные лоты можно добрать внутри игры "
+                "и раздела, выбор не потеряется.",
+                rows, message_id)
+            return
         if games:
-            rows.append([("🔍 Найти лот по названию", "lot:search")])
+            rows.append([("☑️ Выбрать игры и лоты",
+                          f"lot:sel:on:home:{page}"),
+                         ("🔍 Найти лот по названию", "lot:search")])
         if status.get("running"):
             rows.append([("⏹ Остановить скан", "lot:scan_stop"),
                          ("🔄 Обновить", "lot:refresh")])
@@ -3805,7 +3888,14 @@ class PanelExtraMixin:
         page_items, page, total = paginate(sections, page)
         self._game_sections_page[(chat_id, category_id)] = page
         self._panel_screen[chat_id] = f"lot:game:{category_id}:{page}"
+        selecting = self._selection(chat_id) is not None
         rows = []
+        if selecting:
+            rows += self._selection_rows(chat_id)
+            full = self._game_fully_selected(chat_id, category_id)
+            rows.append([(
+                f"{'✅' if full else '⬜'} Вся игра целиком ({len(lots)} лотов)",
+                f"lot:sel:gameall:{category_id}:{page}")])
         for section in page_items:
             sub = section["subcategory_id"]
             rows.append([(
@@ -3816,6 +3906,9 @@ class PanelExtraMixin:
         if nav:
             rows.append(nav)
         active = sum(1 for lot in lots if lot.get("active"))
+        if not selecting and lots:
+            rows.append([("☑️ Выбрать игры и лоты",
+                          f"lot:sel:on:game:{category_id}:{page}")])
         if category_id != "none":
             rows.append([("🔎 Пересканировать игру",
                           f"lot:scan_game:{category_id}"),
@@ -3875,8 +3968,13 @@ class PanelExtraMixin:
             return None
         return rule if isinstance(rule, dict) else None
 
-    def _lot_button(self, lot: dict) -> tuple[str, str]:
+    def _lot_button(self, lot: dict, chat_id: int | None = None,
+                    toggle_callback: str | None = None) -> tuple[str, str]:
         mark = "🟢" if lot.get("active") else "🔴"
+        state = self._selection(chat_id) if chat_id is not None else None
+        if state is not None:
+            mark = ("✅" if str(lot.get("id")) in state["lots"]
+                    else "⬜") + mark
         title = clip_label(str(lot.get("title") or f"Лот {lot.get('id')}"), 34)
         price = lot.get("price")
         currency = lot.get("currency") or ""
@@ -3890,7 +3988,7 @@ class PanelExtraMixin:
             suffix += (f" · 📉 закуп {purchase:g} ₽" if purchase > 0
                        else " · 📉 без закупа")
         return (f"{mark} #{lot.get('id')} · {title}{suffix}",
-                f"lot:info:{lot.get('id')}")
+                toggle_callback or f"lot:info:{lot.get('id')}")
 
     def _show_section(self, chat_id: int, subcategory_id: str, page: int = 0,
                       message_id: int | None = None) -> None:
@@ -3916,8 +4014,20 @@ class PanelExtraMixin:
             mark = "✅ " if lot_filter == mode else ""
             filter_row.append(
                 (f"{mark}{label}", f"lot:filter:{subcategory_id}:{mode}"))
-        rows = [filter_row]
-        rows += [[self._lot_button(lot)] for lot in page_items]
+        selecting = self._selection(chat_id) is not None
+        rows = []
+        if selecting:
+            rows += self._selection_rows(chat_id)
+            rows.append([("☑️ Выбрать все лоты в разделе",
+                          f"lot:sel:allsec:{subcategory_id}:{page}")])
+        rows.append(filter_row)
+        if selecting:
+            rows += [[self._lot_button(
+                lot, chat_id,
+                f"lot:sel:lot:{lot.get('id')}:{subcategory_id}:{page}")]
+                for lot in page_items]
+        else:
+            rows += [[self._lot_button(lot)] for lot in page_items]
         nav = page_nav_row(f"lot:spage:{subcategory_id}", page, total)
         if nav:
             rows.append(nav)
@@ -3930,6 +4040,9 @@ class PanelExtraMixin:
                           f"lot:secrefresh:{subcategory_id}:{page}"),
                          (f"Сортировка: {sort_label}",
                           f"lot:sort:{subcategory_id}")])
+        if not selecting and lots:
+            rows.append([("☑️ Выбрать игры и лоты",
+                          f"lot:sel:on:sec:{subcategory_id}:{page}")])
         if lots:
             rows.append([("🟢 Включить все в разделе",
                           f"lot:bulk:s:{subcategory_id}:on"),
@@ -3955,9 +4068,14 @@ class PanelExtraMixin:
             f"🎮 <b>{_esc(game_name)}</b> → 📂 <b>{_esc(section_name)}</b>\n"
             f"Лотов: {total_lots} (🟢 {active} · 🔴 {total_lots - active})"
             + (f", по фильтру: {len(lots)}" if lot_filter != "all" else "")
+            + (f"\n☑️ Выбрано: игр {self._selection_counts(chat_id)[0]}, "
+               f"лотов {self._selection_counts(chat_id)[1]}"
+               if selecting else "")
             + "\n\n"
-            "🟢 активен, 🔴 деактивирован, 📉 — демпинг и закуп лота. "
-            "Нажмите лот для управления.",
+            + ("Тап по лоту отмечает/снимает его."
+               if selecting else
+               "🟢 активен, 🔴 деактивирован, 📉 — демпинг и закуп лота. "
+               "Нажмите лот для управления."),
             rows, message_id)
 
     def _show_lot_search(self, chat_id: int, query: str, page: int = 0,
@@ -3968,8 +4086,12 @@ class PanelExtraMixin:
         self._panel_screen[chat_id] = f"lot:searchres:{page}"
         self._lot_return[chat_id] = f"lot:searchres:{page}"
         rows = []
+        if self._selection(chat_id) is not None:
+            rows += self._selection_rows(chat_id)
         for lot in page_items:
-            text, data = self._lot_button(lot)
+            toggle = (f"lot:sel:lot:{lot.get('id')}:search:{page}"
+                      if self._selection(chat_id) is not None else None)
+            text, data = self._lot_button(lot, chat_id, toggle)
             where = " → ".join(x for x in (lot.get("category_name"),
                                            lot.get("subcategory_name")) if x)
             rows.append([(f"{clip_label(text, 34)} · {clip_label(where, 26)}" if where else text,
@@ -4212,6 +4334,238 @@ class PanelExtraMixin:
             f"{hint} /cancel — отмена.\n"
             "Редактируется только RU-версия, EN на FunPay не трогаю.")
 
+    # --- действия с выбранным ------------------------------------------------------
+    _SEL_ACTIONS = {
+        "on": "🟢 Включить лоты",
+        "off": "🔴 Выключить лоты",
+        "pct": "💰 Цены ±%",
+        "adddemp": "⚡ Добавить в демпинг",
+        "ruleson": "📉 Включить правила демпинга",
+        "rulesoff": "📉 Выключить правила демпинга",
+        "raise": "⬆️ Поднять лоты",
+    }
+
+    def _goto_lot_callback(self, data: str, chat_id: int,
+                           message_id: int | None = None) -> None:
+        parts = data.split(":")
+        if len(parts) >= 4 and parts[1] == "game":
+            self._show_game(chat_id, parts[2],
+                            int(parts[3]) if parts[3].isdigit() else 0,
+                            message_id)
+        elif len(parts) >= 4 and parts[1] == "sec":
+            self._show_section(chat_id, parts[2],
+                               int(parts[3]) if parts[3].isdigit() else 0,
+                               message_id)
+        else:
+            page = int(parts[2]) if len(parts) > 2 \
+                and parts[2].isdigit() else 0
+            self._show_lots(chat_id, message_id, page)
+
+    def _selection_return(self, chat_id: int) -> str:
+        state = self._selection(chat_id) or {}
+        return str(state.get("return") or
+                   f"lot:games:{self._lots_page.get(chat_id, 0)}")
+
+    def _show_selection_actions(self, chat_id: int,
+                                message_id: int | None = None) -> None:
+        lots = self._selection_lots(chat_id)
+        games, total = self._selection_counts(chat_id)
+        self._panel_screen[chat_id] = "lot:sel:done"
+        if not lots:
+            self._show(
+                chat_id,
+                "☑️ <b>Выбор игр и лотов</b>\n\nПока ничего не выбрано. "
+                "Отметьте игры или лоты галочками.",
+                [[("⬅️ К выбору", self._selection_return(chat_id))],
+                 [("✖️ Отмена выбора", "lot:sel:cancel")]],
+                message_id)
+            return
+        active = sum(1 for lot in lots if lot.get("active"))
+        rules = [lot for lot in lots if self._lot_rule(lot.get("id"))]
+        rows = [[(label, f"lot:sel:act:{action}")]
+                for action, label in self._SEL_ACTIONS.items()]
+        rows.append([("⬅️ К выбору", self._selection_return(chat_id)),
+                     ("🧹 Сбросить", "lot:sel:clear")])
+        rows.append([("✖️ Отмена выбора", "lot:sel:cancel")])
+        self._show(
+            chat_id,
+            "☑️ <b>Действия с выбранным</b>\n\n"
+            f"Выбрано: игр {games}, лотов {total} "
+            f"(🟢 {active} · 🔴 {total - active}, "
+            f"правил демпинга {len(rules)}).\n\n"
+            "Что сделать с выбранными лотами?",
+            rows, message_id)
+
+    def _selection_targets(self, chat_id: int, action: str) -> int:
+        lots = self._selection_lots(chat_id)
+        if action == "on":
+            return sum(1 for lot in lots if not lot.get("active"))
+        if action == "off":
+            return sum(1 for lot in lots if lot.get("active"))
+        if action == "pct":
+            return sum(1 for lot in lots
+                       if isinstance(lot.get("price"), (int, float))
+                       and lot["price"] > 0)
+        if action == "adddemp":
+            return sum(1 for lot in lots
+                       if self._lot_rule(lot.get("id")) is None)
+        if action in ("ruleson", "rulesoff"):
+            want = action == "ruleson"
+            return sum(1 for lot in lots
+                       if (rule := self._lot_rule(lot.get("id")))
+                       and bool(rule.get("active")) != want)
+        if action == "raise":
+            return len({str(lot.get("category_id")) for lot in lots
+                        if lot.get("category_id") is not None})
+        return len(lots)
+
+    def _show_selection_confirm(self, chat_id: int, action: str,
+                                percent: float | None = None,
+                                message_id: int | None = None) -> None:
+        lots = self._selection_lots(chat_id)
+        label = self._SEL_ACTIONS.get(action, action)
+        if action == "pct" and percent is not None:
+            sign = f"+{percent:g}" if percent > 0 else f"{percent:g}"
+            label = f"💰 Цены {sign}%"
+        targets = self._selection_targets(chat_id, action)
+        self._panel_screen[chat_id] = f"lot:sel:act:{action}"
+        unit = "игр" if action == "raise" else "лотов"
+        self._show(
+            chat_id,
+            f"{label}\n\n"
+            f"Выбрано лотов: <b>{len(lots)}</b>. "
+            f"Будет изменено: <b>{targets}</b> {unit}"
+            + (" (остальные уже в нужном состоянии, пропущу)"
+               if targets < len(lots) and action != "raise" else "")
+            + ".\nОперация идёт с паузами, при 429 от FunPay сама "
+              "замедлится. Продолжить?",
+            [[(f"✅ Да, выполнить ({targets})",
+               f"lot:sel:do:{action}")],
+             [("⬅️ Отмена", "lot:sel:done")]],
+            message_id)
+
+    def _run_selection(self, chat_id: int, action: str,
+                       percent: float | None = None) -> None:
+        lots = self._selection_lots(chat_id)
+        ids = [int(lot["id"]) for lot in lots]
+        label = self._SEL_ACTIONS.get(action, action)
+        screen = f"lot:sel:do:{action}"
+        self._panel_screen[chat_id] = screen
+        self._show(chat_id,
+                   f"{label}: выбрано лотов {len(ids)}\n⏳ Работаю…",
+                   [[("⬅️ К действиям (операция продолжится)",
+                      "lot:sel:done")]])
+        progress_state = {"at": 0.0}
+
+        def progress(status: dict) -> None:
+            if self._panel_screen.get(chat_id) != screen:
+                return
+            now = time.time()
+            if now - progress_state["at"] < 3:
+                return
+            progress_state["at"] = now
+            try:
+                self._show(
+                    chat_id,
+                    f"{label}: выбрано лотов {len(ids)}\n"
+                    f"⏳ {status['done']} из {status['total']}: "
+                    f"успешно {status['ok']}, пропущено "
+                    f"{status['skipped']}, ошибок {status['errors']}.",
+                    [[("⬅️ К действиям (операция продолжится)",
+                       "lot:sel:done")]])
+            except Exception:  # noqa: BLE001
+                logger.debug("Прогресс выбора не показался", exc_info=True)
+
+        def work() -> dict:
+            if action in ("on", "off"):
+                return self.engine.bulk_set_lots_active(
+                    ids, action == "on", progress=progress)
+            if action == "pct":
+                return self.engine.bulk_adjust_lots_price(
+                    ids, float(percent or 0), progress=progress)
+            if action == "adddemp":
+                def mass_progress(done, total, added):
+                    progress({"done": done, "total": total, "ok": added,
+                              "skipped": done - added, "errors": 0})
+                stats = self.native.mass_add_rules(
+                    lots, progress=mass_progress)
+                return {"total": len(ids), "ok": stats["added"],
+                        "skipped": stats["skipped"], "errors": 0,
+                        "error_texts": []}
+            if action in ("ruleson", "rulesoff"):
+                want = action == "ruleson"
+                rules = self.native.price_rules()
+                ok = skipped = 0
+                for lot_id in ids:
+                    rule = rules.get(str(lot_id))
+                    if not isinstance(rule, dict) \
+                            or bool(rule.get("active")) == want:
+                        skipped += 1
+                        continue
+                    rule = dict(rule)
+                    rule["active"] = want
+                    rules[str(lot_id)] = rule
+                    ok += 1
+                if ok:
+                    self.native.save_price_rules(rules)
+                progress({"done": len(ids), "total": len(ids), "ok": ok,
+                          "skipped": skipped, "errors": 0})
+                return {"total": len(ids), "ok": ok, "skipped": skipped,
+                        "errors": 0, "error_texts": []}
+            if action == "raise":
+                cats = []
+                for lot in lots:
+                    cat = lot.get("category_id")
+                    if cat is not None and int(cat) not in cats:
+                        cats.append(int(cat))
+                result = {"total": len(cats), "ok": 0,
+                          "skipped": 0,
+                          "errors": 0, "error_texts": []}
+                for index, cat in enumerate(cats):
+                    if index:
+                        time.sleep(2)
+                    backoff, retries = 60.0, 0
+                    while True:
+                        try:
+                            self.engine.raise_game(cat)
+                            result["ok"] += 1
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            if self.engine._is_rate_limit(exc) \
+                                    and retries < 10:
+                                retries += 1
+                                time.sleep(backoff)
+                                backoff = min(600.0, backoff * 2)
+                                continue
+                            result["errors"] += 1
+                            if len(result["error_texts"]) < 3:
+                                result["error_texts"].append(
+                                    f"игра {cat}: {exc}")
+                            break
+                    progress({**result, "done": index + 1})
+                return result
+            raise RuntimeError(f"Неизвестное действие {action}")
+
+        def _work() -> None:
+            try:
+                result = work()
+            except Exception as exc:  # noqa: BLE001
+                self._note(chat_id, f"❌ {label} не получилось: {_esc(exc)}")
+                if self._panel_screen.get(chat_id) == screen:
+                    self._show_selection_actions(chat_id)
+                return
+            summary = (f"✅ {label}: успешно {result['ok']}, "
+                       f"пропущено {result['skipped']}, "
+                       f"ошибок {result['errors']} из {result['total']}.")
+            if result.get("error_texts"):
+                summary += "\n" + "\n".join(
+                    f"⚠️ {_esc(text)}" for text in result["error_texts"])
+            self._note(chat_id, summary)
+            if self._panel_screen.get(chat_id) == screen:
+                self._show_selection_actions(chat_id)
+
+        threading.Thread(target=_work, daemon=True).start()
+
     # --- массовые операции ---------------------------------------------------------
     def _bulk_scope(self, scope: str, scope_id: str) -> tuple[str, list, str]:
         """(название, лоты, callback возврата) для игры g / раздела s."""
@@ -4371,7 +4725,118 @@ class PanelExtraMixin:
             return int(parts[index]) if len(parts) > index \
                 and parts[index].isdigit() else 0
 
-        if action in ("games", "page"):
+        if action == "sel":
+            sub = arg
+            if sub == "on":
+                # lot:sel:on:home:page | game:cat:page | sec:sub:page
+                kind = parts[3] if len(parts) > 3 else "home"
+                if kind == "game":
+                    ret = f"lot:game:{parts[4]}:{_page(5)}"
+                elif kind == "sec":
+                    ret = f"lot:sec:{parts[4]}:{_page(5)}"
+                else:
+                    ret = f"lot:games:{_page(4)}"
+                if not hasattr(self, "_lot_selection"):
+                    self._lot_selection = {}
+                self._lot_selection[chat_id] = {"lots": set(),
+                                                "return": ret}
+                self._goto_lot_callback(ret, chat_id, message_id)
+            elif sub == "cancel":
+                ret = self._selection_return(chat_id)
+                self._lot_selection.pop(chat_id, None)
+                self._goto_lot_callback(ret, chat_id, message_id)
+            elif sub == "clear":
+                state = self._selection(chat_id)
+                if state:
+                    state["lots"] = set()
+                self._show_selection_actions(chat_id, message_id) \
+                    if self._panel_screen.get(chat_id) == "lot:sel:done" \
+                    else self._goto_lot_callback(
+                        self._selection_return(chat_id),
+                        chat_id, message_id)
+            elif sub == "done":
+                self._show_selection_actions(chat_id, message_id)
+            elif sub == "game":
+                cat, page = parts[3], _page(4)
+                ids = [lot.get("id") for lot in
+                       self.engine.lots_cache.lots_of_game(cat)]
+                self._toggle_selection_lots(chat_id, ids)
+                self._show_lots(chat_id, message_id, page)
+            elif sub == "gameall":
+                cat, page = parts[3], _page(4)
+                ids = [lot.get("id") for lot in
+                       self.engine.lots_cache.lots_of_game(cat)]
+                self._toggle_selection_lots(chat_id, ids)
+                self._show_game(chat_id, cat, page, message_id)
+            elif sub == "allgames":
+                page = _page(3)
+                games = self.engine.cached_games()
+                page_items, _p, _t = paginate(games, page)
+                ids = []
+                for game in page_items:
+                    ids += [lot.get("id") for lot in
+                            self.engine.lots_cache.lots_of_game(
+                                str(game["category_id"]))]
+                state = self._selection(chat_id)
+                if state:
+                    state["lots"] |= {str(i) for i in ids}
+                self._show_lots(chat_id, message_id, page)
+            elif sub == "allsec":
+                sub_id, page = parts[3], _page(4)
+                lot_filter = getattr(self, "_lots_filter", {}).get(
+                    chat_id, "all")
+                lots = self._section_info(sub_id)[3]
+                if lot_filter == "demp":
+                    lots = [lot for lot in lots
+                            if self._lot_rule(lot.get("id")) is not None]
+                elif lot_filter == "nozakup":
+                    lots = [lot for lot in lots
+                            if not float((self._lot_rule(lot.get("id"))
+                                          or {}).get("purchase_price") or 0)]
+                state = self._selection(chat_id)
+                if state:
+                    state["lots"] |= {str(lot.get("id")) for lot in lots}
+                self._show_section(chat_id, sub_id, page, message_id)
+            elif sub == "lot":
+                lot_id, where, page = parts[3], parts[4], _page(5)
+                self._toggle_selection_lots(chat_id, [lot_id])
+                if where == "search":
+                    query = (self._lot_search.get(chat_id)
+                             or {}).get("query", "")
+                    self._show_lot_search(chat_id, query, page, message_id)
+                else:
+                    self._show_section(chat_id, where, page, message_id)
+            elif sub == "act":
+                act = parts[3] if len(parts) > 3 else ""
+                if act == "pct":
+                    self._pending[user_id] = {
+                        "action": "lot_pct",
+                        "data": {"scope": "sel", "id": "sel"}}
+                    self._panel_screen[chat_id] = "lot:sel:pct"
+                    self._screen(
+                        chat_id,
+                        "💰 <b>Цены выбранных лотов ±%</b>\n\n"
+                        "Пришлите процент: например <code>10</code> — "
+                        "поднять на 10%, <code>-15</code> — снизить на "
+                        "15%. Потом покажу подтверждение. "
+                        "/cancel — отмена.")
+                elif act in self._SEL_ACTIONS:
+                    self._show_selection_confirm(chat_id, act,
+                                                 message_id=message_id)
+                else:
+                    self._show_selection_actions(chat_id, message_id)
+            elif sub == "do":
+                act = parts[3] if len(parts) > 3 else ""
+                if act in self._SEL_ACTIONS and self._selection_lots(chat_id):
+                    self._run_selection(
+                        chat_id, act,
+                        self._lot_pct.get(chat_id) if act == "pct" else None)
+                else:
+                    self._show_selection_actions(chat_id, message_id)
+            else:
+                self._show_lots(chat_id, message_id,
+                                self._lots_page.get(chat_id, 0))
+        elif action in ("games", "page"):
             self._show_lots(chat_id, message_id, _page(2))
         elif action == "refresh":
             self._show_lots(chat_id, message_id,

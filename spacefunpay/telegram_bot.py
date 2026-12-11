@@ -166,6 +166,9 @@ class TelegramPanel(PanelExtraMixin):
         self._lot_return: dict[int, str] = {}
         self._lot_search: dict[int, dict[str, Any]] = {}
         self._lot_pct: dict[int, float] = {}
+        # Мультивыбор игр/лотов (1.9.37): на чат — множество offer id
+        # и экран, откуда вошли в режим выбора.
+        self._lot_selection: dict[int, dict[str, Any]] = {}
         self._callback_toast: dict[int, Any] = {}
         # Стек навигации панели на чат: «Назад» возвращает именно в то
         # меню, откуда нажали кнопку действия (требование Maxim).

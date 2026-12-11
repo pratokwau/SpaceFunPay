@@ -26,7 +26,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestLotZakup(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.32")
+        self.assertEqual(__version__, "1.9.33")
 
     def message(self, text):
         return SimpleNamespace(
@@ -73,12 +73,17 @@ class TestLotZakup(PaginationBackBase):
         self.assertEqual(
             self.native.price_rules()["1000"]["purchase_price"], 90.0)
 
-    def test_no_rule_no_zakup(self):
+    def test_no_rule_zakup_block_still_shown(self):
+        # 1.9.33: блок демпинга есть у любого лота, без правила закуп
+        # «не задана» и кнопка на месте.
         rules = dict(self.native.price_rules())
         del rules["1000"]
         self.native.save_price_rules(rules)
         self.open_lot()
-        self.assertNotIn("Цена закупа", self.last_text())
+        self.assertIn("🛒 Цена закупа: не задана", self.last_text())
+        screen = (self.bot.edited or self.bot.sent)[-1]
+        callbacks = [data for _t, data in buttons_of(screen.markup)]
+        self.assertIn("lot:zakup:1000", callbacks)
 
 
 if __name__ == "__main__":

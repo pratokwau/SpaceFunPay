@@ -18,7 +18,7 @@ from spacefunpay.native_modules import NativeModules  # noqa: E402
 
 class TestMinProfit(PanelBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.32")
+        self.assertEqual(__version__, "1.9.33")
 
     def test_floor_with_min_profit(self):
         rule = {"min_base_price": 200.0, "min_price": 232.0}

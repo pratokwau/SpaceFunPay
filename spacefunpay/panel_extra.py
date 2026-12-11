@@ -2958,7 +2958,22 @@ class PanelExtraMixin:
                     # Maxim указывает просто цену, пол по СБП — на боте.
                     native.set_rule_min_base_price(lot_id, value)
                 else:
-                    native.update_price_rule(lot_id, **{field: value})
+                    if field == "purchase_price" and value > 0 \
+                            and lot_id not in native.price_rules():
+                        # Закуп с экрана лота без правила: правило
+                        # создаётся как при массовом добавлении —
+                        # ключи из названия, остальное из шаблона.
+                        cached = {}
+                        try:
+                            cached = self.engine.lots_cache.get_lot(
+                                lot_id) or {}
+                        except Exception:  # noqa: BLE001
+                            cached = {}
+                        native.mass_add_rules(
+                            [dict(cached, id=lot_id)])
+                    if not (field == "purchase_price" and not value
+                            and lot_id not in native.price_rules()):
+                        native.update_price_rule(lot_id, **{field: value})
             done()
             self._note(chat_id, "✅ Сохранено.")
             if data.get("return") == "lot":
@@ -3673,8 +3688,9 @@ class PanelExtraMixin:
     def _lot_zakup(self, lot_id: str, cached: dict):
         """Закуп лота из правила демпинга для экрана «Мои лоты».
 
-        Возвращает (строки текста, кнопка или None). Правила нет —
-        пусто. Цена продажи только текстом, кнопка одна — закуп.
+        Возвращает (строки текста, кнопка). Блок есть у любого лота:
+        правила нет — закуп «не задана», ввод закупа создаст правило.
+        Цена продажи только текстом, кнопка одна — закуп.
         """
         native = getattr(self, "native", None)
         if native is None:
@@ -3684,7 +3700,11 @@ class PanelExtraMixin:
         except Exception:  # noqa: BLE001
             rule = None
         if not isinstance(rule, dict):
-            return [], None
+            return (["\n📉 <b>Демпинг:</b>",
+                     "🛒 Цена закупа: не задана",
+                     "Правила демпинга пока нет — задай закуп "
+                     "кнопкой ниже, правило создастся само."],
+                    ("🛒 Цена закупа: не задана", f"lot:zakup:{lot_id}"))
         purchase = float(rule.get("purchase_price") or 0)
         sub_id = rule.get("subcategory_id") or cached.get("subcategory_id")
         coef = None

@@ -16,7 +16,7 @@ from spacefunpay.ai_chat import (  # noqa: E402
 
 class TestPromptRules(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.32")
+        self.assertEqual(__version__, "1.9.33")
 
     def test_prompt_has_frames(self):
         prompt = _ai_prompt("100 алмазов", "Пополнение по ID", 100,

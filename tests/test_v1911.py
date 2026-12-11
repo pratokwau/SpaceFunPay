@@ -40,7 +40,7 @@ class TestPurchaseOnlyInput(PanelBase):
         self.native.set_setting("price_optimizer", "min_profit", 10)
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.32")
+        self.assertEqual(__version__, "1.9.33")
 
     def test_no_sale_price_button_sale_price_is_text(self):
         self.panel.show_main_menu(111, fresh=True)

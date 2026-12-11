@@ -1377,7 +1377,16 @@ class PanelExtraMixin:
                 f"   🛒 закуп: {purchase:g} ₽ · проверка: {when}")
             rows.append([(f"🗑 Отвязать: {clip_label(title, 40)}",
                           f"don:unbind:{lot_id}")])
+        connected = native.donatov.has_session()
+        cart_on = bool(cfg.get("cart_enabled", True))
         lines += ["",
+                  "👤 Аккаунт donatov: "
+                  + ("✅ подключён" if connected else "⬜ не подключён"),
+                  "🛒 Корзина по заказу FunPay: "
+                  + ("вкл — пакет сам ляжет в корзину, оплачиваешь ты"
+                     if cart_on and connected else
+                     "вкл, но нужен подключённый аккаунт"
+                     if cart_on else "выкл"),
                   f"⏱ Проверка: {format_spec(self._scheduler().get_spec('donatov'))}",
                   f"🎚 Порог изменения: {float(cfg.get('threshold', 1)):g} ₽ "
                   "(мельче не дёргаем закуп)"]
@@ -1385,6 +1394,15 @@ class PanelExtraMixin:
                      ("🔄 Проверить сейчас", "don:check")])
         rows.append([("⏱ Интервал проверки", "don:interval"),
                      ("🎚 Порог изменения", "don:threshold")])
+        rows.append([(("✅" if cart_on else "⬜")
+                      + " 🛒 Корзина по заказу: "
+                      + ("вкл" if cart_on else "выкл"), "don:cart")])
+        if connected:
+            rows.append([("🔎 Проверить сессию", "don:session_check"),
+                         ("🔌 Отключить аккаунт", "don:session_off")])
+        else:
+            rows.append([("🔑 Подключить аккаунт donatov",
+                          "don:session_on")])
         rows.append(self._back_row())
         self._show(chat_id, "\n".join(lines), rows, message_id,
                    screen_id="menu:donatov")
@@ -1442,6 +1460,38 @@ class PanelExtraMixin:
                                   "закуп обновится, только если цена "
                                   "donatov изменилась больше порога. "
                                   "Например 1. /cancel — отмена.")
+        elif action == "cart":
+            native.toggle("donatov", "cart_enabled")
+            self._show_donatov(chat_id, message_id)
+        elif action == "session_on":
+            self._pending[user_id] = {"action": "don_cookie", "data": {}}
+            self._screen(
+                chat_id,
+                "🔑 <b>Подключение аккаунта donatov</b>\n\n"
+                "Пароля у donatov нет, бот работает под твоей живой "
+                "сессией — нужна кука <code>donat</code> из браузера, "
+                "где ты вошёл в donatov.net.\n\n"
+                "На компе: открой donatov.net → F12 → Application → "
+                "Cookies → https://donatov.net → строка "
+                "<code>donat</code> → скопируй значение и пришли сюда "
+                "одним сообщением (можно всю строку "
+                "<code>donat=...</code>).\n"
+                "С телефона куку достать сложно — нужен комп.\n\n"
+                "Сообщение с кукой бот сразу удалит из чата, хранит "
+                "только на сервере. /cancel — отмена.")
+        elif action == "session_off":
+            native.donatov.clear_session()
+            self._toast(chat_id, "🔌 Аккаунт donatov отключён, кука удалена")
+            self._show_donatov(chat_id, message_id)
+        elif action == "session_check":
+            self._toast(chat_id, "🔎 Проверяю сессию donatov…")
+
+            def _check() -> None:
+                ok = native.donatov.check_session()
+                self._note(chat_id, "👤 Donatov: сессия "
+                           + ("жива ✅" if ok else
+                              "протухла ❌ — подключи куку заново"))
+            threading.Thread(target=_check, daemon=True).start()
         else:
             self._show_donatov(chat_id, message_id)
 
@@ -2953,10 +3003,42 @@ class PanelExtraMixin:
 
 
         if action in ("don_lot_search", "don_bind", "don_interval",
-                      "don_threshold"):
+                      "don_threshold", "don_cookie"):
             native = getattr(self, "native", None)
             if native is None:
                 done()
+                return True
+            if action == "don_cookie":
+                # Кука — секрет: сообщение сразу удаляем из чата.
+                try:
+                    self.bot.delete_message(chat_id, message.message_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                if not native.donatov.set_session(text):
+                    self._screen(chat_id, "Не распознал куку. Пришли "
+                                          "значение куки <code>donat</code> "
+                                          "или всю строку "
+                                          "<code>donat=...</code>. "
+                                          "Ещё раз или /cancel.")
+                    return True
+                done()
+                self._note(chat_id, "🔑 Кука сохранена, проверяю сессию…")
+
+                def _verify() -> None:
+                    ok = native.donatov.check_session()
+                    self._note(
+                        chat_id,
+                        "👤 Donatov: аккаунт подключён ✅ Корзина по "
+                        "заказу FunPay будет собираться сама, оплачиваешь "
+                        "ты." if ok else
+                        "👤 Donatov: кука не подошла ❌ Сессия не жива — "
+                        "возьми свежую куку donat из браузера, где ты "
+                        "вошёл, и подключи ещё раз.")
+                    if self._on_panel_screen(chat_id, "menu:donatov",
+                                             "don:"):
+                        self._show_donatov(chat_id)
+                threading.Thread(target=_verify, daemon=True).start()
+                self._show_donatov(chat_id)
                 return True
             if action == "don_lot_search":
                 results = self.engine.lots_cache.search_lots(text)

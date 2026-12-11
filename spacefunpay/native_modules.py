@@ -82,7 +82,8 @@ DEFAULT_NATIVE: dict[str, Any] = {
                         "ai_enabled": True},  # ИИ-анализ чатов g4f (1.9.21)
     # Donatov (1.9.35): поставщик части товаров (Telegram Stars и т.п.),
     # цены сверяются по расписанию, закуп правила обновляется сам.
-    "donatov": {"interval_minutes": 60, "threshold": 1},
+    "donatov": {"interval_minutes": 60, "threshold": 1,
+                        "cart_enabled": True},  # корзина по заказу (1.9.42)
     "price_optimizer": {
         "enabled": False,
         "mode": "notify",          # notify | auto (auto — менять цены)
@@ -551,6 +552,7 @@ class NativeModules:
             "support_last_issued": 0,
             "support_next_check": 0,
             "support_preview": None,  # {at, list1, list2, reasons}
+            "donatov_cart_orders": {},  # order_id -> {status, at}
         }
         self._sleep = time.sleep
         self.donatov = Donatov(
@@ -842,6 +844,96 @@ class NativeModules:
                     "title": str(getattr(order, "title", "") or ""),
                 }
                 self.save_state()
+
+    def maybe_donatov_cart(self, order: Any, username: str) -> None:
+        """Предварительный заказ donatov по оплаченному заказу FunPay.
+
+        Лот привязан к donatov и покупатель заполнил username — бот
+        кладёт пакет в корзину аккаунта Maxim и зовёт его оплатить
+        самому. Один раз на заказ; деньги бот не трогает.
+        """
+        cfg = self.settings("donatov")
+        if not cfg.get("cart_enabled", True) or not username:
+            return
+        if not self.donatov.has_session():
+            return
+        order_id = str(getattr(order, "id", "") or "")
+        if not order_id:
+            return
+        binding = self._donatov_binding_for_order(order)
+        if binding is None:
+            return
+        with self._lock:
+            done = self.state.setdefault("donatov_cart_orders", {})
+            if order_id in done:
+                return
+            done[order_id] = {"status": "pending", "at": time.time()}
+            self.save_state()
+        try:
+            amount = max(1, int(getattr(order, "amount", 1) or 1))
+        except (TypeError, ValueError):
+            amount = 1
+        chat_id = getattr(order, "chat_id", None)
+        threading.Thread(
+            target=self._donatov_cart_work,
+            args=(order_id, binding, username, amount, chat_id),
+            daemon=True).start()
+
+    def _donatov_binding_for_order(self, order: Any) -> dict | None:
+        bindings = self.donatov.load()
+        if not bindings:
+            return None
+        title = str(getattr(order, "title", "")
+                    or getattr(order, "description", "") or "").casefold()
+        for binding in bindings.values():
+            bound_title = str(binding.get("title") or "").casefold()
+            if bound_title and (bound_title in title
+                                or title in bound_title):
+                return binding
+        # Фолбэк: номинал из названия заказа, если привязка одна такая.
+        match = re.search(r"(\d+)\s*(?:звёзд|звезд|stars?)", title)
+        if match:
+            nominal = float(match.group(1))
+            found = [b for b in bindings.values()
+                     if b.get("nominal") is not None
+                     and abs(float(b["nominal"]) - nominal) < 1e-9]
+            if len(found) == 1:
+                return found[0]
+        return None
+
+    def _donatov_cart_work(self, order_id: str, binding: dict,
+                           username: str, amount: int,
+                           chat_id: Any) -> None:
+        from .donatov import CHECKOUT_URL, DonatovCartError
+        label = str(binding.get("label") or binding.get("nominal") or "")
+        try:
+            result = self.donatov.add_to_cart(binding, username, amount)
+        except DonatovCartError as exc:
+            status, text = "failed", (
+                f"🛒 <b>Donatov</b>: не смог положить в корзину заказ "
+                f"#{html.escape(order_id)} — {html.escape(str(exc))}.\n"
+                f"Оформи вручную: {html.escape(label)} на "
+                f"@{html.escape(username)} — {CHECKOUT_URL}")
+        except Exception:  # noqa: BLE001
+            logger.exception("Donatov: корзина по заказу %s упала", order_id)
+            status, text = "failed", (
+                f"🛒 <b>Donatov</b>: не смог положить в корзину заказ "
+                f"#{html.escape(order_id)}. Оформи вручную: "
+                f"{html.escape(label)} на @{html.escape(username)} — "
+                f"{CHECKOUT_URL}")
+        else:
+            status, text = "done", (
+                f"🛒 <b>Donatov</b>: корзина готова — "
+                f"{html.escape(result['pack_name'])} на "
+                f"@{html.escape(username)}, {result['price']:g} ₽.\n"
+                f"Оплати сам: {result['checkout_url']}")
+        with self._lock:
+            self.state.setdefault("donatov_cart_orders", {})[order_id] = {
+                "status": status, "at": time.time()}
+            self.save_state()
+        self._notify_admin(text, funpay_chat_id=chat_id,
+                           kind="donatov_cart", order_id=order_id)
+
 
     def on_order_status(self, order: Any) -> None:
         status = _enum_name(getattr(order, "status", None))

@@ -482,6 +482,12 @@ class EventHandler:
             return
         self._maybe_after_payment(order)
         self._maybe_tg_username_message(order)
+        if self.native is not None:
+            try:
+                self.native.maybe_donatov_cart(
+                    order, order_tg_username(order))
+            except Exception:  # noqa: BLE001
+                logger.exception("Корзина Donatov по заказу упала")
         if not self.config.module_enabled("auto_delivery"):
             return
         delay = self._delivery_delay(order)

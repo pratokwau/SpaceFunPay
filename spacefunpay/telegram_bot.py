@@ -308,6 +308,11 @@ class TelegramPanel(PanelExtraMixin):
         # Нативная синхронизация чатов: сообщение покупателя и так падает
         # в тему синк-группы, уведомление о заказе уходит туда же —
         # дублей в личке админа нет.
+        if kind == "donatov_cart" and self.chat_sync is not None \
+                and self.chat_sync.ready and funpay_chat_id is not None:
+            # Корзина Donatov: и в тему покупателя, и админу в личку.
+            self.chat_sync.notify_to_topic(text, funpay_chat_id,
+                                           order_id=order_id)
         if self.chat_sync is not None and self.chat_sync.ready \
                 and funpay_chat_id is not None:
             if kind == "new_message":

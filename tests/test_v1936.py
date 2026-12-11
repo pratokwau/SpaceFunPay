@@ -59,7 +59,7 @@ class MergedBase(PaginationBackBase):
 
 class TestMergedSection(MergedBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.41")
+        self.assertEqual(__version__, "1.9.42")
 
     def test_main_menu_has_no_separate_demping(self):
         self.panel.show_main_menu(111, fresh=True)

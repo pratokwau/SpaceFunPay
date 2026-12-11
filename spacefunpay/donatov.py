@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import logging
 import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote
 from typing import Any, Callable
 
 logger = logging.getLogger("spacefunpay.donatov")
@@ -38,6 +40,14 @@ USER_AGENT = (
 # После стольких сбоев подряд — одно уведомление админу; дальше молчим,
 # пока проверка снова не пройдёт успешно.
 FAIL_NOTIFY_AFTER = 3
+CHECKOUT_URL = f"{BASE_URL}/order/checkout"
+# Сессионная кука аккаунта donatov (Laravel): вход без пароля, поэтому
+# Maxim подключает живую сессию кукой из своего браузера.
+SESSION_COOKIE = "donat"
+
+
+class DonatovCartError(Exception):
+    """Корзину donatov создать не удалось (текст безопасен для админа)."""
 
 
 def normalize_slug(value: str) -> str:
@@ -148,6 +158,42 @@ def find_pack(packs: list[dict[str, Any]], nominal: Any = None,
                 and abs(float(pack["nominal"]) - want) < 1e-9:
             return pack
     return None
+
+
+def parse_good(page_html: str) -> dict[str, Any]:
+    """Товар страницы: {id, type, credential} из встроенного JSON.
+
+    credential — имя поля получателя в credentials запроса корзины
+    (у Telegram Stars это "uid"). Пустой dict, если не распозналось.
+    """
+    text = html.unescape(page_html or "")
+    match = re.search(r'"good"\s*:\s*\{\s*"id"\s*:\s*(\d+)\s*,'
+                      r'\s*"type"\s*:\s*"([a-z]+)"', text)
+    if not match:
+        return {}
+    credential = "uid"
+    cred = re.search(r'"credentials"\s*:\s*\{', text)
+    if cred:
+        data = _balanced_json(text, cred.end() - 1)
+        if isinstance(data, dict) and data:
+            credential = str(next(iter(data)))
+    return {"id": int(match.group(1)), "type": match.group(2),
+            "credential": credential}
+
+
+def parse_cookie_input(text: str) -> str:
+    """Кука сессии из ввода Maxim: «donat=...», вся строка Cookie
+    или голое значение. Возвращает значение куки donat или ""."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    for part in raw.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip() == SESSION_COOKIE and value.strip():
+            return value.strip().strip('"')
+    if len(raw) >= 20 and re.fullmatch(r"[A-Za-z0-9+/=_%.\-]+", raw):
+        return raw.strip('"')
+    return ""
 
 
 def fetch_page(slug: str, session: Any = None,
@@ -331,3 +377,145 @@ class Donatov:
             if dirty:
                 self.save(bindings)
         return stats
+
+    # --- аккаунт и предварительный заказ (корзина, 1.9.42) -----------------
+    # Maxim входит в donatov без пароля (magic-link/Google/TG/VK), поэтому
+    # бот работает под его живой сессией: кука donat хранится отдельно
+    # (storage/donatov_session.json, права 600), в логи/панель не попадает.
+    # Флоу сайта: «Купить» на странице товара = POST /order/create-cart
+    # {type, good_id, packs:[pack_id], credentials:{uid:"@username"}},
+    # товар ложится в корзину аккаунта, checkout переживает перезагрузку.
+    # Заказ/номер до оплаты не создаётся; «Создать покупку» и оплату
+    # нажимает сам Maxim — деньги бот не трогает.
+    @property
+    def session_path(self) -> Path:
+        return self.path.with_name("donatov_session.json")
+
+    def has_session(self) -> bool:
+        return bool(self._session_cookie())
+
+    def _session_cookie(self) -> str:
+        try:
+            data = json.loads(self.session_path.read_text(encoding="utf-8"))
+            return str(data.get("cookie") or "") if isinstance(data, dict) \
+                else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def set_session(self, text: str) -> bool:
+        """Сохранить куку из ввода Maxim. False — не распознал."""
+        cookie = parse_cookie_input(text)
+        if not cookie:
+            return False
+        self.session_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.session_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"cookie": cookie}), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.session_path)
+        os.chmod(self.session_path, 0o600)
+        return True
+
+    def clear_session(self) -> None:
+        try:
+            self.session_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def _http(self, http: Any = None) -> Any:
+        if http is not None:
+            return http
+        import requests
+        return requests.Session()
+
+    def _headers(self, cookie: str, extra: dict | None = None) -> dict:
+        headers = {"User-Agent": USER_AGENT,
+                   "Accept-Language": "ru-RU,ru;q=0.9",
+                   "Cookie": f"{SESSION_COOKIE}={cookie}"}
+        headers.update(extra or {})
+        return headers
+
+    def check_session(self, http: Any = None) -> bool:
+        """Сессия жива? Профиль гостю редиректит на /login."""
+        cookie = self._session_cookie()
+        if not cookie:
+            return False
+        try:
+            response = self._http(http).get(
+                f"{BASE_URL}/profile/orders",
+                headers=self._headers(cookie), timeout=20,
+                allow_redirects=False)
+        except Exception:  # noqa: BLE001
+            logger.warning("Donatov: проверка сессии не удалась")
+            return False
+        if response.status_code != 200:
+            return False
+        return "/login" not in str(getattr(response, "url", "") or "")
+
+    def add_to_cart(self, binding: dict[str, Any], username: str,
+                    amount: int = 1, http: Any = None) -> dict[str, Any]:
+        """Положить пакет привязанного лота в корзину аккаунта Maxim.
+
+        Возвращает {pack_name, price, checkout_url}. Ошибка —
+        DonatovCartError с безопасным текстом (без куки).
+        """
+        cookie = self._session_cookie()
+        if not cookie:
+            raise DonatovCartError("аккаунт donatov не подключён")
+        slug = normalize_slug(str(binding.get("slug") or ""))
+        if not slug:
+            raise DonatovCartError("у лота нет страницы donatov")
+        session = self._http(http)
+        try:
+            page = session.get(f"{BASE_URL}/{slug}",
+                               headers=self._headers(cookie), timeout=20)
+            page.raise_for_status()
+        except Exception as exc:  # noqa: BLE001
+            raise DonatovCartError(
+                f"страница donatov не открылась ({type(exc).__name__})"
+            ) from exc
+        good = parse_good(page.text)
+        pack = find_pack(parse_packs(page.text), binding.get("nominal"),
+                         str(binding.get("label") or ""))
+        if not good or pack is None or not pack.get("id"):
+            raise DonatovCartError("пакет на странице donatov не нашёлся")
+        # Laravel CSRF: свежий XSRF-TOKEN ставит ответ страницы товара,
+        # axios сайта шлёт его заголовком X-XSRF-TOKEN.
+        xsrf = ""
+        cookies = getattr(page, "cookies", None)
+        try:
+            xsrf = str(cookies.get("XSRF-TOKEN") or "") if cookies else ""
+        except Exception:  # noqa: BLE001
+            xsrf = ""
+        if not xsrf:
+            match = re.search(r"XSRF-TOKEN=([^;]+)",
+                              str(page.headers.get("Set-Cookie") or ""))
+            xsrf = match.group(1) if match else ""
+        count = max(1, int(amount or 1))
+        body = {"type": good["type"], "good_id": good["id"],
+                "packs": [pack["id"]] * count,
+                "credentials": {good["credential"]: f"@{username}"}}
+        cookie_header = f"{SESSION_COOKIE}={cookie}"
+        if xsrf:
+            cookie_header += f"; XSRF-TOKEN={xsrf}"
+        try:
+            response = session.post(
+                f"{BASE_URL}/order/create-cart", json=body,
+                headers=self._headers(cookie, {
+                    "Cookie": cookie_header,
+                    "X-XSRF-TOKEN": unquote(xsrf),
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": f"{BASE_URL}/{slug}",
+                }), timeout=20)
+        except Exception as exc:  # noqa: BLE001
+            raise DonatovCartError(
+                f"запрос корзины не ушёл ({type(exc).__name__})") from exc
+        if response.status_code in (401, 403, 419):
+            raise DonatovCartError(
+                "сессия donatov протухла — подключи куку заново "
+                "в разделе «🏪 Donatov»")
+        if response.status_code >= 400:
+            raise DonatovCartError(
+                f"donatov ответил {response.status_code} на корзину")
+        return {"pack_name": pack["name"],
+                "price": round(float(pack["price"]) * count, 2),
+                "checkout_url": CHECKOUT_URL}

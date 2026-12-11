@@ -1,4 +1,4 @@
-"""1.9.41: в теме синка одно сообщение «смотрит + сообщение + приветствие».
+"""1.9.42: в теме синка одно сообщение «смотрит + сообщение + приветствие».
 
 Жалоба Maxim (скриншот 23:17): тема ruletka323 — «Смотрит: Drag
 Racing…» с сообщением покупателя одним сообщением, а приветствие
@@ -125,7 +125,7 @@ class EngineGreetingSinkTest(ChatSyncBase):
         self.assertEqual(captured["greeting_text"], GREETING)
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.41")
+        self.assertEqual(__version__, "1.9.42")
 
 
 if __name__ == "__main__":

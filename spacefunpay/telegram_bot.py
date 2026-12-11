@@ -472,7 +472,8 @@ class TelegramPanel(PanelExtraMixin):
         r"set:(lang|toggle)|raise:cat|csync:toggle|del:test)")
 
     def _nav_record(self, chat_id: int, text: str, rows,
-                    screen_id: str | None, fresh: bool = False) -> None:
+                    screen_id: str | None, fresh: bool = False,
+                    explicit_id: bool = False) -> None:
         """Записать показанный экран в стек навигации чата.
 
         Стек хранит снапшоты экранов (текст + кнопки), а не только
@@ -539,12 +540,40 @@ class TelegramPanel(PanelExtraMixin):
             return
         if cur_kind in ("transient", "loading"):
             # Уходим с приглашения/подтверждения/загрузки на результат:
-            # назад должен вести не на них, а на экран до них; id
-            # результата — его владелец (fallback), не сам prompt.
-            self._nav_current[chat_id] = (fallback or screen_id,
-                                          signature, kind, fallback,
-                                          snapshot, page_prefix)
+            # назад должен вести не на них, а на экран до них.
+            owner_id = None
+            if kind == "screen":
+                # Результат — экран, уже лежащий в стеке (владелец
+                # приглашения ввода, список после удаления и т.п.):
+                # его запись и всё выше снимаем, иначе «Назад» со
+                # следующего экрана вернёт на него второй раз
+                # (правка лота → назад к лотам → назад снова в лот).
+                stack = self._nav_stack.get(chat_id) or []
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx][2] == signature:
+                        owner_id = stack[idx][0]
+                        del stack[idx:]
+                        break
+            if kind == "screen" and explicit_id and screen_id:
+                new_id = screen_id
+            else:
+                new_id = owner_id or fallback or screen_id
+            self._nav_current[chat_id] = (new_id, signature, kind,
+                                          fallback, snapshot, page_prefix)
             return
+        if kind == "screen" and explicit_id and screen_id:
+            # Возврат на экран-владелец обычным рендером (полный экран
+            # лота после «⏳ читаю параметры», тоггл и т.п.): запись
+            # владельца в стеке больше не нужна, назад должен вести
+            # на экран до него, а не на него же ещё раз.
+            stack = self._nav_stack.get(chat_id) or []
+            if stack and stack[-1][0] == screen_id \
+                    and stack[-1][2] == signature:
+                stack.pop()
+                self._nav_current[chat_id] = (screen_id, signature, kind,
+                                              fallback, snapshot,
+                                              page_prefix)
+                return
         back_target = cur_id or cur_fallback or "menu:main"
         if back_target != screen_id:
             stack = self._nav_stack.setdefault(chat_id, [])
@@ -607,7 +636,7 @@ class TelegramPanel(PanelExtraMixin):
                       for label, data in row] for row in rows]
         self._nav_record(chat_id, text, original_rows,
                          screen_id or self._rendering_for.get(chat_id),
-                         fresh=fresh)
+                         fresh=fresh, explicit_id=screen_id is not None)
         markup = self._keyboard(rows) if rows else None
         if fresh:
             sent = self.bot.send_message(chat_id, text, reply_markup=markup)
@@ -1704,7 +1733,8 @@ class TelegramPanel(PanelExtraMixin):
              ("🗑 Удалить правило", f"del:delete:{index}")],
             [("⬅️ К списку", "menu:delivery")],
         ]
-        self._show(chat_id, text, rows, message_id)
+        self._show(chat_id, text, rows, message_id,
+                   screen_id=f"del:rule:{index}")
 
     # --- фото автовыдачи ------------------------------------------------------
     def _uploaded_photos(self) -> list[dict]:

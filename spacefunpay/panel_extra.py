@@ -1788,7 +1788,8 @@ class PanelExtraMixin:
             [("🗑 Удалить правило", f"nat:demp_r_del:{lot_id}")],
             [("⬅️ Назад", "nat:price")],
         ]
-        self._show(chat_id, screen_text, rows, message_id)
+        self._show(chat_id, screen_text, rows, message_id,
+                   screen_id=f"nat:demp_rule:{lot_id}")
 
     def _show_demp_add(self, chat_id: int, message_id: int | None = None,
                        page: int = 0) -> None:
@@ -3678,7 +3679,8 @@ class PanelExtraMixin:
             back = (f"lot:sec:{sub}:0" if sub is not None
                     else f"lot:games:{self._lots_page.get(chat_id, 0)}")
         self._show(chat_id, f"🏷 <b>{_esc(title)}</b>\n\n⏳ Читаю параметры лота…",
-                   [[("⬅️ Назад к лотам", back)]], message_id)
+                   [[("⬅️ Назад к лотам", back)]], message_id,
+                   screen_id=f"lot:info:{lot_id}")
 
         def _work() -> None:
             detail = None
@@ -3765,7 +3767,8 @@ class PanelExtraMixin:
             if self._panel_screen.get(chat_id) in (
                     f"lot:info:{lot_id}", f"lot:toggle:{lot_id}",
                     f"lot:desc:{lot_id}:1", f"lot:desc:{lot_id}:0"):
-                self._show(chat_id, "\n".join(lines), rows)
+                self._show(chat_id, "\n".join(lines), rows,
+                           screen_id=f"lot:info:{lot_id}")
 
         threading.Thread(target=_work, daemon=True).start()
 

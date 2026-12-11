@@ -19,7 +19,7 @@ from tests.test_v1924 import Base, FakeAccount  # noqa: E402
 
 class TestNoCooldown(Base):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.39")
+        self.assertEqual(__version__, "1.9.40")
 
     def test_default_config_has_no_cooldown(self):
         self.assertNotIn("cooldown_seconds", DEFAULT_CONFIG["ai_chat"])

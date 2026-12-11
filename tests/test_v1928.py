@@ -42,7 +42,7 @@ class TestDempingNotifyToggle(DempingBase):
         ]
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.39")
+        self.assertEqual(__version__, "1.9.40")
 
     def test_default_on_notification_sent(self):
         # По умолчанию уведомления включены.

@@ -172,9 +172,10 @@ class TelegramPanel(PanelExtraMixin):
         self._callback_toast: dict[int, Any] = {}
         # Стек навигации панели на чат: «Назад» возвращает именно в то
         # меню, откуда нажали кнопку действия (требование Maxim).
-        self._nav_stack: dict[int, list[str]] = {}
-        self._nav_current: dict[int, tuple] = {}
-        self._nav_suppress_push: set[int] = set()
+        self._nav_stack: dict[int, list[dict]] = {}
+        self._nav_current: dict[int, dict] = {}
+        self._nav_transient: dict[int, tuple] = {}
+        self._nav_ctx: dict[int, dict] = {}
         self._rendering_for: dict[int, str] = {}
 
     # ------------------------------------------------------------------ запуск
@@ -435,191 +436,352 @@ class TelegramPanel(PanelExtraMixin):
             markup.row(*buttons)
         return markup
 
-    @staticmethod
-    def _page_nav_prefix(rows) -> str | None:
-        """Префикс пагинации экрана («lot:spage:123» из строки «2/5»).
+    # --- навигация панели: явный стек кадров -------------------------------
+    # 1.9.40: прежняя модель «подпись экрана по кнопкам» была хрупкой:
+    # экраны с одинаковыми кнопками сливались, подтверждения с >2 строк
+    # считались разделами, результат действия мог увести назад в чужой
+    # раздел, а переигрывание callback по «Назад» дёргало FunPay API
+    # (кнопка «тупила»). Теперь стек — явные кадры экранов со
+    # снапшотами: callback классифицируется при нажатии (навигация /
+    # действие на том же экране / transient ввод-подтверждение-прогресс),
+    # «Назад» мгновенно рендерит снапшот предыдущего кадра и никогда
+    # не выполняет действие второй раз.
 
-        Страницы одного списка — один экран навигации: листание не
-        должно плодить уровни стека, иначе «Назад» переключает
-        страницы вместо возврата в прошлое меню (жалоба Maxim).
-        Подпись экрана для этого не годится: на неполной последней
-        странице кнопок меньше, и подпись отличается.
-        """
-        for row in rows or []:
-            for label, data in row:
-                if re.fullmatch(r"\d+/\d+", str(label).strip()):
-                    data = str(data)
-                    if ":" in data and data.rsplit(":", 1)[1].isdigit():
-                        return data.rsplit(":", 1)[0]
-        return None
-
-    @staticmethod
-    def _nav_signature(rows) -> tuple:
-        """Подпись экрана по кнопкам: цифры нормализованы, чтобы пагинация
-        и тогглы считались тем же экраном, а не новым уровнем стека."""
-        datas = []
-        for row in rows or []:
-            for _text, data in row:
-                data = str(data)
-                if data in ("panel:back", "panel:cancel"):
-                    continue
-                datas.append(re.sub(r"\d+", "#", data))
-        return tuple(datas)
-
-    # Callback-и действий (тогглы, сортировка, массовые операции):
-    # их нельзя «переигрывать» по кнопке Назад — действие выполнится
-    # второй раз. Для них назад рендерит снапшот экрана.
+    # Действия: экран-владелец остаётся текущим, стек не растёт.
     _NAV_ACTION_RE = re.compile(
-        r"(toggle|sort|bulk|speed|refresh|apply|_run|check|scan|"
-        r"mass_yes|bulkdo|pctdo|mod:|ntf:|demp_currency|logs_file|"
-        r"cb_toggle|cb_mode|tpl_rating|tpl_norating|tpl_offline|"
-        r"demp_r_(toggle|norating|offline|rating)|price_mode:|"
-        r"price_interval:|sbp_interval:|time_interval|time_daily|"
-        r"set:(lang|toggle)|raise:cat|csync:toggle|del:test)")
+        r"^(mod:|lot:(speed|scan|scan_stop|scan_game|refresh|sort|filter|"
+        r"desc|das|toggle|grefresh|secrefresh|rulecreate|noop)|"
+        r"lot:sel:(game|gameall|allgames|allsec|lot|clear|cancel)|"
+        r"nat:(price_toggle|price_mode|price_notify|demp_currency|"
+        r"price_interval|sbp_interval|demp_cb_toggle|demp_cb_mode|"
+        r"demp_tpl_(apply|rating|norating|offline)|"
+        r"demp_r_(toggle|rating|norating|offline)|confirm_toggle|"
+        r"confirm_notify|confirm_delay|review_toggle|review_interval|"
+        r"review_attempts|refund_toggle|refund_bl_toggle|refund_stars|"
+        r"support_toggle|support_ai_toggle|sras_toggle)|"
+        r"ans:(toggle|mode_toggle|only_first|notify_toggle|mode:|delete|cmd_toggle|cmd_exact)|"
+        r"del:(toggle|deact|restore|infinite|multi|outofstock|photo_view|pick)|"
+        r"blk:(toggle|block)|ntf:(toggle|ctoggle|add_this)|"
+        r"ord:delay_set|set:(lang|greet_ignore_system|review_toggle|time_preset|time_daily_preset|time_off)|"
+        r"csync:(toggle_enabled$|setting:)|raise:(min|check)|"
+        r"funpay:(restart)|upd:(restart)$|sys:(restart|stop)$)")
+    # Подтверждения/прогресс: transient поверх экрана-владельца.
+    _NAV_TRANSIENT_RE = re.compile(
+        r"^(lot:(del|bulk|pct|raise_game):|lot:sel:act:|lot:bulkdo:|"
+        r"lot:pctdo:|lot:sel:do:|lot:editdo:|lot:deldo:|lot:toggle:|"
+        r"lot:das:|funpay:trade:|trade:|refund:[^:]+$|"
+        r"nat:demp_r_del:|nat:demp_mass:|ans:cmd_del:|del:delete:|"
+        r"blk:del:|usr:del:|csync:(bot_del|unbind):|don:unbind:|"
+        r"plg:delete:|upd:confirm|csync:check|funpay:test|don:check|"
+        r"set:proxy_check|set:locale$|raise:refresh|nat:support_preview|raise:now|csync:sync_all)")
+    # Действия, после которых экран может смениться на список-владелец
+    # (удаления): если рендер совпал с кадром стека — возвращаемся на него.
+    _NAV_RETURN_RE = re.compile(
+        r"(_yes|delete_yes|deldo|bulkdo|pctdo|sel:do|mass_yes|"
+        r"ans:delete|rulecreate|sel:cancel)")
+    # Дешёвые экраны из кэша/конфига: по «Назад» можно перерисовать
+    # свежими данными. Всё остальное — только снапшот, без API.
+    _NAV_REPLAY_RE = re.compile(
+        r"^(menu:(lots|answers|delivery|orders|blacklist|users|notify|"
+        r"raise|greeting|settings|funpay|donatov|chatsync)|"
+        r"lot:(games|game|sec|searchres)|nat:(demp_game|demp_section|"
+        r"demp_cashback|demp_cb_games|demp_tpl|demp_add|demp_mass_pick|"
+        r"demp_mass_game|confirm|review|refund|support|sras)|"
+        r"ans:(commands|rules|cmd|rule)|del:(page|photos|photo|rule|"
+        r"thankyou)|ord:|blk:page|usr:(page|info)|set:(time|proxies|"
+        r"locale|backup|about)|sys:logs$|don:)")
+    _NAV_ALIAS = {
+        "menu:demping": "menu:lots", "nat:price": "menu:lots",
+        "menu:stats": "menu:status", "menu:system": "menu:settings",
+        "menu:modules": "menu:main", "menu:templates": "menu:main",
+        "menu:native": "menu:main", "menu:plugins": "menu:main",
+    }
+
+    @classmethod
+    def _nav_route(cls, data: str) -> str:
+        """Маршрут экрана: пагинация/фильтр/сортировка — тот же экран."""
+        data = cls._NAV_ALIAS.get(data, data)
+        parts = data.split(":")
+        if data.startswith(("lot:games:", "lot:page")):
+            return "menu:lots"
+        if len(parts) >= 3 and parts[0] == "lot" and parts[1] in (
+                "game", "gpage", "grefresh"):
+            return f"lot:game:{parts[2]}"
+        if len(parts) >= 3 and parts[0] == "lot" and parts[1] in (
+                "sec", "spage", "filter", "sort", "secrefresh"):
+            return f"lot:sec:{parts[2]}"
+        if data.startswith("lot:searchres"):
+            return "lot:searchres"
+        if len(parts) >= 4 and parts[:2] == ["nat", "demp_section"]:
+            return f"nat:demp_section:{parts[2]}:{parts[3]}"
+        if len(parts) >= 3 and parts[:2] == ["nat", "demp_game"]:
+            return f"nat:demp_game:{parts[2]}"
+        if len(parts) >= 3 and parts[:2] == ["nat", "demp_cb_games"]:
+            return f"nat:demp_cb_games:{parts[2]}"
+        if data.startswith(("nat:demp_add", "nat:demp_mass_pick")):
+            return data.rsplit(":", 1)[0]
+        if data.startswith("del:photos"):
+            return "del:photos"
+        if data.startswith("del:add_lot"):
+            return "del:add_lot"
+        if data.startswith("del:page"):
+            return "menu:delivery"
+        if data.startswith("blk:page"):
+            return "menu:blacklist"
+        if data.startswith("usr:page"):
+            return "menu:users"
+        if data.startswith("ans:cmd_page"):
+            return "ans:commands"
+        if data.startswith("ans:page"):
+            return "ans:rules"
+        if data.startswith("plg:page"):
+            return "menu:main"
+        return data
+
+    @classmethod
+    def _nav_kind(cls, data: str) -> str:
+        if data == "menu:main" or data.startswith("plg:"):
+            return "reset"
+        if cls._NAV_TRANSIENT_RE.search(data):
+            return "transient"
+        if cls._NAV_ACTION_RE.search(data):
+            return "action"
+        if re.search(r":(page|spage|gpage|filter|sort)(:|$)", data) \
+                or data.startswith(("lot:games:", "del:photos:",
+                                    "nat:demp_add:", "nat:demp_mass_pick:")):
+            return "same"
+        return "nav"
+
+    @staticmethod
+    def _nav_head(text: str) -> str:
+        plain = re.sub(r"<[^>]+>", "", text or "").strip()
+        return plain.split("\n")[0][:80] if plain else ""
+
+    def _nav_frame(self, chat_id: int, route: str, callback: str,
+                   text: str, rows) -> dict:
+        return {
+            "route": route, "callback": callback, "text": text,
+            "rows": [list(row) for row in (rows or [])],
+            "head": self._nav_head(text),
+            "selecting": getattr(self, "_lot_selection", {}).get(
+                chat_id) is not None,
+        }
 
     def _nav_record(self, chat_id: int, text: str, rows,
                     screen_id: str | None, fresh: bool = False,
-                    explicit_id: bool = False) -> None:
-        """Записать показанный экран в стек навигации чата.
-
-        Стек хранит снапшоты экранов (текст + кнопки), а не только
-        callback: назад возвращает именно на экран, откуда пришли.
-        Приглашения ввода, подтверждения и загрузки — transient:
-        в стек не попадают, назад с результата ведёт мимо них.
-        """
-        fallback = None
-        has_cancel = False
-        for row in rows or []:
-            for label, data in row:
-                label_s = str(label)
-                # ⬅️ без подписи — пагинация, не кнопка назад.
-                if (label_s.startswith("⬅️") and label_s.strip() != "⬅️"
-                        and fallback is None):
-                    fallback = str(data)
-                if (str(data) == "panel:cancel"
-                        or "Отмена" in label_s or "⬅️ Нет" in label_s):
-                    has_cancel = True
-        # Transient — только маленький экран с отменой (приглашение
-        # ввода/подтверждение). Обычный раздел, где одна из кнопок
-        # ведёт на подтверждение (nat:confirm в «Заказы и отзывы»),
-        # transient НЕ является.
-        kind = "transient" if has_cancel and len(rows or []) <= 2 \
-            else "screen"
+                    transient: bool = False) -> None:
+        """Записать показанный экран в явный стек кадров чата."""
+        if not hasattr(self, "_nav_transient"):
+            self._nav_transient = {}
+            self._nav_ctx = {}
         plain = re.sub(r"<[^>]+>", "", text or "").lstrip()
+        # Прогресс/загрузка поверх владельца — transient, кроме экрана
+        # лота: его «⏳ читаю параметры» — сам кадр лота.
+        loading = ("⏳" in plain.split("\n")[1][:3]
+                   if "\n" in plain else plain.startswith("⏳"))
         if plain.startswith("⏳"):
-            kind = "loading"
-        signature = self._nav_signature(rows)
-        page_prefix = self._page_nav_prefix(rows)
-        snapshot = (text, [list(row) for row in (rows or [])])
+            loading = True
+        if screen_id and str(screen_id).startswith("lot:info:"):
+            loading = False
+        # Подтверждение с кнопками «Да/Нет» — transient в любом разделе.
+        labels = [str(label) for row in (rows or []) for label, _d in row]
+        confirm = len(rows or []) <= 3 and any(
+            "Отмена" in label or label.startswith("⬅️ Нет")
+            for label in labels)
+        if fresh:
+            self._nav_stack[chat_id] = []
+            self._nav_transient.pop(chat_id, None)
+            self._nav_current[chat_id] = self._nav_frame(
+                chat_id, "menu:main", "menu:main", text, rows)
+            return
+        ctx = self._nav_ctx.get(chat_id)
+        if ctx and ctx.get("kind") == "reset":
+            self._nav_stack[chat_id] = []
+            self._nav_transient.pop(chat_id, None)
+            if getattr(self, "_lot_selection", None):
+                self._lot_selection.pop(chat_id, None)
+            self._nav_current[chat_id] = self._nav_frame(
+                chat_id, "menu:main", "menu:main", text, rows)
+            return
+        if transient or loading or confirm or (
+                ctx and ctx.get("kind") == "transient"):
+            if self._nav_current.get(chat_id) is not None:
+                self._nav_transient[chat_id] = (text, rows)
+            return
         current = self._nav_current.get(chat_id)
-        if fresh or current is None:
-            if fresh:
-                self._nav_stack[chat_id] = []
-            self._nav_current[chat_id] = (screen_id, signature, kind,
-                                          fallback, snapshot, page_prefix)
+        if ctx is None:
+            # Фоновый рендер (прогресс скана, финал массовой операции,
+            # результат из потока): стек не трогаем. Совпал с текущим
+            # экраном — обновили снапшот и сняли transient; нет —
+            # это результат поверх текущего, назад вернёт на него.
+            if current is None:
+                self._nav_current[chat_id] = self._nav_frame(
+                    chat_id, screen_id or "menu:main",
+                    screen_id or "menu:main", text, rows)
+            elif screen_id and screen_id == current["route"] or \
+                    self._nav_head(text) == current["head"]:
+                current.update(text=text, rows=[list(r) for r in rows or []],
+                               head=self._nav_head(text))
+                self._nav_transient.pop(chat_id, None)
+            else:
+                self._nav_transient[chat_id] = (text, rows)
             return
-        (cur_id, cur_sig, cur_kind, cur_fallback, cur_snapshot,
-         cur_page_prefix) = current
-        if chat_id in self._nav_suppress_push:
-            # Рендер по кнопке Назад: уровень стека не растёт.
-            self._nav_suppress_push.discard(chat_id)
-            self._nav_current[chat_id] = (screen_id, signature, kind,
-                                          fallback, snapshot, page_prefix)
+        if ctx.get("kind") == "replay":
+            ctx["head"] = self._nav_head(text)
+            if current is not None:
+                current.update(text=text,
+                               rows=[list(r) for r in rows or []],
+                               head=self._nav_head(text))
             return
-        same_page_list = (page_prefix is not None
-                          and page_prefix == cur_page_prefix)
-        if (signature == cur_sig or same_page_list) \
-                and kind == cur_kind:
-            # Тот же экран перерисован (тоггл, пагинация, прогресс,
-            # заметка сверху): уровень стека не растёт, снапшот
-            # обновляем свежим видом экрана. Id сохраняем, кроме
-            # листания страниц: тогда id — текущая страница, чтобы
-            # назад из вложенного экрана вернул на неё же, а не на
-            # первую страницу списка.
-            new_id = cur_id
-            if same_page_list and screen_id \
-                    and str(screen_id).startswith(page_prefix + ":"):
-                new_id = screen_id
-            self._nav_current[chat_id] = (new_id, signature, kind,
-                                          fallback or cur_fallback,
-                                          snapshot, page_prefix)
-            return
-        if cur_kind in ("transient", "loading"):
-            # Уходим с приглашения/подтверждения/загрузки на результат:
-            # назад должен вести не на них, а на экран до них.
-            owner_id = None
-            if kind == "screen":
-                # Результат — экран, уже лежащий в стеке (владелец
-                # приглашения ввода, список после удаления и т.п.):
-                # его запись и всё выше снимаем, иначе «Назад» со
-                # следующего экрана вернёт на него второй раз
-                # (правка лота → назад к лотам → назад снова в лот).
+        data = ctx.get("data") or ""
+        kind = ctx.get("kind") or "nav"
+        route = self._nav_route(screen_id or data)
+        if kind == "same" and current is not None \
+                and route != current["route"]:
+            # Вход в список с пагинацией — навигация, а не листание:
+            # листанием считается только тот же маршрут.
+            kind = "nav"
+        if kind in ("action", "same", "input"):
+            if data == "lot:sel:cancel" and current is not None and \
+                    self._nav_head(text) == current["head"]:
+                # Отмена выбора на том же списке: кадры режима выбора
+                # из стека убираем, иначе «Назад» вернёт в выбор.
+                stack = self._nav_stack.get(chat_id) or []
+                self._nav_stack[chat_id] = [
+                    f for f in stack if not f.get("selecting")]
+                current["selecting"] = False
+                current.update(text=text,
+                               rows=[list(r) for r in rows or []],
+                               head=self._nav_head(text))
+                self._nav_transient.pop(chat_id, None)
+                return
+            # Действие/пагинация/ввод: владелец остаётся текущим.
+            # Исключение — возврат на экран из стека после удаления
+            # или создания: тогда снимаем кадры до него.
+            if kind != "same" and (kind == "input" or self._NAV_RETURN_RE.search(data)):
                 stack = self._nav_stack.get(chat_id) or []
                 for idx in range(len(stack) - 1, -1, -1):
-                    if stack[idx][2] == signature:
-                        owner_id = stack[idx][0]
+                    if stack[idx]["route"] == route or \
+                            stack[idx]["head"] == self._nav_head(text):
+                        self._nav_current[chat_id] = stack[idx]
                         del stack[idx:]
-                        break
-            if kind == "screen" and explicit_id and screen_id:
-                new_id = screen_id
+                        current = self._nav_current[chat_id]
+                        current.update(
+                            text=text, rows=[list(r) for r in rows or []],
+                            head=self._nav_head(text),
+                            callback=screen_id or data)
+                        self._nav_transient.pop(chat_id, None)
+                        return
+            if current is None:
+                self._nav_current[chat_id] = self._nav_frame(
+                    chat_id, route, screen_id or data, text, rows)
             else:
-                new_id = owner_id or fallback or screen_id
-            self._nav_current[chat_id] = (new_id, signature, kind,
-                                          fallback, snapshot, page_prefix)
+                # Ввод мог увести на новый экран (результаты поиска,
+                # подтверждение создания правила): explicit screen_id
+                # или другой заголовок при input — новый кадр.
+                if kind == "input" and (
+                        (screen_id and route != current["route"]) or
+                        self._nav_head(text) != current["head"]):
+                    self._nav_stack.setdefault(chat_id, []).append(current)
+                    self._nav_current[chat_id] = self._nav_frame(
+                        chat_id, route, screen_id or data, text, rows)
+                else:
+                    current.update(
+                        text=text, rows=[list(r) for r in rows or []],
+                        head=self._nav_head(text))
+                    if kind == "same":
+                        current["callback"] = data
+            self._nav_transient.pop(chat_id, None)
             return
-        if kind == "screen" and explicit_id and screen_id:
-            # Возврат на экран-владелец обычным рендером (полный экран
-            # лота после «⏳ читаю параметры», тоггл и т.п.): запись
-            # владельца в стеке больше не нужна, назад должен вести
-            # на экран до него, а не на него же ещё раз.
-            stack = self._nav_stack.get(chat_id) or []
-            if stack and stack[-1][0] == screen_id \
-                    and stack[-1][2] == signature:
-                stack.pop()
-                self._nav_current[chat_id] = (screen_id, signature, kind,
-                                              fallback, snapshot,
-                                              page_prefix)
-                return
-        back_target = cur_id or cur_fallback or "menu:main"
-        if back_target != screen_id:
+        # Навигация: новый кадр, прежний — в стек. Тот же маршрут
+        # (обновить, старая кнопка раздела) — просто перерисовка.
+        if current is not None and current["route"] == route:
+            current.update(text=text, rows=[list(r) for r in rows or []],
+                           head=self._nav_head(text),
+                           callback=screen_id or data)
+            self._nav_transient.pop(chat_id, None)
+            return
+        if current is not None:
             stack = self._nav_stack.setdefault(chat_id, [])
-            entry = (back_target, cur_snapshot, cur_sig, cur_kind,
-                     cur_fallback)
-            if not stack or stack[-1][0] != back_target \
-                    or stack[-1][2] != cur_sig:
-                stack.append(entry)
+            if not stack or stack[-1] is not current:
+                stack.append(current)
             del stack[:-30]
-        self._nav_current[chat_id] = (screen_id or fallback, signature,
-                                      kind, fallback, snapshot, page_prefix)
+        self._nav_current[chat_id] = self._nav_frame(
+            chat_id, route, screen_id or data, text, rows)
+        self._nav_transient.pop(chat_id, None)
+
+    def _nav_render_snapshot(self, call: Any, frame: dict) -> None:
+        chat_id = call.message.chat.id
+        self._panel_screen[chat_id] = frame["callback"]
+        self._rendering_for[chat_id] = frame["callback"]
+        # Снапшот рендерим напрямую, без записи в стек и без API:
+        # назад мгновенный и ровно туда, откуда пришли.
+        self._nav_ctx[chat_id] = {"kind": "replay", "data": frame["callback"]}
+        try:
+            self._show(chat_id, frame["text"], frame["rows"],
+                       call.message.message_id,
+                       screen_id=frame["callback"])
+        finally:
+            self._nav_ctx.pop(chat_id, None)
 
     def _nav_back(self, call: Any) -> None:
-        """Кнопка «Назад»/«Отмена»: возврат по стеку в меню-источник."""
+        """Кнопка «Назад»/«Отмена»: предыдущий кадр стека, точно и сразу."""
         chat_id = call.message.chat.id
         self._pending.pop(call.from_user.id, None)
+        if not hasattr(self, "_nav_transient"):
+            self._nav_transient = {}
+            self._nav_ctx = {}
+        current = self._nav_current.get(chat_id)
+        if chat_id in self._nav_transient and current is not None:
+            # Ввод/подтверждение/прогресс/результат: назад — владелец.
+            self._nav_transient.pop(chat_id, None)
+            self._nav_render_snapshot(call, current)
+            return
         stack = self._nav_stack.get(chat_id) or []
-        entry = stack.pop() if stack else None
-        if entry is None:
-            current = self._nav_current.get(chat_id)
-            fallback = current[3] if current else None
-            target = fallback if fallback and fallback not in (
-                "panel:back", "panel:cancel") else "menu:main"
-            self._nav_suppress_push.add(chat_id)
-            self._handle_callback(_FakeCall(call, target))
+        if not stack:
+            self._nav_stack[chat_id] = []
+            self._nav_transient.pop(chat_id, None)
+            self._nav_current.pop(chat_id, None)
+            if getattr(self, "_lot_selection", None):
+                self._lot_selection.pop(chat_id, None)
+            self.show_main_menu(chat_id, call.message.message_id)
             return
-        target, snapshot = entry[0], entry[1]
-        self._nav_suppress_push.add(chat_id)
-        if snapshot and self._NAV_ACTION_RE.search(str(target)):
-            # Цель — действие, а не экран: рендерим снапшот, действие
-            # второй раз не выполняем.
-            self._rendering_for[chat_id] = target
-            self._show(chat_id, snapshot[0], snapshot[1],
-                       call.message.message_id, screen_id=target)
-            return
-        self._handle_callback(_FakeCall(call, target))
+        target = stack.pop()
+        # Вышли из режима выбора назад — выбор сбрасывается.
+        if current is not None and current.get("selecting") \
+                and not target.get("selecting"):
+            if getattr(self, "_lot_selection", None):
+                self._lot_selection.pop(chat_id, None)
+        self._nav_current[chat_id] = target
+        self._nav_transient.pop(chat_id, None)
+        callback = target["callback"]
+        if self._NAV_REPLAY_RE.search(str(callback)) \
+                and not target.get("selecting"):
+            # Дешёвый экран из кэша: перерисуем свежими данными, но
+            # стек заморожен, а если рендер ушёл не туда — снапшот.
+            self._panel_screen[chat_id] = callback
+            self._rendering_for[chat_id] = callback
+            ctx = {"kind": "replay", "data": callback}
+            self._nav_ctx[chat_id] = ctx
+            try:
+                self._handle_callback(_FakeCall(call, callback))
+            except Exception:  # noqa: BLE001
+                logger.debug("Свежий рендер по Назад не удался",
+                             exc_info=True)
+                ctx["head"] = None
+            finally:
+                self._nav_ctx.pop(chat_id, None)
+            if ctx.get("head") == target["head"]:
+                return
+            # Рендер не совпал с кадром: показываем точный снапшот.
+            self._nav_current[chat_id] = target
+        self._nav_render_snapshot(call, target)
+
 
     def _show(self, chat_id: int, text: str, rows: list[list[tuple[str, str]]] | None = None,
               message_id: int | None = None, fresh: bool = False,
-              screen_id: str | None = None) -> None:
+              screen_id: str | None = None,
+              transient: bool = False) -> None:
         """Показать экран панели.
 
         Обычные переходы редактируют текущее панельное сообщение.
@@ -629,6 +791,7 @@ class TelegramPanel(PanelExtraMixin):
         Кнопки «⬅️ …» (кроме «В меню») ведут по стеку навигации.
         """
         notes = self._panel_notes.pop(chat_id, [])
+        clean_text = text
         if notes:
             text = "\n".join(notes) + "\n\n" + text
         original_rows = rows
@@ -640,9 +803,8 @@ class TelegramPanel(PanelExtraMixin):
                        and str(label).strip() != "⬅️"
                        else data)
                       for label, data in row] for row in rows]
-        self._nav_record(chat_id, text, original_rows,
-                         screen_id or self._rendering_for.get(chat_id),
-                         fresh=fresh, explicit_id=screen_id is not None)
+        self._nav_record(chat_id, clean_text, original_rows,
+                         screen_id, fresh=fresh, transient=transient)
         markup = self._keyboard(rows) if rows else None
         if fresh:
             sent = self.bot.send_message(chat_id, text, reply_markup=markup)
@@ -699,7 +861,7 @@ class TelegramPanel(PanelExtraMixin):
         if rows is None:
             rows = [[("⬅️ Отмена", "panel:cancel")]] if self._pending \
                 else [[("⬅️ Назад", "panel:back")]]
-        self._show(chat_id, text, rows)
+        self._show(chat_id, text, rows, transient=True)
 
     def _on_panel_screen(self, chat_id: int, *prefixes: str) -> bool:
         """Админ сейчас именно на одном из этих экранов и не ждёт ввода.
@@ -1322,6 +1484,26 @@ class TelegramPanel(PanelExtraMixin):
 
     # ------------------------------------------------------------------ кнопки
     def _handle_callback(self, call: Any) -> None:
+        # Контекст нажатия для навигации: классификация callback
+        # определяет, вырастет ли стек, останется владелец или
+        # покажется transient. Вложенные вызовы (модуль → экран
+        # функции, перерисовка по Назад) контекст не перезатирают.
+        chat_id = call.message.chat.id
+        if not hasattr(self, "_nav_ctx"):
+            self._nav_ctx = {}
+            self._nav_transient = {}
+        if chat_id in self._nav_ctx:
+            self._handle_callback_inner(call)
+            return
+        data = call.data or ""
+        self._nav_ctx[chat_id] = {"kind": self._nav_kind(data),
+                                  "data": data}
+        try:
+            self._handle_callback_inner(call)
+        finally:
+            self._nav_ctx.pop(chat_id, None)
+
+    def _handle_callback_inner(self, call: Any) -> None:
         data = call.data or ""
         # Кнопки нативной синхронизации в группе (подтверждения,
         # заготовки) — не панельное сообщение, обрабатывает модуль.
@@ -2783,6 +2965,20 @@ class TelegramPanel(PanelExtraMixin):
 
     # ------------------------------------------------------------------ текстовый ввод
     def _handle_pending(self, message: Any, pending: dict[str, Any]) -> None:
+        chat_id = message.chat.id
+        if not hasattr(self, "_nav_ctx"):
+            self._nav_ctx = {}
+            self._nav_transient = {}
+        if chat_id in self._nav_ctx:
+            self._handle_pending_inner(message, pending)
+            return
+        self._nav_ctx[chat_id] = {"kind": "input", "data": "input"}
+        try:
+            self._handle_pending_inner(message, pending)
+        finally:
+            self._nav_ctx.pop(chat_id, None)
+
+    def _handle_pending_inner(self, message: Any, pending: dict[str, Any]) -> None:
         if self._handle_pending_extra(message, pending):
             return
         action = pending.get("action")

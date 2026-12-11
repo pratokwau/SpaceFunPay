@@ -4868,7 +4868,13 @@ class PanelExtraMixin:
                                                 "return": ret}
                 self._goto_lot_callback(ret, chat_id, message_id)
             elif sub == "cancel":
+                # Отмена выбора остаётся на текущем списке (игра/раздел),
+                # а не прыгает на экран входа в выбор.
+                cur = (getattr(self, "_nav_current", None) or {}).get(chat_id)
                 ret = self._selection_return(chat_id)
+                if cur and str(cur.get("callback", "")).startswith(
+                        ("lot:game:", "lot:sec:", "lot:searchres")):
+                    ret = str(cur["callback"])
                 self._lot_selection.pop(chat_id, None)
                 self._goto_lot_callback(ret, chat_id, message_id)
             elif sub == "clear":

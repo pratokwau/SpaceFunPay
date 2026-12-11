@@ -80,7 +80,7 @@ class TopicEmojiOnOrderTest(ChatSyncBase):
         self.assertEqual(len(self.edits), 1)  # обычное сообщение — троттлинг
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.39")
+        self.assertEqual(__version__, "1.9.40")
 
 
 if __name__ == "__main__":

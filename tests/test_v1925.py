@@ -21,7 +21,7 @@ from spacefunpay.support_tickets import AI_MODELS, _g4f_create  # noqa: E402
 
 class TestVersionAndChain(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.39")
+        self.assertEqual(__version__, "1.9.40")
 
     def test_gpt4o_not_first(self):
         # gpt-4o через g4f требует Chrome — на сервере его нет.

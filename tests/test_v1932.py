@@ -26,7 +26,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestLotZakup(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.33")
+        self.assertEqual(__version__, "1.9.34")
 
     def message(self, text):
         return SimpleNamespace(

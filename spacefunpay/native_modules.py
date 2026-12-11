@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import templates
+from .donatov import Donatov
 from .schedules import Scheduler
 from .support_tickets import build_ticket_texts, classify_chat_with_ai
 
@@ -79,6 +80,9 @@ DEFAULT_NATIVE: dict[str, Any] = {
     # (1.9.20, с 1.9.23 без автоотправки — support режет IP сервера).
     "support_tickets": {"enabled": True, "threshold_hours": 24,
                         "ai_enabled": True},  # ИИ-анализ чатов g4f (1.9.21)
+    # Donatov (1.9.34): поставщик части товаров (Telegram Stars и т.п.),
+    # цены сверяются по расписанию, закуп правила обновляется сам.
+    "donatov": {"interval_minutes": 60, "threshold": 1},
     "price_optimizer": {
         "enabled": False,
         "mode": "notify",          # notify | auto (auto — менять цены)
@@ -497,6 +501,15 @@ class NativeModules:
             "support_preview": None,  # {at, list1, list2, reasons}
         }
         self._sleep = time.sleep
+        self.donatov = Donatov(
+            self.base_dir,
+            get_purchase=lambda lot_id: float(
+                (self.price_rules().get(str(lot_id)) or {})
+                .get("purchase_price") or 0),
+            set_purchase=lambda lot_id, price: self.update_price_rule(
+                lot_id, purchase_price=round(float(price), 2)),
+            sale_price_label=self._donatov_sale_label,
+            notify=lambda text, **kw: self._notify_admin(text, **kw))
         self.load_state()
 
     # Последние запуски циклов живут в расписаниях (переживают рестарт).
@@ -938,6 +951,12 @@ class NativeModules:
                 and self.scheduler.due_and_mark("sbp_rates", now):
             self.refresh_sbp_rates(now=now)
         self._due_support_texts(now)
+        # Donatov: сверка цен поставщика по расписанию (дефолт раз в
+        # час, та же настройка в «⏰ Время»); закуп обновляется сам,
+        # цены на FunPay двигает демпинг по новому полу.
+        if self.donatov.load() \
+                and self.scheduler.due_and_mark("donatov", now):
+            self.check_donatov(now=now)
         cfg = self.settings("price_optimizer")
         # Расписание проверки цен задаёт Maxim (интервал в демпинге или
         # «⏰ Время», либо время суток); применяется без рестарта.
@@ -945,6 +964,39 @@ class NativeModules:
                 self.state.get("price_backoff_until") or 0) \
                 and self.scheduler.due_and_mark("demping", now):
             self.price_cycle()
+
+    def _donatov_sale_label(self, lot_id: str, purchase: float) -> str:
+        """Расчётная цена продажи от нового закупа для уведомления."""
+        rule = dict(self.price_rules().get(str(lot_id)) or {})
+        rule["purchase_price"] = purchase
+        cache = {}
+        if self.engine is not None:
+            try:
+                cache = {str(lot.get("id")): lot
+                         for lot in self.engine.cached_lots()}
+            except Exception:  # noqa: BLE001
+                cache = {}
+        sub_id = self._rule_subcategory(str(lot_id), rule, cache)
+        coef = self.sbp_coefficient(sub_id) if sub_id else None
+        breakdown = self.floor_breakdown(
+            rule, coef, self.rule_game_key(lot_id, cache))
+        if not breakdown:
+            return ""
+        label = f"{breakdown['base_needed']:g} ₽"
+        if coef:
+            label += f" (по СБП {breakdown['floor']:g} ₽)"
+        return label
+
+    def check_donatov(self, now: float | None = None) -> dict[str, int]:
+        cfg = self.settings("donatov")
+        try:
+            threshold = max(0.0, float(cfg.get("threshold", 1)))
+        except (TypeError, ValueError):
+            threshold = 1.0
+        stats = self.donatov.check(threshold=threshold, now=now)
+        if stats["checked"] or stats["errors"]:
+            logger.info("Donatov: цены проверены %s", stats)
+        return stats
 
     def _order_status(self, order_id: str) -> str | None:
         if self.account is None:

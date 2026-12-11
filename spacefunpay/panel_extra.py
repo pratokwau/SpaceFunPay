@@ -419,6 +419,9 @@ class PanelExtraMixin:
         elif key == "raise":
             note = ("\nТа же настройка, что интервал проверки в "
                     "разделе «⬆️ Поднятие лотов».\n")
+        elif key == "donatov":
+            note = ("\nТа же настройка, что интервал проверки в "
+                    "разделе «🏪 Donatov».\n")
         elif key == "lots_scan":
             note = ("\nПолный скан всех игр обновляет кэш своих лотов "
                     "(как ручная сверка в «Мои лоты»). Скан долгий, "
@@ -441,6 +444,7 @@ class PanelExtraMixin:
             "trade_mode": [("Каждые 5 минут", 300),
                            ("Каждые 15 минут", 900)],
             "sras": [("Каждые 15 минут", 900), ("Каждый час", 3600)],
+            "donatov": [("Каждый час", 3600), ("Каждые 6 часов", 21600)],
         }.get(key, [])
         preset_row = []
         for label, seconds in presets:
@@ -1304,6 +1308,110 @@ class PanelExtraMixin:
         "support": "menu:orders",
         "sras": "menu:funpay", "old": "menu:status", "stats": "menu:status",
     }
+
+
+    # --- Donatov: поставщик части товаров (1.9.34) -------------------------
+    def _show_donatov(self, chat_id: int,
+                      message_id: int | None = None) -> None:
+        native = self.native
+        cfg = native.settings("donatov")
+        bindings = native.donatov.load()
+        rules = native.price_rules()
+        lines = ["🏪 <b>Donatov</b>", "",
+                 "Цены поставщика donatov.net для выбранных лотов: "
+                 "бот сверяет их по расписанию и сам обновляет закуп "
+                 "в демпинге, цена продажи пересчитывается по твоей "
+                 "формуле.", ""]
+        rows = []
+        if not bindings:
+            lines.append("Привязок пока нет.")
+        for lot_id, binding in sorted(bindings.items()):
+            cached = {}
+            try:
+                cached = self.engine.lots_cache.get_lot(lot_id) or {}
+            except Exception:  # noqa: BLE001
+                cached = {}
+            title = str(cached.get("title") or binding.get("title")
+                        or f"Лот {lot_id}")
+            purchase = float((rules.get(lot_id) or {})
+                             .get("purchase_price") or 0)
+            last = binding.get("last_check")
+            when = (datetime.fromtimestamp(float(last)).strftime(
+                "%d.%m %H:%M") if last else "ещё не проверялось")
+            lines.append(
+                f"🏷 {_esc(title)} (#{lot_id})\n"
+                f"   donatov.net/{_esc(binding.get('slug') or '')} · "
+                f"пакет {_esc(binding.get('label') or binding.get('nominal') or '—')}\n"
+                f"   🛒 закуп: {purchase:g} ₽ · проверка: {when}")
+            rows.append([(f"🗑 Отвязать: {clip_label(title, 40)}",
+                          f"don:unbind:{lot_id}")])
+        lines += ["",
+                  f"⏱ Проверка: {format_spec(self._scheduler().get_spec('donatov'))}",
+                  f"🎚 Порог изменения: {float(cfg.get('threshold', 1)):g} ₽ "
+                  "(мельче не дёргаем закуп)"]
+        rows.append([("➕ Привязать лот", "don:add"),
+                     ("🔄 Проверить сейчас", "don:check")])
+        rows.append([("⏱ Интервал проверки", "don:interval"),
+                     ("🎚 Порог изменения", "don:threshold")])
+        rows.append(self._back_row())
+        self._show(chat_id, "\n".join(lines), rows, message_id,
+                   screen_id="menu:donatov")
+
+    def _callback_donatov(self, data: str, chat_id: int,
+                          message_id: int, user_id: int) -> None:
+        native = self.native
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "add":
+            self._pending[user_id] = {"action": "don_lot_search",
+                                      "data": {}}
+            self._screen(chat_id, "🏪 Напиши название лота или его ID — "
+                                  "найду в кэше своих лотов. "
+                                  "/cancel — отмена.")
+        elif action == "pick" and len(parts) > 2:
+            lot_id = parts[2]
+            cached = self.engine.lots_cache.get_lot(lot_id) or {}
+            self._pending[user_id] = {
+                "action": "don_bind",
+                "data": {"lot_id": lot_id,
+                         "title": str(cached.get("title") or "")}}
+            self._screen(
+                chat_id,
+                f"🏷 {_esc(cached.get('title') or lot_id)}\n\n"
+                "Пришли страницу donatov и номинал пакета, например:\n"
+                "<code>telegram-stars 50</code>\n"
+                "или ссылку: <code>https://donatov.net/telegram-stars 50</code>"
+                "\n/cancel — отмена.")
+        elif action == "unbind" and len(parts) > 2:
+            native.donatov.unbind(parts[2])
+            self._toast(chat_id, "✅ Привязка удалена, закуп остался как был")
+            self._show_donatov(chat_id, message_id)
+        elif action == "check":
+            self._show(chat_id, "🏪 Проверяю цены donatov.net…",
+                       [[("⬅️ Назад", "menu:donatov")]], message_id)
+
+            def _work() -> None:
+                stats = native.check_donatov()
+                self._note(chat_id,
+                           f"🏪 Donatov: проверено {stats['checked']}, "
+                           f"закупов обновлено {stats['changed']}, "
+                           f"ошибок {stats['errors']}.")
+                if self._on_panel_screen(chat_id, "menu:donatov", "don:"):
+                    self._show_donatov(chat_id)
+            threading.Thread(target=_work, daemon=True).start()
+        elif action == "interval":
+            self._pending[user_id] = {"action": "don_interval", "data": {}}
+            self._screen(chat_id, "⏱ Как часто проверять цены donatov? "
+                                  "Например «каждый час» или «30 минут» "
+                                  "(минимум 15 минут). /cancel — отмена.")
+        elif action == "threshold":
+            self._pending[user_id] = {"action": "don_threshold", "data": {}}
+            self._screen(chat_id, "🎚 Порог изменения цены в рублях: "
+                                  "закуп обновится, только если цена "
+                                  "donatov изменилась больше порога. "
+                                  "Например 1. /cancel — отмена.")
+        else:
+            self._show_donatov(chat_id, message_id)
 
     def _show_native(self, chat_id: int, message_id: int | None = None) -> None:
         # Совместимость: раздела «Встроенные модули» больше нет.
@@ -2766,6 +2874,111 @@ class PanelExtraMixin:
 
         def done() -> None:
             self._pending.pop(user_id, None)
+
+
+        if action in ("don_lot_search", "don_bind", "don_interval",
+                      "don_threshold"):
+            native = getattr(self, "native", None)
+            if native is None:
+                done()
+                return True
+            if action == "don_lot_search":
+                results = self.engine.lots_cache.search_lots(text)
+                if not results:
+                    self._screen(chat_id, "Ничего не нашлось в кэше лотов. "
+                                          "Ещё раз или /cancel.")
+                    return True
+                done()
+                rows = []
+                for lot in results[:8]:
+                    where = " → ".join(
+                        x for x in (lot.get("category_name"),
+                                    lot.get("subcategory_name")) if x)
+                    rows.append([(
+                        clip_label(f"{lot.get('title') or lot.get('id')}"
+                                   + (f" · {where}" if where else ""), 60),
+                        f"don:pick:{lot.get('id')}")])
+                rows.append([("⬅️ Назад", "menu:donatov")])
+                self._show(chat_id,
+                           f"🏪 <b>Какой лот привязать к Donatov?</b>\n\n"
+                           f"Найдено: {len(results)}", rows)
+                return True
+            if action == "don_bind":
+                from .donatov import normalize_slug
+                bits = text.split()
+                slug = normalize_slug(bits[0]) if bits else ""
+                nominal = None
+                if len(bits) > 1:
+                    try:
+                        nominal = float(bits[1].replace(",", "."))
+                    except ValueError:
+                        nominal = None
+                if not slug or nominal is None:
+                    self._screen(chat_id, "Нужно: страница и номинал, "
+                                          "например <code>telegram-stars "
+                                          "50</code>. Ещё раз или /cancel.")
+                    return True
+                lot_id = str(data.get("lot_id") or "")
+                cached = self.engine.lots_cache.get_lot(lot_id) or {}
+                # Правило демпинга нужно, чтобы было куда писать закуп:
+                # нет — создаём из лота и шаблона, как массовое добавление.
+                if lot_id not in native.price_rules():
+                    from .native_modules import build_rule_from_lot
+                    sub_id = cached.get("subcategory_id")
+                    coef = (native.sbp_coefficient(int(sub_id))
+                            if sub_id else None)
+                    rule = build_rule_from_lot(
+                        cached, native.settings("price_optimizer"), coef)
+                    rules = native.price_rules()
+                    rules[lot_id] = rule
+                    native.save_price_rules(rules)
+                native.donatov.bind(lot_id, slug, nominal=nominal,
+                                    title=str(cached.get("title")
+                                              or data.get("title") or ""))
+                done()
+                self._note(chat_id, "✅ Привязано. Проверяю цену…")
+
+                def _first_check() -> None:
+                    stats = native.check_donatov()
+                    self._note(chat_id,
+                               f"🏪 Donatov: проверено {stats['checked']}, "
+                               f"закупов обновлено {stats['changed']}, "
+                               f"ошибок {stats['errors']}.")
+                    if self._on_panel_screen(chat_id, "menu:donatov",
+                                             "don:"):
+                        self._show_donatov(chat_id)
+                threading.Thread(target=_first_check, daemon=True).start()
+                self._show_donatov(chat_id)
+                return True
+            if action == "don_interval":
+                spec = parse_schedule_input(text)
+                if not spec or spec.get("mode") != "interval":
+                    self._screen(chat_id, "Не понял интервал. Например "
+                                          "«каждый час». /cancel — отмена.")
+                    return True
+                self._scheduler().set_spec("donatov", spec)
+                done()
+                self._note(chat_id, "⏱ Проверка Donatov: "
+                                    + format_spec(
+                                        self._scheduler().get_spec(
+                                            "donatov")))
+                self._show_donatov(chat_id)
+                return True
+            if action == "don_threshold":
+                try:
+                    value = float(text.replace(",", ".").replace("₽", "")
+                                  .strip())
+                    if value < 0:
+                        raise ValueError
+                except ValueError:
+                    self._screen(chat_id, "Нужна сумма от 0, например 1. "
+                                          "Ещё раз или /cancel.")
+                    return True
+                native.set_setting("donatov", "threshold", round(value, 2))
+                done()
+                self._note(chat_id, f"🎚 Порог изменения Donatov: {value:g} ₽")
+                self._show_donatov(chat_id)
+                return True
 
         if action == "seller_command_name":
             command = self.config.normalize_seller_command(text)

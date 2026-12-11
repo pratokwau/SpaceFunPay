@@ -63,6 +63,12 @@ ACTIONS: dict[str, dict[str, Any]] = {
         "min_seconds": 60,
         "optional": False,
     },
+    "donatov": {
+        "title": "🏪 Donatov: сверка цен поставщика",
+        "default": {"mode": "interval", "seconds": 3600},
+        "min_seconds": 900,
+        "optional": False,
+    },
     "sras": {
         "title": "⭐ Проверка SRAS",
         "default": {"mode": "interval", "seconds": 900},
@@ -77,6 +83,7 @@ _INTERVAL_SOURCES = {
     "demping": ("native.price_optimizer", "interval_minutes", 60),
     "sbp_rates": ("native.price_optimizer", "sbp_interval_minutes", 60),
     "raise": ("raise", "check_interval_seconds", 1),
+    "donatov": ("native.donatov", "interval_minutes", 60),
 }
 
 _UNIT_SECONDS = {

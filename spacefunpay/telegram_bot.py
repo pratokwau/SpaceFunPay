@@ -791,7 +791,8 @@ class TelegramPanel(PanelExtraMixin):
             [(tr(lang, "notify"), "menu:notify"), (tr(lang, "funpay"), "menu:funpay")],
             [(tr(lang, "users"), "menu:users"),
              (tr(lang, "update"), "menu:update")],
-            [(tr(lang, "settings"), "menu:settings")],
+            [(tr(lang, "settings"), "menu:settings"),
+             ("🏪 Donatov", "menu:donatov")],
         ]
 
     def show_status(self, chat_id: int,
@@ -1435,6 +1436,10 @@ class TelegramPanel(PanelExtraMixin):
             self._show_orders(chat_id, message_id)
         elif data == "menu:demping":
             self._callback_native("nat:price", chat_id, message_id, user_id)
+        elif data == "menu:donatov":
+            self._show_donatov(chat_id, message_id)
+        elif data.startswith("don:"):
+            self._callback_donatov(data, chat_id, message_id, user_id)
         elif data in ("menu:modules", "menu:templates", "menu:native"):
             # Старые кнопки из сообщения прошлой версии: разделов-дублей
             # больше нет, ведём в главное меню новой структуры.

@@ -2961,7 +2961,10 @@ class PanelExtraMixin:
                     native.update_price_rule(lot_id, **{field: value})
             done()
             self._note(chat_id, "✅ Сохранено.")
-            self._show_demp_rule(chat_id, lot_id)
+            if data.get("return") == "lot":
+                self._show_lot(chat_id, lot_id)
+            else:
+                self._show_demp_rule(chat_id, lot_id)
             return True
         if action == "del_photo_number":
             match = re.fullmatch(r"(?:\$?photo=?)?(\d+)",
@@ -3667,6 +3670,48 @@ class PanelExtraMixin:
             cache = self._lot_details = {}
         return cache
 
+    def _lot_zakup(self, lot_id: str, cached: dict):
+        """Закуп лота из правила демпинга для экрана «Мои лоты».
+
+        Возвращает (строки текста, кнопка или None). Правила нет —
+        пусто. Цена продажи только текстом, кнопка одна — закуп.
+        """
+        native = getattr(self, "native", None)
+        if native is None:
+            return [], None
+        try:
+            rule = native.price_rules().get(str(lot_id))
+        except Exception:  # noqa: BLE001
+            rule = None
+        if not isinstance(rule, dict):
+            return [], None
+        purchase = float(rule.get("purchase_price") or 0)
+        sub_id = rule.get("subcategory_id") or cached.get("subcategory_id")
+        coef = None
+        if sub_id:
+            entry = (native.state.get("sbp_coef") or {}).get(str(sub_id)) or {}
+            coef = float(entry["coef"]) if entry.get("coef") else None
+        game_key = str(cached.get("category_id") or "none")
+        lines = ["\n📉 <b>Демпинг:</b>"]
+        if purchase > 0:
+            lines.append(f"🛒 Цена закупа: {purchase:.2f} ₽")
+            breakdown = native.floor_breakdown(rule, coef, game_key)
+            if breakdown is not None:
+                lines.append(
+                    f"🏷 Цена продажи (расчёт): "
+                    f"{breakdown['base_needed']:.2f} ₽")
+            floor = native.effective_min_price(
+                rule, coef, native.min_profit(),
+                cashback_applies=native.cashback_applies(game_key),
+                fee_percent=native.withdraw_fee_percent())
+            lines.append(f"🛡 Мин. цена по СБП: {floor:.2f} ₽")
+        else:
+            lines.append("🛒 Цена закупа: не задана")
+        button = (f"🛒 Цена закупа: {purchase:.2f} ₽" if purchase > 0
+                  else "🛒 Цена закупа: не задана",
+                  f"lot:zakup:{lot_id}")
+        return lines, button
+
     def _show_lot(self, chat_id: int, lot_id: str,
                   message_id: int | None = None,
                   show_description: bool = False) -> None:
@@ -3737,6 +3782,8 @@ class PanelExtraMixin:
                         "\n📝 <b>Описание (RU):</b>\n"
                         + (_esc(_short_value(detail["description_ru"], 1500))
                            if detail["description_ru"] else "<i>не задано</i>"))
+            zakup_lines, zakup_button = self._lot_zakup(lot_id, cached)
+            lines += zakup_lines
             if error:
                 lines.append(f"\n⚠️ Живые параметры не прочитались ({_esc(error)}), "
                              "показываю данные из кэша скана.")
@@ -3758,6 +3805,8 @@ class PanelExtraMixin:
                      else "⬜"),
                   f"lot:das:{lot_id}")],
             ]
+            if zakup_button:
+                rows.insert(2, [zakup_button])
             link = str(cached.get("public_link") or "")
             if link.startswith("http"):
                 rows.append([("🌐 Открыть лот на FunPay", f"url:{link}")])
@@ -4087,6 +4136,22 @@ class PanelExtraMixin:
                 if stopped else "Скан сейчас не идёт.")
             self._show_lots(chat_id, message_id,
                             self._lots_page.get(chat_id, 0))
+        elif action == "zakup":
+            rule = self.native.price_rules().get(arg) or {}
+            current = rule.get("purchase_price", "")
+            self._pending[user_id] = {
+                "action": "demp_rule_field",
+                "data": {"lot_id": arg, "field": "purchase_price",
+                         "return": "lot"}}
+            self._screen(
+                chat_id,
+                f"🛒 Цена закупа без кэшбека\n"
+                f"Сейчас: <code>{_esc(current)}</code>\n\n"
+                "Пришли обычную цену в рублях, за которую покупаешь "
+                "товар без кэшбека. Бот сам вычтет кэшбек (если режим "
+                "и игра позволяют), добавит комиссию на вывод, мин. "
+                "прибыль и ставку СБП — и поставит пол цены. "
+                "0 — убрать. /cancel — отмена.")
         elif action == "info":
             self._show_lot(chat_id, arg, message_id)
         elif action == "desc":

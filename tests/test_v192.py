@@ -44,7 +44,7 @@ class TestDempingGeneral(DempingBase):
         ]
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.31")
+        self.assertEqual(__version__, "1.9.32")
 
     def test_auto_change_reports_to_general_with_reason(self):
         self.native.save_price_rules({"111": self.rule(min_price=216.0)})

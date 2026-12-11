@@ -1,4 +1,4 @@
-"""1.9.31: после правки лота «Назад» не возвращает в тот же лот.
+"""1.9.32: после правки лота «Назад» не возвращает в тот же лот.
 
 Причина: приглашение ввода клало экран-владелец в стек, а возврат на
 него после сохранения запись не снимал (плюс экран «⏳ читаю параметры»
@@ -25,7 +25,7 @@ from spacefunpay import __version__  # noqa: E402
 
 class TestBackAfterEdit(PaginationBackBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.31")
+        self.assertEqual(__version__, "1.9.32")
 
     def message(self, text):
         return SimpleNamespace(

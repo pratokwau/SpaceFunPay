@@ -1,4 +1,4 @@
-"""1.9.31: одна тема на чат — числовой id и users-A-B не дублируются.
+"""1.9.32: одна тема на чат — числовой id и users-A-B не дублируются.
 
 Баг: сообщения FunPay несут числовой chat_id, заказы — буквенный
 node_name users-<продавец>-<покупатель>. Событие заказа создавало
@@ -27,7 +27,7 @@ NODE = "users-777-999"
 
 class DuplicateTopicTest(ChatSyncBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.31")
+        self.assertEqual(__version__, "1.9.32")
 
     def test_order_event_reuses_numeric_topic(self):
         thread = self.sync.ensure_thread(42, "Buyer")

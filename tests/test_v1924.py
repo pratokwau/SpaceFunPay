@@ -10,7 +10,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from spacefunpay import __version__  # noqa: E402
-from spacefunpay.ai_chat import (NO_LOT_TEXT, lot_id_from_link,  # noqa: E402
+from spacefunpay.ai_chat import (AI_OFF_TEXT, AI_ON_TEXT, AI_SIGNATURE,
+                                  NO_LOT_TEXT, lot_id_from_link,  # noqa: E402
                                  parse_ai_command, parse_ai_toggle)
 from spacefunpay.config import Config  # noqa: E402
 from spacefunpay.engine import EventHandler  # noqa: E402
@@ -87,7 +88,7 @@ class Base(unittest.TestCase):
 
 class TestParse(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.25")
+        self.assertEqual(__version__, "1.9.26")
 
     def test_parse_ai_command(self):
         self.assertEqual(parse_ai_command("#ai как выдача?"),
@@ -129,22 +130,28 @@ class TestAiChat(Base):
         handler = self.handler(account)
         handler.on_new_message(self.buyer("#ai а это по ID?"))
         self.assertEqual(len(account.sent), 1)
-        self.assertEqual(account.sent[0][1], NO_LOT_TEXT)
+        self.assertEqual(account.sent[0][1],
+                         f"{NO_LOT_TEXT}\n\n{AI_SIGNATURE}")
         self.assertEqual(self.ai_calls, [])
 
     def test_aioff_silence_aion_answers_again(self):
         account = FakeAccount("https://funpay.com/lots/offer?id=101")
         handler = self.handler(account)
         handler.on_new_message(self.seller("#aioff", msg_id=1))
-        self.assertEqual(account.sent, [])  # команда шаблоном не уходит
+        # Покупателю уходит только уведомление, не текст команды.
+        self.assertEqual(len(account.sent), 1)
+        self.assertIn(AI_OFF_TEXT, account.sent[0][1])
+        self.assertIn(AI_SIGNATURE, account.sent[0][1])
         self.assertFalse(self.state.ai_chat_enabled("chat1"))
         handler.on_new_message(self.buyer("#ai вопрос", msg_id=2))
-        self.assertEqual(account.sent, [])
+        self.assertEqual(len(account.sent), 1)
         self.assertEqual(self.ai_calls, [])
         handler.on_new_message(self.seller("#aion", msg_id=3))
         self.assertTrue(self.state.ai_chat_enabled("chat1"))
+        self.assertIn(AI_ON_TEXT, account.sent[-1][1])
         handler.on_new_message(self.buyer("#ai вопрос", msg_id=4))
-        self.assertEqual(len(account.sent), 1)
+        self.assertEqual(len(account.sent), 3)
+        self.assertTrue(account.sent[-1][1].endswith(AI_SIGNATURE))
         self.assertEqual(len(self.ai_calls), 1)
 
     def test_buyer_cannot_toggle(self):
@@ -195,12 +202,20 @@ class TestTopicToggle(Base):
         from spacefunpay.chat_sync import ChatSyncService as ChatSync
         sync = object.__new__(ChatSync)
         replies = []
+        buyer_sent = []
         sync.engine = SimpleNamespace(
-            handler=SimpleNamespace(state=self.state))
+            handler=SimpleNamespace(
+                state=self.state,
+                send_to_buyer=lambda cid, text: buyer_sent.append(
+                    (cid, text))))
         sync._reply = lambda message, text, markup=None: replies.append(text)
         sync._topic_message(SimpleNamespace(text="#aioff"), "chat1")
         self.assertFalse(self.state.ai_chat_enabled("chat1"))
         self.assertTrue(any("выключен" in r for r in replies))
+        # В FunPay уходит только уведомление, сама команда — нет.
+        self.assertEqual(len(buyer_sent), 1)
+        self.assertIn(AI_OFF_TEXT, buyer_sent[0][1])
+        self.assertNotIn("#aioff", buyer_sent[0][1])
         sync._topic_message(SimpleNamespace(text="#aion"), "chat1")
         self.assertTrue(self.state.ai_chat_enabled("chat1"))
 

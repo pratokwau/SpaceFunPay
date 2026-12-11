@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, templates
-from .ai_chat import (EMPTY_QUESTION_TEXT, ERROR_TEXT, NO_LOT_TEXT,
-                      ask_ai_about_lot, lot_id_from_link, parse_ai_command,
-                      parse_ai_toggle)
+from .ai_chat import (AI_OFF_TEXT, AI_ON_TEXT, EMPTY_QUESTION_TEXT,
+                      ERROR_TEXT, NO_LOT_TEXT, ask_ai_about_lot,
+                      lot_id_from_link, parse_ai_command, parse_ai_toggle,
+                      with_signature)
 from .autoresponse import AutoResponseRule, build_reply, find_rule as find_answer_rule
 from .config import Config
 from .delivery import DeliveryRule, DeliveryService, order_title
@@ -601,6 +602,13 @@ class EventHandler:
         self.state.set_ai_chat_enabled(chat_id, enabled)
         if message_id is not None:
             self.state.mark_seller_command_seen(message_id)
+        try:
+            self.send_to_buyer(
+                chat_id,
+                with_signature(AI_ON_TEXT if enabled else AI_OFF_TEXT))
+        except Exception:  # noqa: BLE001 - уведомление не критично
+            logger.debug("ИИ-помощник: уведомление о переключении "
+                         "в чат %s не ушло", chat_id, exc_info=True)
         logger.info("ИИ-помощник в чате %s %s командой продавца",
                     chat_id, "включён" if enabled else "выключен")
         self.notify(
@@ -646,7 +654,7 @@ class EventHandler:
         """Ответ на #ai: лот из looking_link чата или просьба открыть лот."""
         try:
             if not question:
-                self.send_to_buyer(chat_id, EMPTY_QUESTION_TEXT)
+                self.send_to_buyer(chat_id, with_signature(EMPTY_QUESTION_TEXT))
                 return
             lot_id = None
             try:
@@ -659,7 +667,7 @@ class EventHandler:
             if lot_id is None:
                 # «Откройте лот» кулдаун не съедает: открыв лот,
                 # покупатель может сразу задать вопрос ещё раз.
-                self.send_to_buyer(chat_id, NO_LOT_TEXT)
+                self.send_to_buyer(chat_id, with_signature(NO_LOT_TEXT))
                 return
             ai_cfg = self.config.section("ai_chat")
             cooldown = float(ai_cfg.get("cooldown_seconds", 30) or 0)
@@ -680,14 +688,14 @@ class EventHandler:
             if not answer:
                 logger.warning("ИИ-помощник: g4f не дал ответ в чате %s",
                                chat_id)
-                self.send_to_buyer(chat_id, ERROR_TEXT)
+                self.send_to_buyer(chat_id, with_signature(ERROR_TEXT))
                 self.notify(
                     f"🤖 ИИ-помощник не смог ответить покупателю "
                     f"{html.escape(str(username or '?'))} (g4f недоступен). "
                     f"Вопрос: {html.escape(question[:300])}",
                     funpay_chat_id=chat_id, kind="command")
                 return
-            self.send_to_buyer(chat_id, answer)
+            self.send_to_buyer(chat_id, with_signature(answer))
             logger.info("ИИ-помощник ответил в чате %s по лоту %s",
                         chat_id, lot_id)
         except Exception:

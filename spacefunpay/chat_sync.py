@@ -39,7 +39,8 @@ from . import (
     apply_bot_descriptions,
     templates,
 )
-from .ai_chat import parse_ai_toggle
+from .ai_chat import (AI_OFF_TEXT, AI_ON_TEXT, parse_ai_toggle,
+                      with_signature)
 
 logger = logging.getLogger("spacefunpay.chat_sync")
 
@@ -1311,6 +1312,18 @@ class ChatSyncService:
                                      "ИИ-помощник не переключён.")
                 return
             state.set_ai_chat_enabled(funpay_chat_id, ai_enabled)
+            # Покупателю уходит только уведомление о переключении,
+            # сама команда #aioff/#aion в FunPay не пишется.
+            try:
+                handler.send_to_buyer(
+                    int(funpay_chat_id)
+                    if str(funpay_chat_id).isdigit() else funpay_chat_id,
+                    with_signature(
+                        AI_ON_TEXT if ai_enabled else AI_OFF_TEXT))
+            except Exception:  # noqa: BLE001 - уведомление не критично
+                logger.debug("Синхронизация чатов: уведомление о "
+                             "переключении ИИ в чат %s не ушло",
+                             funpay_chat_id, exc_info=True)
             logger.info("Синхронизация чатов: ИИ-помощник в чате %s %s "
                         "из темы", funpay_chat_id,
                         "включён" if ai_enabled else "выключен")

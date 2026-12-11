@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from spacefunpay import __version__  # noqa: E402
-from spacefunpay.ai_chat import NO_LOT_TEXT  # noqa: E402
+from spacefunpay.ai_chat import AI_SIGNATURE, NO_LOT_TEXT  # noqa: E402
 from spacefunpay.config import Config  # noqa: E402
 from spacefunpay.engine import EventHandler  # noqa: E402
 from spacefunpay.storage import StateStore  # noqa: E402
@@ -21,7 +21,7 @@ from spacefunpay.support_tickets import AI_MODELS, _g4f_create  # noqa: E402
 
 class TestVersionAndChain(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.25")
+        self.assertEqual(__version__, "1.9.26")
 
     def test_gpt4o_not_first(self):
         # gpt-4o через g4f требует Chrome — на сервере его нет.
@@ -106,10 +106,12 @@ class TestCooldown(unittest.TestCase):
         # Как живой тест Maxim: #ai без лота, затем открыл лот и сразу
         # спросил ещё раз — полноценный ответ не должен резаться кулдауном.
         self.handler.on_new_message(self.buyer("#ai ку", 1))
-        self.assertEqual(self.account.sent[-1][1], NO_LOT_TEXT)
+        self.assertEqual(self.account.sent[-1][1],
+                         f"{NO_LOT_TEXT}\n\n{AI_SIGNATURE}")
         self.account.looking_link = "https://funpay.com/lots/offer?id=101"
         self.handler.on_new_message(self.buyer("#ai как купить", 2))
-        self.assertEqual(self.account.sent[-1][1], "Выдача по ID.")
+        self.assertEqual(self.account.sent[-1][1],
+                         f"Выдача по ID.\n\n{AI_SIGNATURE}")
         # А вот второй полноценный ИИ-вопрос подряд кулдаун уже режет.
         self.handler.on_new_message(self.buyer("#ai ещё вопрос", 3))
         self.assertEqual(len(self.account.sent), 2)

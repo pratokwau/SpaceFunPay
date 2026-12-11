@@ -64,9 +64,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "low_stock": True,       # предупреждение о низком остатке склада
         "ai_chat_assistant": True,  # ИИ-помощник в чатах: #ai <вопрос> (1.9.24)
     },
-    # ИИ-помощник в чатах FunPay (#ai): кулдаун на чат и лимит вопроса.
+    # ИИ-помощник в чатах FunPay (#ai): лимит вопроса, кулдауна нет.
     # В конкретном чате продавец выключает/включает командами #aioff/#aion.
-    "ai_chat": {"cooldown_seconds": 30, "max_question_chars": 500},
+    "ai_chat": {"max_question_chars": 500},
     "raise": {
         "check_interval_seconds": 300,
         "min_interval_seconds": 3600,

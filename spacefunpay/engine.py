@@ -623,7 +623,7 @@ class EventHandler:
         """Покупатель написал «#ai <вопрос>»: ответ ИИ по просматриваемому лоту.
 
         True — команда обработана (ответ ушёл или сознательно молчим:
-        выключено в чате/глобально, чёрный список, кулдаун).
+        выключено в чате/глобально, чёрный список).
         """
         question = parse_ai_command(getattr(message, "text", ""))
         if question is None:
@@ -665,17 +665,10 @@ class EventHandler:
                 logger.debug("ИИ-помощник: get_chat %s не удался",
                              chat_id, exc_info=True)
             if lot_id is None:
-                # «Откройте лот» кулдаун не съедает: открыв лот,
-                # покупатель может сразу задать вопрос ещё раз.
                 self.send_to_buyer(chat_id, with_signature(NO_LOT_TEXT))
                 return
-            ai_cfg = self.config.section("ai_chat")
-            cooldown = float(ai_cfg.get("cooldown_seconds", 30) or 0)
-            if self.state.ai_cooldown_left(chat_id, cooldown) > 0:
-                logger.debug("ИИ-помощник в чате %s пропущен: кулдаун",
-                             chat_id)
-                return
-            self.state.mark_ai_cooldown(chat_id)
+            # Кулдауна нет (приказ Maxim): каждый вопрос получает ответ,
+            # от спама защищают только чёрный список и лимиты длины.
             fields = self.account.get_lot_fields(lot_id)
             title = (getattr(fields, "title_ru", "")
                      or getattr(fields, "title_en", "") or "")

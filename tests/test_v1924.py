@@ -88,7 +88,7 @@ class Base(unittest.TestCase):
 
 class TestParse(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.26")
+        self.assertEqual(__version__, "1.9.27")
 
     def test_parse_ai_command(self):
         self.assertEqual(parse_ai_command("#ai как выдача?"),
@@ -160,13 +160,14 @@ class TestAiChat(Base):
         handler.on_new_message(self.buyer("#aioff", msg_id=1))
         self.assertTrue(self.state.ai_chat_enabled("chat1"))
 
-    def test_cooldown_blocks_second_question(self):
+    def test_no_cooldown_every_question_answered(self):
+        # 1.9.27: кулдауна нет, каждый вопрос получает ответ.
         account = FakeAccount("https://funpay.com/lots/offer?id=101")
         handler = self.handler(account)
         handler.on_new_message(self.buyer("#ai первый", msg_id=1))
         handler.on_new_message(self.buyer("#ai второй", msg_id=2))
-        self.assertEqual(len(account.sent), 1)
-        self.assertEqual(len(self.ai_calls), 1)
+        self.assertEqual(len(account.sent), 2)
+        self.assertEqual(len(self.ai_calls), 2)
 
     def test_global_toggle_and_blacklist(self):
         account = FakeAccount("https://funpay.com/lots/offer?id=101")

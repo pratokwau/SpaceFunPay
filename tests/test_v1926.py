@@ -1,4 +1,4 @@
-"""1.9.26: жёсткие рамки промпта ИИ-помощника #ai по правилам FunPay."""
+"""1.9.27: жёсткие рамки промпта ИИ-помощника #ai по правилам FunPay."""
 from __future__ import annotations
 
 import sys
@@ -16,7 +16,7 @@ from spacefunpay.ai_chat import (  # noqa: E402
 
 class TestPromptRules(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.26")
+        self.assertEqual(__version__, "1.9.27")
 
     def test_prompt_has_frames(self):
         prompt = _ai_prompt("100 алмазов", "Пополнение по ID", 100,

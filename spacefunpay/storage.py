@@ -351,6 +351,12 @@ class StateStore:
     def mark_paid_message_sent(self, order_id: object) -> None:
         self._mark_seen("paid_message_orders", order_id)
 
+    def is_tg_username_sent(self, order_id: object) -> bool:
+        return self._seen_in("tg_username_orders", order_id)
+
+    def mark_tg_username_sent(self, order_id: object) -> None:
+        self._mark_seen("tg_username_orders", order_id)
+
     # --- ИИ-помощник в чатах (#ai): выключенные чаты ----------------------
     def ai_chat_enabled(self, chat_id: object) -> bool:
         """ИИ в чате включён, пока продавец не написал #aioff."""

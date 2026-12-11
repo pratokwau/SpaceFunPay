@@ -34,6 +34,7 @@ TEMPLATE_TITLES = {
     "out_of_stock": "📭 Товар закончился",
     "thank_you": "🙏 Благодарность после автовыдачи",
     "after_payment": "💳 После оплаты (необязательно, модуль по умолчанию выкл)",
+    "tg_username": "⭐ Username из поля заказа (Telegram Stars)",
     "review_reply": "⭐ Ответ на отзыв",
 }
 
@@ -128,6 +129,7 @@ class PanelExtraMixin:
         "out_of_stock": "menu:delivery",
         "thank_you": "del:thankyou",
         "after_payment": "ord:after_payment",
+        "tg_username": "ord:tg_username",
         "review_reply": "ord:review_reply",
     }
 
@@ -168,7 +170,8 @@ class PanelExtraMixin:
                 "price": "199", "amount": 1, "rating": 5,
                 "review_text": "Всё супер!", "seller": self.engine.username,
                 "subcategory": "Ключи", "currency": "₽", "buyer_id": 555,
-                "chat_id": "users-555-777",
+                "chat_id": "users-555-777", "tg_username": "username",
+                "stars": 50,
             })
             self._pending[user_id] = {"action": "set_template_event",
                                       "data": {"name": name}}
@@ -752,6 +755,8 @@ class PanelExtraMixin:
         rows = [
             [(f"{on(self.config.module_enabled('after_payment_message'))} "
               "Сообщение после оплаты", "ord:after_payment")],
+            [(f"{on(self.config.module_enabled('tg_username_message'))} "
+              "Username из поля заказа (Stars)", "ord:tg_username")],
             [(f"{on(self.config.module_enabled('order_confirm_reply'))} "
               "После подтверждения заказа", "ord:confirm_reply")],
             [(f"{on(confirm.get('enabled'))} Напоминание подтвердить "
@@ -832,6 +837,24 @@ class PanelExtraMixin:
                  [("✏️ Текст", "tpl:edit:after_payment"),
                   (f"⏰ Задержка: {self._order_delay_label('after_payment_delay_minutes')}",
                    "ord:delay:after_payment_delay_minutes")],
+                 [("⬅️ Назад", "menu:orders")]], message_id)
+        elif action == "tg_username":
+            enabled = self.config.module_enabled("tg_username_message")
+            self._show(
+                chat_id,
+                "⭐ <b>Username из поля заказа</b>\n\n"
+                f"Состояние: {'✅ включено' if enabled else '⬜ выключено'}\n"
+                "Если покупатель заполнил поле username при покупке "
+                "(например TELEGRAM USERNAME у лотов Stars), бот после "
+                "оплаты один раз пишет ему это сообщение с его юзернеймом. "
+                "Если поле пустое — ничего не отправляется.\n\n"
+                "Переменные: $tg_username — юзернейм из поля заказа, "
+                "$stars — номинал из названия лота, $lot_name, "
+                "$username, $order_id.\n\n"
+                f"<b>Текст:</b>\n<code>{_esc(self.config.template('tg_username'))}</code>",
+                [[(f"{'✅' if enabled else '⬜'} Username из поля заказа",
+                   "mod:tg_username_message")],
+                 [("✏️ Текст", "tpl:edit:tg_username")],
                  [("⬅️ Назад", "menu:orders")]], message_id)
         elif action == "confirm_reply":
             enabled = self.config.module_enabled("order_confirm_reply")
@@ -1310,7 +1333,7 @@ class PanelExtraMixin:
     }
 
 
-    # --- Donatov: поставщик части товаров (1.9.34) -------------------------
+    # --- Donatov: поставщик части товаров (1.9.35) -------------------------
     def _show_donatov(self, chat_id: int,
                       message_id: int | None = None) -> None:
         native = self.native

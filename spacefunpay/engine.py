@@ -67,6 +67,89 @@ def _enum_name(value: Any) -> str:
     return str(getattr(value, "name", value) or "")
 
 
+
+_USERNAME_FIELD_HINTS = ("username", "юзернейм", "telegram", "логин", "login")
+_TELEGRAM_LOT_HINTS = ("telegram", "звёзд", "звезд", "stars")
+
+
+def _clean_username(value: Any) -> str:
+    """Юзернейм из поля заказа: без @, пробелов и мусора вокруг."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    # Покупатель мог вписать «@name» или ссылку t.me/name.
+    text = text.split()[0]
+    text = re.sub(r"^(?:https?://)?(?:t\.me|telegram\.me)/", "", text,
+                  flags=re.I)
+    text = text.lstrip("@").strip("/.,;:")
+    return text if re.fullmatch(r"[A-Za-z0-9_]{3,64}", text) else ""
+
+
+def _field_value(field: Any) -> str:
+    value = getattr(field, "value", field)
+    if isinstance(value, dict):
+        value = value.get("ru") or value.get("en") or ""
+    return str(value or "")
+
+
+def order_tg_username(order: Any) -> str:
+    """Username, который покупатель заполнил в поле заказа, или "".
+
+    FunPayAPI: значения полей лота лежат в ``Order.fields``
+    (``type_data.fields`` ответа api/orders/get), а поле получателя
+    («имя персонажа», у Telegram Stars — TELEGRAM USERNAME) приходит
+    как ``Order.player`` (``type_data.player``). Player берём только
+    для телеграмных лотов: у игр там ID/ник персонажа, и сообщение
+    про юзернейм туда слать нельзя.
+    """
+    fields = getattr(order, "fields", None) or {}
+    if isinstance(fields, dict):
+        for key, field in fields.items():
+            if str(key).casefold() in ("summary", "desc", "payment_msg"):
+                continue
+            label = f"{key} {getattr(field, 'name', '') or ''}".casefold()
+            if any(hint in label for hint in _USERNAME_FIELD_HINTS):
+                username = _clean_username(_field_value(field))
+                if username:
+                    return username
+    subcategory = getattr(order, "subcategory", None)
+    haystack = " ".join(str(x or "") for x in (
+        order_title(order),
+        getattr(subcategory, "name", ""),
+        getattr(subcategory, "fullname", ""),
+        getattr(order, "subcategory_name", ""),
+    )).casefold()
+    if any(hint in haystack for hint in _TELEGRAM_LOT_HINTS):
+        return _clean_username(getattr(order, "player", ""))
+    return ""
+
+
+def order_stars_amount(order: Any) -> str:
+    """Номинал звёзд из заказа: поле количества или название лота."""
+    fields = getattr(order, "fields", None) or {}
+    nominal = None
+    if isinstance(fields, dict):
+        for key, field in fields.items():
+            label = f"{key} {getattr(field, 'name', '') or ''}".casefold()
+            if "quantity" in label or "количество" in label:
+                match = re.search(r"\d+", _field_value(field))
+                if match:
+                    nominal = int(match.group())
+                    break
+    if nominal is None:
+        match = re.search(r"(\d+)\s*(?:звёзд|звезд|stars?)",
+                          order_title(order), flags=re.I)
+        if match:
+            nominal = int(match.group(1))
+    if nominal is None:
+        return order_title(order)
+    try:
+        amount = max(1, int(getattr(order, "amount", 1) or 1))
+    except (TypeError, ValueError):
+        amount = 1
+    return str(nominal * amount)
+
+
 def load_funpay_api() -> Any:
     """Импортировать FunPayAPI или понятно объяснить, что её нет."""
     try:
@@ -360,6 +443,7 @@ class EventHandler:
         if self.offers_hidden:
             return
         self._maybe_after_payment(order)
+        self._maybe_tg_username_message(order)
         if not self.config.module_enabled("auto_delivery"):
             return
         delay = self._delivery_delay(order)
@@ -506,6 +590,48 @@ class EventHandler:
             }),
             self._order_message_delay("after_payment_delay_minutes"),
             "Сообщение после оплаты", order_id)
+
+    def _maybe_tg_username_message(self, order: Any) -> None:
+        """Подтверждение покупателю с username из поля заказа (Stars).
+
+        Только если поле реально заполнено; один раз на заказ.
+        Сообщение лота после оплаты не дублирует — это отдельный текст
+        про юзернейм получателя.
+        """
+        if not self.config.module_enabled("tg_username_message"):
+            return
+        order_id = getattr(order, "id", None)
+        chat_id = getattr(order, "chat_id", None)
+        if chat_id is None or self.account is None:
+            return
+        if order_id is not None and self.state.is_tg_username_sent(order_id):
+            return
+        tg_username = order_tg_username(order)
+        if not tg_username:
+            return
+        text_template = self.config.template("tg_username")
+        if not text_template:
+            return
+        if self.blacklist_blocks(
+                str(getattr(order, "buyer_username", "") or ""),
+                getattr(order, "buyer_id", None), "response"):
+            return
+        if order_id is not None:
+            self.state.mark_tg_username_sent(order_id)
+        self._send_order_message(
+            chat_id, templates.render(text_template, {
+                "tg_username": tg_username,
+                "stars": order_stars_amount(order),
+                "username": getattr(order, "buyer_username", "") or "",
+                "buyer_id": getattr(order, "buyer_id", "") or "",
+                "order_id": order_id or "",
+                "lot_name": order_title(order),
+                "price": getattr(order, "price", getattr(order, "sum", "")),
+                "currency": getattr(order, "currency", "") or "",
+                "chat_id": chat_id,
+                "seller": str(getattr(self.account, "username", "") or ""),
+            }),
+            0, "Сообщение с username из поля заказа", order_id)
 
     def _is_seller_message(self, message: Any) -> bool:
         author_id = getattr(message, "author_id", None)

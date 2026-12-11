@@ -80,7 +80,7 @@ DEFAULT_NATIVE: dict[str, Any] = {
     # (1.9.20, с 1.9.23 без автоотправки — support режет IP сервера).
     "support_tickets": {"enabled": True, "threshold_hours": 24,
                         "ai_enabled": True},  # ИИ-анализ чатов g4f (1.9.21)
-    # Donatov (1.9.34): поставщик части товаров (Telegram Stars и т.п.),
+    # Donatov (1.9.35): поставщик части товаров (Telegram Stars и т.п.),
     # цены сверяются по расписанию, закуп правила обновляется сам.
     "donatov": {"interval_minutes": 60, "threshold": 1},
     "price_optimizer": {

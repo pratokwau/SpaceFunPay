@@ -1,4 +1,4 @@
-"""1.9.34: модуль Donatov — сверка цен поставщика и закуп сам.
+"""1.9.35: модуль Donatov — сверка цен поставщика и закуп сам.
 
 Цены donatov.net видны без авторизации во встроенном JSON страницы
 товара («packs»). Привязка лот -> slug + пакет; цена изменилась
@@ -39,7 +39,7 @@ def page_with_price(price: str) -> str:
 
 class TestParse(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.34")
+        self.assertEqual(__version__, "1.9.35")
 
     def test_parse_packs_from_embedded_json(self):
         packs = parse_packs(PAGE)

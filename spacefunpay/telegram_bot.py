@@ -90,6 +90,7 @@ MODULE_TITLES = {
     "order_confirm_reply": "🙏 Спасибо+отзыв после подтверждения",
     "multi_delivery": "📦 Мультивыдача по количеству",
     "ai_chat_assistant": "🤖 ИИ-помощник в чатах (#ai)",
+    "tg_username_message": "⭐ Username из поля заказа (Stars)",
 }
 
 NOTIFICATION_TITLES = {
@@ -1465,6 +1466,7 @@ class TelegramPanel(PanelExtraMixin):
                 "auto_raise": "menu:raise",
                 "always_online": "menu:funpay",
                 "after_payment_message": "ord:after_payment",
+                "tg_username_message": "ord:tg_username",
                 "order_confirm_reply": "ord:confirm_reply",
                 "review_reply": "ord:review_reply",
                 "blacklist": "menu:blacklist",

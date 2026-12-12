@@ -63,7 +63,7 @@ class ConfirmAiCheckTest(unittest.TestCase):
         self.now = time.time() + 13 * 3600
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.44")
+        self.assertEqual(__version__, "1.9.45")
         self.assertTrue(
             self.native.settings("confirm_reminder")["ai_check"])
 

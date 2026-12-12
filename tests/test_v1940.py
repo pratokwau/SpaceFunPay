@@ -65,7 +65,7 @@ class NavBase(PaginationBackBase):
 
 class TestExplicitStack(NavBase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.44")
+        self.assertEqual(__version__, "1.9.45")
 
     def test_selection_back_does_not_loop(self):
         self.panel.show_main_menu(111, fresh=True)

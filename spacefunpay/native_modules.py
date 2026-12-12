@@ -556,6 +556,7 @@ class NativeModules:
             "support_next_check": 0,
             "support_preview": None,  # {at, list1, list2, reasons}
             "donatov_cart_orders": {},  # order_id -> {status, at}
+            "confirm_recheck_1945": False,
         }
         self._sleep = time.sleep
         self.donatov = Donatov(
@@ -650,6 +651,17 @@ class NativeModules:
                     if not self.state.get("support_issued") \
                             and isinstance(data.get("support_sent"), dict):
                         self.state["support_issued"] = data["support_sent"]
+                    # 1.9.45: напоминания, отложенные из-за бага чтения
+                    # чата (node_name), перепроверить сразу, а не через
+                    # 6 часов; ai_notified сбрасываем, чтобы честный
+                    # отказ снова уведомил админа.
+                    if not data.get("confirm_recheck_1945"):
+                        self.state["confirm_recheck_1945"] = True
+                        for item in self.state["confirm_queue"].values():
+                            if isinstance(item, dict) \
+                                    and item.get("ai_notified"):
+                                item["due"] = 0
+                                item.pop("ai_notified", None)
                     if not self.state.get("support_last_issued"):
                         self.state["support_last_issued"] = float(
                             data.get("support_last_ticket") or 0)
@@ -768,7 +780,9 @@ class NativeModules:
         if handler is None or chat_id is None:
             return False
         try:
-            handler.send_to_buyer(int(chat_id), text)
+            # 1.9.45: chat_id заказа — node_name users-A-B, FunPayAPI
+            # send_message принимает int|str; int() его ломал.
+            handler.send_to_buyer(chat_id, text)
             return True
         except Exception:  # noqa: BLE001
             logger.warning("Встроенный модуль: сообщение в чат %s не ушло",
@@ -1166,6 +1180,32 @@ class NativeModules:
                          exc_info=True)
             return None
 
+    @staticmethod
+    def _chat_messages(account: Any, chat_id: Any, buyer: str,
+                       order_id: str, context: str) -> list:
+        """История чата заказа для анализатора.
+
+        1.9.45: chat_id заказа — буквенный node_name users-A-B, а не
+        числовой ID узла. FunPayAPI get_chat_history принимает int|str
+        и сам резолвит node_name; прежний int(chat_id) падал с
+        ValueError, ошибка глоталась в debug, и эвристика видела
+        «чат недоступен или пуст» на явно выполненных заказах.
+        """
+        if chat_id is None or account is None:
+            logger.warning(
+                "%s: чат заказа %s не прочитать — нет chat_id/аккаунта",
+                context, order_id)
+            return []
+        try:
+            return list(account.get_chat_history(
+                chat_id, interlocutor_username=buyer) or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "%s: чат заказа %s (%s) не прочитался: %s: %s",
+                context, order_id, chat_id, type(exc).__name__,
+                str(exc)[:200])
+            return []
+
     def _confirm_chat_verdict(self, order_id: str,
                               item: dict) -> tuple[int, str, Any]:
         """(1|2, причина, chat_id): чётко ли по чату выполнен заказ.
@@ -1186,15 +1226,8 @@ class NativeModules:
             except Exception:  # noqa: BLE001
                 logger.debug("Напоминание: заказ %s не прочитался",
                              order_id, exc_info=True)
-        messages = []
-        if chat_id is not None and account is not None:
-            try:
-                messages = list(account.get_chat_history(
-                    int(chat_id), interlocutor_username=buyer) or [])
-            except Exception:  # noqa: BLE001
-                logger.debug("Напоминание: чат заказа %s недоступен",
-                             order_id, exc_info=True)
-                messages = []
+        messages = self._chat_messages(account, chat_id, buyer,
+                                       order_id, "Напоминание")
         bucket, reason = classify_chat_with_ai(
             messages,
             seller_id=getattr(account, "id", None),
@@ -1509,15 +1542,8 @@ class NativeModules:
                 except Exception:  # noqa: BLE001
                     logger.debug("Тикеты: заказ %s не прочитался",
                                  order_id, exc_info=True)
-            messages = []
-            if chat_id is not None and account is not None:
-                try:
-                    messages = list(account.get_chat_history(
-                        int(chat_id), interlocutor_username=buyer) or [])
-                except Exception:  # noqa: BLE001
-                    logger.debug("Тикеты: чат заказа %s недоступен",
-                                 order_id, exc_info=True)
-                    messages = []
+            messages = self._chat_messages(account, chat_id, buyer,
+                                           order_id, "Тикеты")
             bucket, reason = classify_chat_with_ai(
                 messages, seller_id=seller_id, seller_name=seller_name,
                 buyer_name=buyer, ai_enabled=ai_enabled,

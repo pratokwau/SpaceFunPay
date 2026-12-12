@@ -125,7 +125,7 @@ class EngineGreetingSinkTest(ChatSyncBase):
         self.assertEqual(captured["greeting_text"], GREETING)
 
     def test_version(self):
-        self.assertEqual(__version__, "1.9.44")
+        self.assertEqual(__version__, "1.9.45")
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ from spacefunpay.native_modules import suggest_triggers  # noqa: E402
 
 class TestSuggestTriggers(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "1.9.44")
+        self.assertEqual(__version__, "1.9.45")
 
     def test_generic_title_unreliable(self):
         triggers, reliable = suggest_triggers(
